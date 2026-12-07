@@ -1,0 +1,847 @@
+import React, { useMemo } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeftRight,
+  CheckCircle2,
+  Copy,
+  ExternalLink,
+  Link2,
+  RotateCw,
+  Sliders,
+  Trash2,
+} from 'lucide-react';
+import {
+  getCatalogByCategory,
+  getCatalogItem,
+  getSwappableParts,
+  type ThorlabsCatalogItem,
+} from '../catalog';
+import { resolveNodePhysics } from '../catalog/skinPresets';
+import {
+  CONNECTION_MEDIUMS,
+  type CircuitConnection,
+  type CircuitNode,
+  type CompiledCircuitScene,
+  type ConnectionMedium,
+  type SimuViewCircuit,
+} from '../circuit';
+import { PRIMITIVE_SPECS } from '../physics/primitives';
+import {
+  createDefaultAnalyticTransition,
+  createDefaultUhna3Transition,
+  type TransitionModelMode,
+} from '../physics/transitions';
+import { generateLsfScript } from '../physics/numerical/lsfGenerator';
+import { parseNumericalFile } from '../physics/numerical/sParamParser';
+import {
+  listNumericalTables,
+  registerNumericalTable,
+} from '../physics/numerical/numericalTableRegistry';
+import {
+  getMediumColor,
+  getMediumLabel,
+  getPortColor,
+  getPortTypeLabel,
+  renderCatalogIconSVG,
+} from './symbolRenderer2D';
+
+export interface NodeInspector2DProps {
+  circuit: SimuViewCircuit;
+  compiled: CompiledCircuitScene;
+  selectedNodeId: string | null;
+  selectedConnectionId: string | null;
+  onUpdateNode: (nodeId: string, patch: Partial<CircuitNode>) => void;
+  onSwapNodePart: (nodeId: string, newPartNumber: string) => void;
+  onDuplicateNode: (nodeId: string) => void;
+  onDeleteNode: (nodeId: string) => void;
+  onUpdateConnection: (
+    connectionId: string,
+    patch: Partial<CircuitConnection>
+  ) => void;
+  onReverseConnection: (connectionId: string) => void;
+  onDeleteConnection: (connectionId: string) => void;
+  onUpdateCircuitMeta: (
+    patch: Partial<Pick<SimuViewCircuit, 'name' | 'description' | 'breadboardPart'>>
+  ) => void;
+}
+
+function formatPower(powerMw: number): string {
+  if (!Number.isFinite(powerMw) || powerMw <= 1e-6) return '0.00 mW';
+  if (powerMw >= 10) return `${powerMw.toFixed(1)} mW`;
+  if (powerMw >= 1) return `${powerMw.toFixed(2)} mW`;
+  return `${(powerMw * 1000).toFixed(0)} µW`;
+}
+
+function formatDbm(powerMw: number): string {
+  if (!Number.isFinite(powerMw) || powerMw <= 1e-6) return '−∞ dBm';
+  const dbm = 10 * Math.log10(powerMw);
+  return `${dbm >= 0 ? '+' : ''}${dbm.toFixed(1)} dBm`;
+}
+
+function normalizeDeg(deg: number): number {
+  const wrapped = ((deg % 360) + 360) % 360;
+  return Math.round(wrapped * 10) / 10;
+}
+
+export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
+  circuit,
+  compiled,
+  selectedNodeId,
+  selectedConnectionId,
+  onUpdateNode,
+  onSwapNodePart,
+  onDuplicateNode,
+  onDeleteNode,
+  onUpdateConnection,
+  onReverseConnection,
+  onDeleteConnection,
+  onUpdateCircuitMeta,
+}) => {
+  const breadboards = useMemo(() => getCatalogByCategory('breadboards'), []);
+
+  const selectedNode = useMemo(
+    () =>
+      selectedNodeId
+        ? circuit.nodes.find((n) => n.id === selectedNodeId) ?? null
+        : null,
+    [circuit.nodes, selectedNodeId]
+  );
+
+  const selectedItem = useMemo(
+    () => (selectedNode ? getCatalogItem(selectedNode.partNumber) ?? null : null),
+    [selectedNode]
+  );
+
+  const compiledSelectedNode = useMemo(
+    () =>
+      selectedNodeId
+        ? compiled.nodes.find((cn) => cn.node.id === selectedNodeId) ?? null
+        : null,
+    [compiled.nodes, selectedNodeId]
+  );
+
+  const swappableOptions = useMemo<ThorlabsCatalogItem[]>(() => {
+    if (!selectedItem) return [];
+    const base = getSwappableParts(selectedItem.partNumber);
+    const seen = new Set<string>([
+      selectedItem.partNumber,
+      ...base.map((b) => b.partNumber),
+    ]);
+    const extras: ThorlabsCatalogItem[] = [];
+
+    // Allow 1-click swapping across all detector-category receivers (PM400 <-> DET01CFC <-> VRC4 <-> CS165MU)
+    if (selectedItem.category === 'detectors') {
+      for (const det of getCatalogByCategory('detectors')) {
+        if (!seen.has(det.partNumber)) {
+          seen.add(det.partNumber);
+          extras.push(det);
+        }
+      }
+    }
+
+    return [selectedItem, ...base, ...extras];
+  }, [selectedItem]);
+
+  const selectedConnection = useMemo(
+    () =>
+      selectedConnectionId
+        ? circuit.connections.find((c) => c.id === selectedConnectionId) ?? null
+        : null,
+    [circuit.connections, selectedConnectionId]
+  );
+
+  const compiledSelectedSegment = useMemo(
+    () =>
+      selectedConnectionId
+        ? compiled.segments.find((s) => s.connectionId === selectedConnectionId) ?? null
+        : null,
+    [compiled.segments, selectedConnectionId]
+  );
+
+  // -------------------------------------------------------------------------
+  // 1. Node Inspector View
+  // -------------------------------------------------------------------------
+  if (selectedNode && selectedItem) {
+    const powerMw = compiledSelectedNode?.receivedPowerMw ?? 0;
+
+    return (
+      <aside className="designer-inspector" aria-label="Component Inspector">
+        <div className="designer-panel-header">
+          <span className="designer-panel-title">
+            <Sliders size={13} />
+            Component Inspector
+          </span>
+          <span className="designer-count-pill designer-mono">
+            {selectedItem.partNumber}
+          </span>
+        </div>
+
+        <div className="designer-inspector-body">
+          {/* Component Hero */}
+          <div className="designer-insp-card">
+            <div className="designer-insp-hero">
+              <div className="designer-card-icon">
+                {renderCatalogIconSVG(selectedItem, 32)}
+              </div>
+              <div style={{ minWidth: 0, flex: 1 }}>
+                <div className="designer-insp-title">{selectedItem.shortName}</div>
+                <div className="designer-insp-sub">{selectedItem.subcategory}</div>
+              </div>
+            </div>
+
+            {selectedItem.opticalBehavior !== 'passive-mount' && (
+              <div
+                className={`designer-power-pill designer-mono${powerMw <= 1e-6 ? ' is-zero' : ''}`}
+              >
+                <span>
+                  {selectedItem.opticalBehavior === 'source'
+                    ? 'Emit Power'
+                    : 'Optical Power'}
+                </span>
+                <strong>
+                  {formatPower(powerMw)} · {formatDbm(powerMw)}
+                </strong>
+              </div>
+            )}
+          </div>
+
+          {/* 1-Click Thorlabs Part Swapper */}
+          <div className="designer-insp-card">
+            <div className="designer-field">
+              <label className="designer-field-label" htmlFor="swap-part-select">
+                Swap Thorlabs Part
+              </label>
+              <select
+                id="swap-part-select"
+                className="designer-select"
+                value={selectedNode.partNumber}
+                onChange={(e) => onSwapNodePart(selectedNode.id, e.target.value)}
+                disabled={swappableOptions.length <= 1}
+              >
+                {swappableOptions.map((opt) => (
+                  <option key={opt.partNumber} value={opt.partNumber}>
+                    {opt.partNumber} — {opt.shortName}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="designer-field">
+              <label className="designer-field-label" htmlFor="node-label-input">
+                Custom Label
+              </label>
+              <input
+                id="node-label-input"
+                type="text"
+                className="designer-input"
+                value={selectedNode.label ?? ''}
+                placeholder={selectedItem.shortName}
+                onChange={(e) =>
+                  onUpdateNode(selectedNode.id, { label: e.target.value })
+                }
+              />
+            </div>
+          </div>
+
+          {/* Transform (X, Z, Rotation) */}
+          <div className="designer-insp-card">
+            <div className="designer-grid-2">
+              <div className="designer-field">
+                <label className="designer-field-label" htmlFor="node-x-input">
+                  X (mm)
+                </label>
+                <input
+                  id="node-x-input"
+                  type="number"
+                  step={1}
+                  className="designer-input designer-mono"
+                  value={Math.round(selectedNode.positionMm.x * 10) / 10}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (Number.isFinite(val)) {
+                      onUpdateNode(selectedNode.id, {
+                        positionMm: { ...selectedNode.positionMm, x: val },
+                      });
+                    }
+                  }}
+                />
+              </div>
+              <div className="designer-field">
+                <label className="designer-field-label" htmlFor="node-z-input">
+                  Z (mm)
+                </label>
+                <input
+                  id="node-z-input"
+                  type="number"
+                  step={1}
+                  className="designer-input designer-mono"
+                  value={Math.round(selectedNode.positionMm.z * 10) / 10}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (Number.isFinite(val)) {
+                      onUpdateNode(selectedNode.id, {
+                        positionMm: { ...selectedNode.positionMm, z: val },
+                      });
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="designer-field">
+              <label className="designer-field-label" htmlFor="node-rot-input">
+                <RotateCw size={10} style={{ verticalAlign: '-1px', marginRight: 4 }} />
+                Rotation (°)
+              </label>
+              <input
+                id="node-rot-input"
+                type="number"
+                step={5}
+                className="designer-input designer-mono"
+                value={Math.round(selectedNode.rotationDeg * 10) / 10}
+                onChange={(e) => {
+                  const val = parseFloat(e.target.value);
+                  if (Number.isFinite(val)) {
+                    onUpdateNode(selectedNode.id, {
+                      rotationDeg: normalizeDeg(val),
+                    });
+                  }
+                }}
+              />
+            </div>
+
+            <div className="designer-rot-row">
+              {[-90, -45, 45, 90].map((delta) => (
+                <button
+                  key={delta}
+                  type="button"
+                  className="designer-rot-btn"
+                  onClick={() =>
+                    onUpdateNode(selectedNode.id, {
+                      rotationDeg: normalizeDeg(selectedNode.rotationDeg + delta),
+                    })
+                  }
+                >
+                  {delta > 0 ? `+${delta}°` : `${delta}°`}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Optical Ports Summary */}
+          {selectedItem.ports.length > 0 && (
+            <div className="designer-insp-card">
+              <span className="designer-field-label">
+                Optical Ports ({selectedItem.ports.length})
+              </span>
+              <div className="designer-port-list">
+                {selectedItem.ports.map((port) => {
+                  const wired = circuit.connections.some(
+                    (c) =>
+                      (c.fromNodeId === selectedNode.id && c.fromPortId === port.id) ||
+                      (c.toNodeId === selectedNode.id && c.toPortId === port.id)
+                  );
+                  return (
+                    <div key={port.id} className="designer-port-row">
+                      <div className="designer-port-row-left">
+                        <span
+                          className="designer-card-dot"
+                          style={{ background: getPortColor(port.type) }}
+                        />
+                        <span className="designer-port-name" title={port.label}>
+                          {port.id}
+                        </span>
+                      </div>
+                      <span className="designer-port-type designer-mono">
+                        {getPortTypeLabel(port.type)}
+                        {wired ? ' · Wired' : ''}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
+
+          {/* Physics Primitive Parameters & LSF/FDTD/Math Actions */}
+          {(() => {
+            const resolved = resolveNodePhysics(selectedNode, selectedItem);
+            const spec = PRIMITIVE_SPECS[resolved.primitiveType];
+            if (!spec || spec.parameters.length === 0) return null;
+            return (
+              <div className="designer-insp-card">
+                <span className="designer-field-label">
+                  Physics ({spec.title})
+                </span>
+                {spec.parameters.map((p) => {
+                  const val =
+                    typeof resolved.physics[p.key] === 'number'
+                      ? (resolved.physics[p.key] as number)
+                      : p.defaultValue;
+                  return (
+                    <div key={p.key} className="designer-field">
+                      <div style={{ display: 'flex', justifyContent: 'space-between', fontSize: 11 }}>
+                        <span>{p.label}</span>
+                        <span className="designer-mono">
+                          {val} {p.unit}
+                        </span>
+                      </div>
+                      <input
+                        type="range"
+                        min={p.min}
+                        max={p.max}
+                        step={p.step}
+                        value={Math.min(p.max, Math.max(p.min, val))}
+                        onChange={(e) => {
+                          const num = parseFloat(e.target.value);
+                          if (Number.isFinite(num)) {
+                            onUpdateNode(selectedNode.id, {
+                              params: { ...(selectedNode.params ?? {}), [p.key]: num },
+                              physics: { ...(selectedNode.physics ?? {}), [p.key]: num },
+                            });
+                          }
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+                <button
+                  type="button"
+                  className="designer-btn"
+                  style={{ width: '100%', marginTop: 6 }}
+                  onClick={() => {
+                    const { filename, content } = generateLsfScript(
+                      resolved.primitiveType,
+                      selectedNode
+                    );
+                    const blob = new Blob([content], { type: 'text/plain;charset=utf-8' });
+                    const url = URL.createObjectURL(blob);
+                    const a = document.createElement('a');
+                    a.href = url;
+                    a.download = filename;
+                    a.click();
+                    setTimeout(() => URL.revokeObjectURL(url), 1000);
+                  }}
+                >
+                  Export Lumerical .lsf
+                </button>
+              </div>
+            );
+          })()}
+
+          {/* Description & External Thorlabs Link */}
+          <div className="designer-insp-card">
+            <span className="designer-field-label">Hardware Specs</span>
+            <div className="designer-insp-sub" style={{ lineHeight: 1.45 }}>
+              {selectedItem.description}
+            </div>
+            <div className="designer-insp-sub designer-mono">
+              Footprint: {selectedItem.footprintMm.width} ×{' '}
+              {selectedItem.footprintMm.depth} × {selectedItem.footprintMm.height} mm
+            </div>
+            <a
+              href={selectedItem.thorlabsUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="designer-ext-link"
+            >
+              Thorlabs {selectedItem.partNumber}
+              <ExternalLink size={12} />
+            </a>
+          </div>
+
+          {/* Actions */}
+          <div className="designer-grid-2">
+            <button
+              type="button"
+              className="designer-btn"
+              onClick={() => onDuplicateNode(selectedNode.id)}
+            >
+              <Copy size={13} />
+              Duplicate
+            </button>
+            <button
+              type="button"
+              className="designer-btn is-danger"
+              onClick={() => onDeleteNode(selectedNode.id)}
+            >
+              <Trash2 size={13} />
+              Delete
+            </button>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 2. Wire / Connection Inspector View
+  // -------------------------------------------------------------------------
+  if (selectedConnection) {
+    const fromNode = circuit.nodes.find((n) => n.id === selectedConnection.fromNodeId);
+    const toNode = circuit.nodes.find((n) => n.id === selectedConnection.toNodeId);
+    const segPowerMw = compiledSelectedSegment?.powerMw ?? 0;
+
+    return (
+      <aside className="designer-inspector" aria-label="Optical Link Inspector">
+        <div className="designer-panel-header">
+          <span className="designer-panel-title">
+            <Link2 size={13} />
+            Optical Link
+          </span>
+          <span className="designer-count-pill designer-mono">Wire</span>
+        </div>
+
+        <div className="designer-inspector-body">
+          <div className="designer-insp-card">
+            <span className="designer-field-label">Endpoints</span>
+            <div className="designer-port-list">
+              <div className="designer-port-row">
+                <span className="designer-port-name">
+                  {fromNode?.label || fromNode?.partNumber || selectedConnection.fromNodeId}
+                </span>
+                <span className="designer-port-type designer-mono">
+                  .{selectedConnection.fromPortId}
+                </span>
+              </div>
+              <div className="designer-port-row">
+                <span className="designer-port-name">
+                  {toNode?.label || toNode?.partNumber || selectedConnection.toNodeId}
+                </span>
+                <span className="designer-port-type designer-mono">
+                  .{selectedConnection.toPortId}
+                </span>
+              </div>
+            </div>
+
+            <div
+              className={`designer-power-pill designer-mono${segPowerMw <= 1e-6 ? ' is-zero' : ''}`}
+            >
+              <span>Branch Power</span>
+              <strong>
+                {formatPower(segPowerMw)} · {formatDbm(segPowerMw)}
+              </strong>
+            </div>
+          </div>
+
+          <div className="designer-insp-card">
+            <span className="designer-field-label">Transmission Medium</span>
+            <div className="designer-medium-list">
+              {CONNECTION_MEDIUMS.map((medium: ConnectionMedium) => (
+                <button
+                  key={medium}
+                  type="button"
+                  className={`designer-medium-btn${selectedConnection.medium === medium ? ' is-active' : ''}`}
+                  onClick={() =>
+                    onUpdateConnection(selectedConnection.id, { medium })
+                  }
+                >
+                  <span
+                    className="designer-card-dot"
+                    style={{ background: getMediumColor(medium) }}
+                  />
+                  <span>{getMediumLabel(medium)}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="designer-insp-card">
+            <span className="designer-field-label">Transition Model (Coupling)</span>
+            <select
+              className="designer-select"
+              value={selectedConnection.transitionEnd?.mode ?? 'analytic'}
+              onChange={(e) => {
+                const mode = e.target.value as TransitionModelMode;
+                if (mode === 'numerical-table') {
+                  onUpdateConnection(selectedConnection.id, {
+                    transitionEnd: createDefaultUhna3Transition(3.5),
+                  });
+                } else if (mode === 'manual') {
+                  onUpdateConnection(selectedConnection.id, {
+                    transitionEnd: {
+                      mode: 'manual',
+                      manual: { insertionLossDb: 1.5, returnLossDb: 45 },
+                    },
+                  });
+                } else {
+                  onUpdateConnection(selectedConnection.id, {
+                    transitionEnd: createDefaultAnalyticTransition(1.46, true),
+                  });
+                }
+              }}
+            >
+              <option value="analytic">Analytic Gaussian + Fresnel</option>
+              <option value="numerical-table">Numerical Table (Lumerical)</option>
+              <option value="manual">Manual Override (dB)</option>
+            </select>
+
+            {selectedConnection.transitionEnd?.mode === 'numerical-table' && (
+              <div style={{ marginTop: 8 }}>
+                <label className="designer-field-label">Lookup Table</label>
+                <select
+                  className="designer-select"
+                  value={selectedConnection.transitionEnd.numerical?.tableId ?? ''}
+                  onChange={(e) =>
+                    onUpdateConnection(selectedConnection.id, {
+                      transitionEnd: {
+                        ...selectedConnection.transitionEnd!,
+                        numerical: {
+                          ...selectedConnection.transitionEnd!.numerical!,
+                          tableId: e.target.value,
+                        },
+                      },
+                    })
+                  }
+                >
+                  {listNumericalTables().map((t) => (
+                    <option key={t.id} value={t.id}>
+                      {t.name}
+                    </option>
+                  ))}
+                </select>
+                <label className="designer-field-label" style={{ marginTop: 6 }}>
+                  Import .dat / .s2p / .csv
+                </label>
+                <input
+                  type="file"
+                  accept=".dat,.s1p,.s2p,.s4p,.csv"
+                  style={{ fontSize: 11, width: '100%' }}
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (!file) return;
+                    const reader = new FileReader();
+                    reader.onload = () => {
+                      const txt = typeof reader.result === 'string' ? reader.result : '';
+                      const parsed = parseNumericalFile(file.name, txt);
+                      if (parsed) {
+                        registerNumericalTable(parsed);
+                        onUpdateConnection(selectedConnection.id, {
+                          transitionEnd: {
+                            mode: 'numerical-table',
+                            numerical: {
+                              ...(selectedConnection.transitionEnd?.numerical ??
+                                createDefaultUhna3Transition(3.5).numerical!),
+                              tableId: parsed.id,
+                            },
+                          },
+                        });
+                      }
+                    };
+                    reader.readAsText(file);
+                  }}
+                />
+              </div>
+            )}
+
+            {selectedConnection.transitionEnd?.mode === 'manual' && (
+              <div className="designer-field" style={{ marginTop: 8 }}>
+                <label className="designer-field-label">Insertion Loss (dB)</label>
+                <input
+                  type="number"
+                  step={0.1}
+                  min={0}
+                  max={40}
+                  className="designer-input designer-mono"
+                  value={selectedConnection.transitionEnd.manual?.insertionLossDb ?? 1.5}
+                  onChange={(e) => {
+                    const val = parseFloat(e.target.value);
+                    if (Number.isFinite(val)) {
+                      onUpdateConnection(selectedConnection.id, {
+                        transitionEnd: {
+                          mode: 'manual',
+                          manual: {
+                            insertionLossDb: Math.max(0, val),
+                            returnLossDb: selectedConnection.transitionEnd?.manual?.returnLossDb ?? 45,
+                          },
+                        },
+                      });
+                    }
+                  }}
+                />
+              </div>
+            )}
+          </div>
+
+          <div className="designer-grid-2">
+            <button
+              type="button"
+              className="designer-btn"
+              onClick={() => onReverseConnection(selectedConnection.id)}
+              title="Swap wire endpoints"
+            >
+              <ArrowLeftRight size={13} />
+              Reverse
+            </button>
+            <button
+              type="button"
+              className="designer-btn is-danger"
+              onClick={() => onDeleteConnection(selectedConnection.id)}
+            >
+              <Trash2 size={13} />
+              Delete Wire
+            </button>
+          </div>
+        </div>
+      </aside>
+    );
+  }
+
+  // -------------------------------------------------------------------------
+  // 3. Circuit Overview Inspector (Nothing Selected)
+  // -------------------------------------------------------------------------
+  return (
+    <aside className="designer-inspector" aria-label="Circuit Inspector">
+      <div className="designer-panel-header">
+        <span className="designer-panel-title">
+          <Sliders size={13} />
+          Bench Inspector
+        </span>
+        <span className="designer-count-pill designer-mono">
+          {compiled.breadboard.partNumber}
+        </span>
+      </div>
+
+      <div className="designer-inspector-body">
+        <div className="designer-insp-card">
+          <div className="designer-field">
+            <label className="designer-field-label" htmlFor="circuit-name-input">
+              Circuit Name
+            </label>
+            <input
+              id="circuit-name-input"
+              type="text"
+              className="designer-input"
+              value={circuit.name}
+              onChange={(e) => onUpdateCircuitMeta({ name: e.target.value })}
+            />
+          </div>
+
+          <div className="designer-field">
+            <label className="designer-field-label" htmlFor="circuit-bb-select">
+              Optical Breadboard
+            </label>
+            <select
+              id="circuit-bb-select"
+              className="designer-select"
+              value={circuit.breadboardPart}
+              onChange={(e) =>
+                onUpdateCircuitMeta({ breadboardPart: e.target.value })
+              }
+            >
+              {breadboards.map((bb) => (
+                <option key={bb.partNumber} value={bb.partNumber}>
+                  {bb.partNumber} — {bb.footprintMm.width}×{bb.footprintMm.depth} mm
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="designer-field">
+            <label className="designer-field-label" htmlFor="circuit-desc-input">
+              Notes
+            </label>
+            <textarea
+              id="circuit-desc-input"
+              className="designer-textarea"
+              value={circuit.description}
+              onChange={(e) =>
+                onUpdateCircuitMeta({ description: e.target.value })
+              }
+              placeholder="Bench configuration notes..."
+            />
+          </div>
+        </div>
+
+        {/* Live Telemetry & Graph Stats */}
+        <div className="designer-insp-card">
+          <span className="designer-field-label">Live Bench Summary</span>
+          <div className="designer-stat-grid">
+            <div className="designer-stat-box">
+              <span className="designer-stat-key">Components</span>
+              <span className="designer-stat-val designer-mono">
+                {circuit.nodes.length}
+              </span>
+            </div>
+            <div className="designer-stat-box">
+              <span className="designer-stat-key">Optical Links</span>
+              <span className="designer-stat-val designer-mono">
+                {circuit.connections.length}
+              </span>
+            </div>
+            <div className="designer-stat-box">
+              <span className="designer-stat-key">Beam Axis</span>
+              <span className="designer-stat-val designer-mono">
+                {circuit.opticalAxisHeightMm} mm
+              </span>
+            </div>
+            <div className="designer-stat-box">
+              <span className="designer-stat-key">Detected</span>
+              <span
+                className="designer-stat-val designer-mono"
+                style={{
+                  color: compiled.detectedPowerMw > 0 ? '#34d399' : '#94a3b8',
+                }}
+              >
+                {formatPower(compiled.detectedPowerMw)}
+              </span>
+            </div>
+          </div>
+        </div>
+
+        {/* Compiler Warnings */}
+        <div className="designer-insp-card">
+          <span className="designer-field-label">Compiler Validation</span>
+          {compiled.warnings.length === 0 ? (
+            <div className="designer-ok-banner">
+              <CheckCircle2 size={14} style={{ flexShrink: 0 }} />
+              <span>Optical graph valid &amp; ready for 3D SimuView.</span>
+            </div>
+          ) : (
+            <div className="designer-warning-list">
+              {compiled.warnings.map((warn, idx) => (
+                <div key={idx} className="designer-warning-item">
+                  <AlertTriangle size={13} style={{ flexShrink: 0, marginTop: 1 }} />
+                  <span>{warn}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+
+        {/* Shortcuts Reference */}
+        <div className="designer-insp-card">
+          <span className="designer-field-label">Shortcuts</span>
+          <div className="designer-kbd-grid">
+            <div className="designer-kbd-row">
+              <span>Rotate part ±45°</span>
+              <span>
+                <kbd className="designer-kbd">R</kbd> /{' '}
+                <kbd className="designer-kbd">⇧R</kbd>
+              </span>
+            </div>
+            <div className="designer-kbd-row">
+              <span>Delete selected</span>
+              <kbd className="designer-kbd">Del</kbd>
+            </div>
+            <div className="designer-kbd-row">
+              <span>Undo / Redo</span>
+              <span>
+                <kbd className="designer-kbd">Ctrl+Z</kbd> /{' '}
+                <kbd className="designer-kbd">Y</kbd>
+              </span>
+            </div>
+            <div className="designer-kbd-row">
+              <span>Wire ports</span>
+              <kbd className="designer-kbd">Click Port</kbd>
+            </div>
+            <div className="designer-kbd-row">
+              <span>Pan / Zoom</span>
+              <kbd className="designer-kbd">Drag / Wheel</kbd>
+            </div>
+          </div>
+        </div>
+      </div>
+    </aside>
+  );
+};

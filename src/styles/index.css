@@ -1,0 +1,95 @@
+:root {
+  color-scheme: dark;
+  --bg-deep: #06090f;
+  --bg-panel: rgba(11, 16, 26, 0.78);
+  --border-subtle: rgba(148, 163, 184, 0.2);
+  --border-accent: rgba(255, 59, 127, 0.45);
+  --text-primary: #eef4fc;
+  --text-secondary: #94a3b8;
+  --accent-ir: #ff3b7f;
+  --accent-ir-warm: #ff5e3a;
+  --font-sans: 'Inter', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+  --font-mono: 'JetBrains Mono', 'Fira Code', ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-deep);
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+.simuview-root {
+  position: relative;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background: radial-gradient(circle at 50% 35%, #101726 0%, #06090f 75%);
+}
+
+.simuview-canvas-container {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  outline: none;
+}
+
+/* CSS2DRenderer 3D Component Callout Labels */
+.optical-label {
+  pointer-events: none;
+  user-select: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 9px;
+  border-radius: 6px;
+  background: rgba(8, 12, 22, 0.92);
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  box-shadow: 0 4px 14px rgba(0, 0, 0, 0.48), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  contain: layout style paint;
+  will-change: transform;
+  color: #f1f5f9;
+  font-family: var(--font-sans);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.25;
+  letter-spacing: 0.01em;
+  white-space: nowrap;
+  transform: translate(-50%, -100%);
+  transition: opacity 0.2s ease;
+}
+
+.optical-label::before {
+  content: '';
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: linear-gradient(135deg, var(--accent-ir), var(--accent-ir-warm));
+  box-shadow: 0 0 8px rgba(255, 59, 127, 0.8);
+  flex-shrink: 0;
+}
+
+.optical-label__part {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-weight: 500;
+  color: #94a3b8;
+  padding-left: 5px;
+  border-left: 1px solid rgba(148, 163, 184, 0.25);
+}

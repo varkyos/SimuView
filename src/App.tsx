@@ -1,0 +1,512 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { HudOverlay } from './components/HudOverlay';
+import { LumericalDataModal } from './components/LumericalDataModal';
+import { ManualModal } from './components/ManualModal';
+import { MathInspectorModal } from './components/MathInspectorModal';
+import { NodeQuickInspector3D } from './components/NodeQuickInspector3D';
+import { WorkspaceSwitcher, type WorkspaceMode } from './components/WorkspaceSwitcher';
+import {
+  compileCircuitToScene,
+  DEFAULT_CIRCUIT_ID,
+  getCircuitPreset,
+  loadCircuitFromStorage,
+  saveCircuitToStorage,
+  type SimuViewCircuit,
+} from './circuit';
+import { CircuitDesigner } from './designer';
+import {
+  computeOpticalTelemetry,
+  DEFAULT_OPTICAL_PARAMS,
+} from './physics/opticalEngine';
+import { solveOpticalCircuit } from './physics/solver/circuitSolver';
+import { SceneController } from './scene/SceneController';
+import type {
+  CameraPresetId,
+  GpuPerfStats,
+  GpuQualityMode,
+  GpuSelectionId,
+  MaxFrameRate,
+  OpticalParams,
+  SimuViewState,
+} from './types/optics';
+
+const INITIAL_STATE: SimuViewState = {
+  isPlaying: true,
+  flowSpeed: 1.0,
+  showLabels: true,
+  activePreset: 'overview',
+  params: { ...DEFAULT_OPTICAL_PARAMS },
+};
+
+const HUD_SCAN_SYNC_MS = 100; // ~10 Hz React HUD sync while 3D steers at full rate
+
+function roundTo(value: number, decimals: number): number {
+  const factor = 10 ** decimals;
+  return Math.round(value * factor) / factor;
+}
+
+function resolveInitialCircuit(): SimuViewCircuit {
+  const stored = loadCircuitFromStorage();
+  if (stored) return stored;
+  const preset = getCircuitPreset(DEFAULT_CIRCUIT_ID);
+  if (!preset) throw new Error(`Missing default circuit preset "${DEFAULT_CIRCUIT_ID}"`);
+  return preset;
+}
+
+export function App() {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const controllerRef = useRef<SceneController | null>(null);
+  const [state, setState] = useState<SimuViewState>(INITIAL_STATE);
+  const [qualityMode, setQualityMode] = useState<GpuQualityMode>('high');
+  const [maxFps, setMaxFps] = useState<MaxFrameRate>(60);
+  const [gpuStats, setGpuStats] = useState<GpuPerfStats | null>(null);
+  const [gpuSelection, setGpuSelection] = useState<GpuSelectionId>('auto');
+  const [isSwitchingGpu, setIsSwitchingGpu] = useState(false);
+  const [workspaceMode, setWorkspaceMode] = useState<WorkspaceMode>('3d');
+  const [activeCircuit, setActiveCircuit] = useState<SimuViewCircuit>(resolveInitialCircuit);
+  const [draftCircuit, setDraftCircuit] = useState<SimuViewCircuit>(activeCircuit);
+  const [mathOpen, setMathOpen] = useState(false);
+  const [lumericalOpen, setLumericalOpen] = useState(false);
+  const [manualOpen, setManualOpen] = useState(false);
+  const [presentationMode, setPresentationMode] = useState(false);
+  const [selectedNodeId3D, setSelectedNodeId3D] = useState<string | null>(null);
+
+  const latestParamsRef = useRef<OpticalParams>(state.params);
+  latestParamsRef.current = state.params;
+
+  const latestQualityModeRef = useRef<GpuQualityMode>(qualityMode);
+  latestQualityModeRef.current = qualityMode;
+
+  const latestMaxFpsRef = useRef<MaxFrameRate>(maxFps);
+  latestMaxFpsRef.current = maxFps;
+
+  const flowSpeedRef = useRef<number>(state.flowSpeed);
+  flowSpeedRef.current = state.flowSpeed;
+
+  const solverResult = useMemo(
+    () => solveOpticalCircuit(activeCircuit, state.params),
+    [activeCircuit, state.params],
+  );
+
+  const telemetry = useMemo(
+    () => computeOpticalTelemetry(state.params, solverResult),
+    [state.params, solverResult],
+  );
+
+  // Compiled scene for the active circuit. Geometry only depends on the circuit, so
+  // it is recompiled only when the circuit changes; live params flow through telemetry.
+  const compiled = useMemo(
+    () => compileCircuitToScene(activeCircuit, latestParamsRef.current),
+    [activeCircuit],
+  );
+  const compiledRef = useRef(compiled);
+  compiledRef.current = compiled;
+
+  useEffect(() => {
+    const container = containerRef.current;
+    if (!container) return;
+
+    const controller = new SceneController(container, INITIAL_STATE);
+    controllerRef.current = controller;
+    controller.setQualitySyncCallback(setQualityMode);
+    controller.setNodeClickCallback(setSelectedNodeId3D);
+    controller.setQualityMode(latestQualityModeRef.current, false);
+    controller.setMaxFps(latestMaxFpsRef.current);
+    controller.setPerfStatsCallback(setGpuStats);
+    controller.loadCircuit(compiledRef.current);
+    controller.setOpticalState(
+      latestParamsRef.current,
+      computeOpticalTelemetry(latestParamsRef.current),
+    );
+
+    return () => {
+      controller.setPerfStatsCallback(null);
+      controller.setNodeClickCallback(null);
+      controller.dispose();
+      controllerRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key.toLowerCase() === 'h' && workspaceMode === '3d') {
+        const tag = (e.target as HTMLElement | null)?.tagName;
+        if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          setPresentationMode((p) => !p);
+        }
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [workspaceMode]);
+
+  // Dynamically (re)load the 3D bench whenever the active circuit changes.
+  const isFirstLoadRef = useRef(true);
+  useEffect(() => {
+    if (isFirstLoadRef.current) {
+      isFirstLoadRef.current = false;
+      return;
+    }
+    const controller = controllerRef.current;
+    if (!controller) return;
+    controller.loadCircuit(compiled);
+    controller.setOpticalState(
+      latestParamsRef.current,
+      computeOpticalTelemetry(latestParamsRef.current),
+    );
+  }, [compiled]);
+
+  useEffect(() => {
+    controllerRef.current?.setPaused(workspaceMode === 'designer');
+  }, [workspaceMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setPlaying(state.isPlaying);
+  }, [state.isPlaying]);
+
+  useEffect(() => {
+    controllerRef.current?.setFlowSpeed(state.flowSpeed);
+  }, [state.flowSpeed]);
+
+  useEffect(() => {
+    controllerRef.current?.setLabelsVisible(state.showLabels);
+  }, [state.showLabels]);
+
+  useEffect(() => {
+    controllerRef.current?.setOpticalState(state.params, telemetry);
+  }, [state.params, telemetry]);
+
+  useEffect(() => {
+    controllerRef.current?.setQualityMode(qualityMode);
+  }, [qualityMode]);
+
+  useEffect(() => {
+    controllerRef.current?.setMaxFps(maxFps);
+  }, [maxFps]);
+
+  // Smooth ~30 Hz auto-scan loop for PIC-OPA steering patterns
+  useEffect(() => {
+    const { outputMode, scanMode } = state.params;
+    if (
+      outputMode !== 'opa' ||
+      scanMode === 'manual' ||
+      !state.isPlaying ||
+      workspaceMode !== '3d'
+    ) {
+      return;
+    }
+
+    let rafId = 0;
+    let phase = 0;
+    let lastNow = performance.now();
+    let lastHudEmit = lastNow;
+    controllerRef.current?.setAutoScanning(true);
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, (now - lastNow) / 1000);
+      lastNow = now;
+      phase += dt * Math.max(0.2, flowSpeedRef.current);
+
+      let nextAz = 0;
+      let nextEl = 0;
+
+      if (scanMode === 'sweep-1d') {
+        nextAz = 34.0 * Math.sin(phase * 1.15);
+        nextEl = 0;
+      } else if (scanMode === 'raster-2d') {
+        const fastCycle = (phase * 0.55) % 2;
+        const triAz = fastCycle < 1 ? fastCycle * 2 - 1 : 3 - fastCycle * 2;
+        const slowCycle = (phase * 0.11) % 2;
+        const triEl = slowCycle < 1 ? slowCycle * 2 - 1 : 3 - slowCycle * 2;
+        nextAz = 32.0 * triAz;
+        nextEl = 22.0 * triEl;
+      } else if (scanMode === 'lissajous') {
+        nextAz = 34.0 * Math.sin(phase * 1.35);
+        nextEl = 24.0 * Math.sin(phase * 0.9 + Math.PI / 4);
+      }
+
+      const cur = latestParamsRef.current;
+      const resolvedAz = roundTo(nextAz, 1);
+      const resolvedEl =
+        scanMode === 'sweep-1d'
+          ? cur.opaTopology === '2d'
+            ? cur.steerElevationDeg
+            : 0
+          : roundTo(nextEl, 1);
+
+      const liveParams: OpticalParams = {
+        ...cur,
+        steerAzimuthDeg: resolvedAz,
+        steerElevationDeg: resolvedEl,
+      };
+      controllerRef.current?.setOpticalState(liveParams, computeOpticalTelemetry(liveParams));
+
+      if (now - lastHudEmit >= HUD_SCAN_SYNC_MS) {
+        lastHudEmit = now;
+
+        setState((prev) => {
+          if (prev.params.outputMode !== 'opa' || prev.params.scanMode !== scanMode) {
+            return prev;
+          }
+          return {
+            ...prev,
+            params: {
+              ...prev.params,
+              steerAzimuthDeg: resolvedAz,
+              steerElevationDeg: resolvedEl,
+            },
+          };
+        });
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => {
+      cancelAnimationFrame(rafId);
+      controllerRef.current?.setAutoScanning(false);
+    };
+  }, [state.params.outputMode, state.params.scanMode, state.isPlaying, workspaceMode]);
+
+  const handleTogglePlay = useCallback(() => {
+    setState((prev) => ({ ...prev, isPlaying: !prev.isPlaying }));
+  }, []);
+
+  const handleFlowSpeedChange = useCallback((speed: number) => {
+    setState((prev) => ({ ...prev, flowSpeed: speed }));
+  }, []);
+
+  const handleToggleLabels = useCallback(() => {
+    setState((prev) => ({ ...prev, showLabels: !prev.showLabels }));
+  }, []);
+
+  const handleSelectPreset = useCallback((preset: CameraPresetId) => {
+    setState((prev) => ({ ...prev, activePreset: preset }));
+    controllerRef.current?.setCameraPreset(preset);
+  }, []);
+
+  const swapToPreset = useCallback((presetId: string) => {
+    const preset = getCircuitPreset(presetId);
+    if (!preset) return;
+    setActiveCircuit(preset);
+    setDraftCircuit(preset);
+    saveCircuitToStorage(preset);
+  }, []);
+
+  const handleUpdateParams = useCallback(
+    (patch: Partial<OpticalParams>) => {
+      // Quick OPA <-> Photodetector toggle swaps in the matching bench preset
+      // when the current circuit doesn't already provide that output stage.
+      if (patch.outputMode !== undefined) {
+        const hasOpa = compiledRef.current.hasOpaChip;
+        if (patch.outputMode === 'photodetector' && hasOpa) {
+          swapToPreset('photodetector-bench');
+        } else if (patch.outputMode === 'opa' && !hasOpa) {
+          swapToPreset('pic-opa-bench');
+        }
+      }
+
+      setState((prev) => {
+        const next: OpticalParams = { ...prev.params, ...patch };
+
+        if (
+          (patch.scanMode === 'raster-2d' || patch.scanMode === 'lissajous') &&
+          next.opaTopology !== '2d'
+        ) {
+          next.opaTopology = '2d';
+        }
+
+        if (next.opaTopology === '2d') {
+          next.emitterCountZ = Math.max(2, Math.min(16, Math.round(next.emitterCountZ)));
+          next.emitterCountY = Math.max(2, Math.min(16, Math.round(next.emitterCountY || 8)));
+        } else {
+          next.emitterCountZ = Math.max(2, Math.min(64, Math.round(next.emitterCountZ)));
+          if (patch.opaTopology === 'linear') {
+            next.steerElevationDeg = 0;
+            if (next.scanMode === 'raster-2d' || next.scanMode === 'lissajous') {
+              next.scanMode = 'manual';
+            }
+          }
+        }
+
+        // Manual steering slider drag cancels active auto-scan
+        if (
+          patch.scanMode === undefined &&
+          (patch.steerAzimuthDeg !== undefined || patch.steerElevationDeg !== undefined)
+        ) {
+          next.scanMode = 'manual';
+        }
+
+        return { ...prev, params: next };
+      });
+    },
+    [swapToPreset],
+  );
+
+  const handleResetParams = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      params: { ...DEFAULT_OPTICAL_PARAMS, outputMode: prev.params.outputMode },
+    }));
+  }, []);
+
+  const handleSelectGpu = useCallback(async (id: GpuSelectionId) => {
+    setGpuSelection(id);
+    setIsSwitchingGpu(true);
+    try {
+      await controllerRef.current?.setGpuSelection(id);
+    } finally {
+      setIsSwitchingGpu(false);
+    }
+  }, []);
+
+  const handleWorkspaceModeChange = useCallback((mode: WorkspaceMode) => {
+    setWorkspaceMode(mode);
+  }, []);
+
+  const handleImportTo3D = useCallback((circuit: SimuViewCircuit) => {
+    const nextCompiled = compileCircuitToScene(circuit, latestParamsRef.current);
+    setDraftCircuit(circuit);
+    setActiveCircuit(circuit);
+    saveCircuitToStorage(circuit);
+    setState((prev) => ({
+      ...prev,
+      params: {
+        ...prev.params,
+        outputMode: nextCompiled.hasOpaChip ? 'opa' : 'photodetector',
+      },
+    }));
+    setWorkspaceMode('3d');
+  }, []);
+
+  const designerCircuitName = draftCircuit.name;
+  const designerPartCount = draftCircuit.nodes.length;
+
+  return (
+    <main className="simuview-root">
+      <div
+        ref={containerRef}
+        className="simuview-canvas-container"
+        aria-label="Interactive 3D 1550 nm Optical Characterization Benchtop & PIC-OPA"
+        style={{ visibility: workspaceMode === '3d' ? 'visible' : 'hidden' }}
+      />
+      {workspaceMode === '3d' ? (
+        <HudOverlay
+          state={state}
+          telemetry={telemetry}
+          activeCircuit={activeCircuit}
+          gpuStats={gpuStats}
+          qualityMode={qualityMode}
+          onQualityModeChange={setQualityMode}
+          maxFps={maxFps}
+          onMaxFpsChange={setMaxFps}
+          gpuSelection={gpuSelection}
+          isSwitchingGpu={isSwitchingGpu}
+          onSelectGpu={handleSelectGpu}
+          workspaceMode={workspaceMode}
+          onWorkspaceModeChange={handleWorkspaceModeChange}
+          circuitName={activeCircuit.name}
+          circuitPartCount={activeCircuit.nodes.length}
+          hasOpaChip={compiled.hasOpaChip}
+          onTogglePlay={handleTogglePlay}
+          onFlowSpeedChange={handleFlowSpeedChange}
+          onToggleLabels={handleToggleLabels}
+          onSelectPreset={handleSelectPreset}
+          onUpdateParams={handleUpdateParams}
+          onResetParams={handleResetParams}
+          onOpenMath={() => setMathOpen(true)}
+          onOpenLumerical={() => setLumericalOpen(true)}
+          onOpenManual={() => setManualOpen(true)}
+          presentationMode={presentationMode}
+          onTogglePresentation={() => setPresentationMode((p) => !p)}
+          onCapturePng={() => {
+            const url = controllerRef.current?.capturePublicationPng({
+              title: activeCircuit.name,
+              subtitle: `${state.params.wavelengthNm.toFixed(1)} nm · ${state.params.physicsMode}`,
+              readout: `${telemetry.detectedPowerDbm.toFixed(2)} dBm`,
+            });
+            if (url) {
+              const a = document.createElement('a');
+              a.href = url;
+              a.download = `${activeCircuit.id}-figure.png`;
+              a.click();
+            }
+          }}
+        />
+      ) : (
+        <>
+          <div
+            style={{
+              position: 'fixed',
+              inset: 0,
+              zIndex: 10,
+              background: '#06090f',
+            }}
+          >
+            <CircuitDesigner
+              circuit={draftCircuit}
+              globalParams={state.params}
+              onCircuitChange={setDraftCircuit}
+              onImportTo3D={handleImportTo3D}
+            />
+          </div>
+          <div className="hud-overlay" style={{ zIndex: 60 }}>
+            <WorkspaceSwitcher
+              workspaceMode={workspaceMode}
+              onWorkspaceModeChange={handleWorkspaceModeChange}
+              circuitName={designerCircuitName}
+              circuitPartCount={designerPartCount}
+            />
+          </div>
+        </>
+      )}
+      {workspaceMode === '3d' && !presentationMode && (
+        <NodeQuickInspector3D
+          nodeId={selectedNodeId3D}
+          circuit={activeCircuit}
+          solverResult={solverResult}
+          onClose={() => setSelectedNodeId3D(null)}
+          onOpenLumerical={() => setLumericalOpen(true)}
+          onOpenMath={() => setMathOpen(true)}
+          onOpenDesigner={() => setWorkspaceMode('designer')}
+        />
+      )}
+      <MathInspectorModal
+        isOpen={mathOpen}
+        solverResult={solverResult}
+        onClose={() => setMathOpen(false)}
+      />
+      <LumericalDataModal
+        isOpen={lumericalOpen}
+        circuit={activeCircuit}
+        params={state.params}
+        solverResult={solverResult}
+        onUpdateParams={handleUpdateParams}
+        onClose={() => setLumericalOpen(false)}
+      />
+      <ManualModal
+        isOpen={manualOpen}
+        params={state.params}
+        telemetry={telemetry}
+        onStartLab={(presetId) => {
+          swapToPreset(presetId);
+          const preset = getCircuitPreset(presetId);
+          if (preset) {
+            const c = compileCircuitToScene(preset, latestParamsRef.current);
+            setState((prev) => ({
+              ...prev,
+              params: {
+                ...prev.params,
+                outputMode: c.hasOpaChip ? 'opa' : 'photodetector',
+              },
+            }));
+          }
+        }}
+        onClose={() => setManualOpen(false)}
+      />
+    </main>
+  );
+}
+
+export default App;

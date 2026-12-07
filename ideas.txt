@@ -1,0 +1,11 @@
+Integrate algebraic solvers.
+
+Integrate Lumerical (purely numerical).
+
+Use Thorlabs components merely as "models."
+
+Define laser parameters (power, polarizer, beam type, Gaussian mode, etc.).
+
+Configure fibers, etc.
+
+Create a "manual" for the program.

@@ -1,0 +1,969 @@
+import { getCatalogItem } from '../../catalog';
+import { resolveNodePhysics } from '../../catalog/skinPresets';
+import type {
+  CircuitConnection,
+  CircuitNode,
+  ConnectionMedium,
+  SimuViewCircuit,
+} from '../../circuit/circuitSchema';
+import type { OpticalParams } from '../../types/optics';
+import {
+  createFiberLinkConfig,
+  getConnectorLossAndReturnLoss,
+  type FiberLinkConfig,
+  type PhysicsMode,
+  type PhysicsPrimitiveType,
+  type SpatialModeType,
+} from '../primitives';
+import { BUILTIN_UHNA3_TABLE_ID, type OpticalTransitionModel } from '../transitions';
+import { evaluateUhna3Coupling } from '../numerical/uhna3CouplingPreset';
+import { getLumericalCsv, getNumericalTable } from '../numerical/numericalTableRegistry';
+import {
+  evaluateLumericalCsvDataset,
+  evaluateNumericalTableAtWavelength,
+} from '../numerical/sParamParser';
+import {
+  C_I,
+  C_ONE,
+  C_ZERO,
+  c,
+  cAbs2,
+  cAdd,
+  cArg,
+  cExpI,
+  cFromPolar,
+  cMul,
+  cScale,
+  cSub,
+  type Complex,
+} from './complex';
+import { solveComplexLinearSystem } from './linearSolver';
+import {
+  jonesApply,
+  jonesFromLaser,
+  jonesIdentity,
+  jonesMirror,
+  jonesPbsReflected,
+  jonesPbsTransmitted,
+  jonesPolarizer,
+  jonesScalar,
+  jonesStokes,
+  jonesWaveplate,
+  type JonesMatrix,
+  type JonesVector,
+  type StokesParameters,
+} from './jones';
+import {
+  abcdApplyQ,
+  abcdFreeSpace,
+  abcdThinLens,
+  analyticGaussianCouplingEfficiency,
+  apertureClippingTransmission,
+  beamRadiusFromQ,
+  createWaistQ,
+  evaluateTransverseModeIntensity,
+  sampleGaussianProfileMm,
+} from './abcdGaussian';
+
+const C_MPS = 299792458;
+const POWER_FLOOR_MW = 1e-12;
+
+export function mwToDbmSafe(mw: number): number {
+  return 10 * Math.log10(Math.max(mw, POWER_FLOOR_MW));
+}
+
+export interface WaterfallStage {
+  id: string;
+  label: string;
+  detail: string;
+  modelTag: string;
+  inputDbm: number;
+  outputDbm: number;
+  lossDb: number;
+  te1Pct?: number;
+}
+
+export interface NodeMathSnapshot {
+  nodeId: string;
+  label: string;
+  primitiveType: PhysicsPrimitiveType;
+  jonesMatrix?: JonesMatrix;
+  stokesOut?: StokesParameters;
+  beamRadiusInMm?: number;
+  beamRadiusOutMm?: number;
+  equations: string[];
+  summaryValues: Record<string, string>;
+}
+
+export interface LinkMathSnapshot {
+  connectionId: string;
+  label: string;
+  medium: ConnectionMedium;
+  lengthMm: number;
+  lossDb: number;
+  phaseRad: number;
+  transitionMode?: string;
+  te1Pct?: number;
+  fpMinLossDb?: number;
+  fpMaxLossDb?: number;
+}
+
+export interface CircuitSolverResult {
+  physicsMode: PhysicsMode;
+  wavelengthNm: number;
+  spatialMode: SpatialModeType;
+  nodePowerMw: Record<string, number>;
+  nodeStokes: Record<string, StokesParameters>;
+  connectionPowerMw: Record<string, number>;
+  connectionPhaseRad: Record<string, number>;
+  connectionLossDb: Record<string, number>;
+  connectionRadiusProfileMm: Record<string, number[]>;
+  primaryDetectorPowerMw: number;
+  primaryDetectorPowerDbm: number;
+  fpBestPowerDbm: number;
+  fpWorstPowerDbm: number;
+  totalFpUncertaintyDb: number;
+  polarizerTransmission: number;
+  detectedSpotRadiusMm: number;
+  waterfall: WaterfallStage[];
+  nodeSnapshots: Record<string, NodeMathSnapshot>;
+  linkSnapshots: Record<string, LinkMathSnapshot>;
+}
+
+export interface SpectrumSweepResult {
+  wavelengthsNm: number[];
+  powerDbm: number[];
+  peakDbm: number;
+  minDbm: number;
+  extinctionDb: number;
+  estimatedFsrNm: number | null;
+}
+
+function numParam(
+  physics: Record<string, number | string | boolean>,
+  key: string,
+  fallback: number
+): number {
+  const v = physics[key];
+  return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+}
+
+function strParam(
+  physics: Record<string, number | string | boolean>,
+  key: string,
+  fallback: string
+): string {
+  const v = physics[key];
+  return typeof v === 'string' ? v : fallback;
+}
+
+function boolParam(
+  physics: Record<string, number | string | boolean>,
+  key: string,
+  fallback: boolean
+): boolean {
+  const v = physics[key];
+  return typeof v === 'boolean' ? v : fallback;
+}
+
+function evaluateTransitionLoss(
+  model: OpticalTransitionModel | undefined,
+  physicsMode: PhysicsMode,
+  wavelengthNm: number,
+  globalOverrides?: Partial<OpticalParams>
+): { lossDb: number; te1Pct?: number; fpMinLossDb?: number; fpMaxLossDb?: number; tag: string } {
+  if (physicsMode === 'ideal-lossless') {
+    return { lossDb: 0, tag: 'Ideal 0 dB' };
+  }
+  if (!model) {
+    return { lossDb: 0, tag: 'Direct' };
+  }
+
+  const dxOv = globalOverrides?.alignmentDxUm;
+  const dyOv = globalOverrides?.alignmentDyUm;
+  const dzOv = globalOverrides?.alignmentGapZUm;
+
+  if (model.mode === 'manual' && model.manual) {
+    return {
+      lossDb: Math.max(0, model.manual.insertionLossDb),
+      tag: 'Manual dB',
+    };
+  }
+
+  if (model.mode === 'numerical-table' && model.numerical) {
+    const num = model.numerical;
+    if (num.tableId === BUILTIN_UHNA3_TABLE_ID) {
+      const res = evaluateUhna3Coupling({
+        waveguideWidthUm: num.waveguideWidthUm,
+        dxUm: dxOv !== undefined ? dxOv : num.dxUm,
+        dyUm: dyOv !== undefined ? dyOv : num.dyUm,
+        gapZUm: dzOv !== undefined ? dzOv : num.gapZUm,
+        indexMedium: num.indexMedium,
+        fpBound: num.fpBound,
+      });
+      return {
+        lossDb: res.lossDb,
+        te1Pct: res.te1ExcitationPct,
+        fpMinLossDb: res.fpMinLossDb,
+        fpMaxLossDb: res.fpMaxLossDb,
+        tag: `Lumerical UHNA3 (${num.indexMedium})`,
+      };
+    }
+    const csv = getLumericalCsv(num.tableId);
+    if (csv) {
+      const ev = evaluateLumericalCsvDataset(csv, {
+        Width_um: num.waveguideWidthUm,
+        Gap_z_um: dzOv !== undefined ? dzOv : num.gapZUm,
+        Offset_um: dxOv !== undefined ? dxOv : num.dxUm,
+        wavelength_nm: wavelengthNm,
+      });
+      return { lossDb: ev.lossDb, tag: `CSV: ${csv.name}` };
+    }
+    const table = getNumericalTable(num.tableId);
+    if (table) {
+      const ev = evaluateNumericalTableAtWavelength(table, wavelengthNm);
+      return { lossDb: ev.lossDb, tag: `Table: ${table.name}` };
+    }
+  }
+
+  if (model.analytic) {
+    const a = model.analytic;
+    const ev = analyticGaussianCouplingEfficiency({
+      w1Um: (a.sourceMfdUm ?? 4.1) * 0.5,
+      w2Um: (a.targetMfdUm ?? 4.1) * 0.5,
+      wavelengthNm,
+      dxUm: dxOv !== undefined ? dxOv : a.dxUm,
+      dyUm: dyOv !== undefined ? dyOv : a.dyUm,
+      gapZUm: dzOv !== undefined ? dzOv : a.gapZUm,
+      tiltMrad: a.tiltMrad,
+      nMedium: a.nMedium,
+      nFacet: a.nFacet,
+      arCoated: a.arCoated,
+    });
+    return { lossDb: ev.lossDb, tag: 'Analytic Overlap' };
+  }
+
+  return { lossDb: 0, tag: 'Direct' };
+}
+
+function computeFiberLinkLossDb(
+  cfg: FiberLinkConfig,
+  physicsMode: PhysicsMode
+): number {
+  if (physicsMode === 'ideal-lossless') return 0;
+  const propLoss = cfg.attenuationDbPerM * Math.max(0, cfg.lengthM);
+  const conn = getConnectorLossAndReturnLoss(cfg.connector).insertionLossDb;
+  // Macro-bend loss rises exponentially below critical radius (~15 mm for SMF28, ~8 mm for UHNA3)
+  const rCrit = cfg.preset === 'uhna3' ? 8 : 15;
+  const bendLoss =
+    cfg.bendRadiusMm < rCrit
+      ? Math.min(20, 0.5 * Math.exp((rCrit - cfg.bendRadiusMm) * 0.55))
+      : 0;
+  return propLoss + conn + bendLoss;
+}
+
+export function solveOpticalCircuit(
+  circuit: SimuViewCircuit,
+  globalOverrides?: Partial<OpticalParams>
+): CircuitSolverResult {
+  const physicsMode: PhysicsMode =
+    globalOverrides?.physicsMode ?? circuit.physicsMode ?? 'realistic';
+  const isIdeal = physicsMode === 'ideal-lossless';
+
+  // Resolve node physics
+  const nodeMeta = new Map<
+    string,
+    {
+      node: CircuitNode;
+      primitiveType: PhysicsPrimitiveType;
+      physics: Record<string, number | string | boolean>;
+      ports: string[];
+    }
+  >();
+
+  let wavelengthNm = globalOverrides?.wavelengthNm ?? 1550;
+  let spatialMode: SpatialModeType = globalOverrides?.laserMode ?? 'TEM00';
+  let linewidthMhz = globalOverrides?.laserLinewidthMhz ?? 0.1;
+
+  const sourceNodes: string[] = [];
+  let primaryPolarizerId: string | null = null;
+  let primaryDetectorId: string | null = null;
+
+  for (const node of circuit.nodes) {
+    const item = getCatalogItem(node.partNumber);
+    if (!item) continue;
+    const resolved = resolveNodePhysics(node, item);
+    nodeMeta.set(node.id, {
+      node,
+      primitiveType: resolved.primitiveType,
+      physics: resolved.physics,
+      ports: item.ports.map((p) => p.id),
+    });
+
+    if (resolved.primitiveType === 'laser-source') {
+      sourceNodes.push(node.id);
+      if (sourceNodes.length === 1) {
+        wavelengthNm = globalOverrides?.wavelengthNm ?? numParam(resolved.physics, 'wavelengthNm', 1550);
+        spatialMode = (globalOverrides?.laserMode ??
+          strParam(resolved.physics, 'spatialMode', 'TEM00')) as SpatialModeType;
+        linewidthMhz =
+          globalOverrides?.laserLinewidthMhz ??
+          numParam(resolved.physics, 'linewidthMhz', 0.1);
+      }
+    } else if (resolved.primitiveType === 'polarizer' && !primaryPolarizerId) {
+      primaryPolarizerId = node.id;
+    } else if (
+      (resolved.primitiveType === 'detector' ||
+        resolved.primitiveType === 'beam-profiler' ||
+        resolved.primitiveType === 'farfield-screen') &&
+      !primaryDetectorId
+    ) {
+      primaryDetectorId = node.id;
+    }
+  }
+
+  // Index every physical port as 2 polarization modes (H=0, V=1)
+  const portIndexMap = new Map<string, number>();
+  const portKeys: string[] = [];
+  for (const [nodeId, meta] of nodeMeta.entries()) {
+    for (const portId of meta.ports) {
+      const key = `${nodeId}::${portId}`;
+      portIndexMap.set(key, portKeys.length);
+      portKeys.push(key);
+    }
+  }
+
+  const dim = portKeys.length * 2;
+  const A: Complex[][] = Array.from({ length: dim }, () =>
+    Array.from({ length: dim }, () => ({ re: 0, im: 0 }))
+  );
+  for (let i = 0; i < dim; i += 1) {
+    A[i][i] = { re: 1, im: 0 };
+  }
+  const bVec: Complex[] = Array.from({ length: dim }, () => ({ re: 0, im: 0 }));
+
+  // Helper to stamp a 2x2 Jones block into S at (outPort -> inPort)
+  const nodeSnapshots: Record<string, NodeMathSnapshot> = {};
+  const sBlocks: Array<{
+    fromKey: string;
+    toKey: string;
+    J: JonesMatrix;
+  }> = [];
+
+  for (const [nodeId, meta] of nodeMeta.entries()) {
+    const pType = meta.primitiveType;
+    const ph = meta.physics;
+    const ports = meta.ports;
+
+    if (pType === 'laser-source') {
+      const pMw =
+        nodeId === sourceNodes[0] && globalOverrides?.laserPowerMw !== undefined
+          ? Math.max(0, globalOverrides.laserPowerMw)
+          : Math.max(0, numParam(ph, 'laserPowerMw', numParam(ph, 'powerMw', 10)));
+      const sopDeg = numParam(ph, 'sopAngleDeg', 0);
+      const ellDeg = numParam(ph, 'ellipticityDeg', 0);
+      const jVec = jonesFromLaser(sopDeg, ellDeg);
+      const amp = Math.sqrt(pMw);
+      const outPort = ports[0] ?? 'out';
+      const idx = portIndexMap.get(`${nodeId}::${outPort}`);
+      if (idx !== undefined) {
+        bVec[idx * 2] = cScale(jVec[0], amp);
+        bVec[idx * 2 + 1] = cScale(jVec[1], amp);
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        stokesOut: jonesStokes([cScale(jVec[0], amp), cScale(jVec[1], amp)]),
+        equations: ['\\mathbf{E}_0 = \\sqrt{P}\\begin{pmatrix}\\cos\\theta \\\\ \\sin\\theta\\,e^{i\\phi}\\end{pmatrix}'],
+        summaryValues: {
+          Power: `${pMw.toFixed(2)} mW`,
+          Wavelength: `${wavelengthNm.toFixed(1)} nm`,
+          Linewidth: `${linewidthMhz.toFixed(2)} MHz`,
+        },
+      };
+      continue;
+    }
+
+    if (pType === 'polarizer') {
+      const angleDeg =
+        nodeId === primaryPolarizerId && globalOverrides?.polarizerAngleDeg !== undefined
+          ? globalOverrides.polarizerAngleDeg
+          : numParam(ph, 'polarizerAngleDeg', 0);
+      const erDb = isIdeal ? 50 : numParam(ph, 'extinctionRatioDb', 40);
+      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.4);
+      const J = jonesPolarizer(angleDeg, erDb, ilDb);
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: J,
+        equations: ['\\mathbf{J}(\\theta) = \\mathbf{R}(-\\theta)\\begin{pmatrix}1 & 0\\\\0 & 10^{-\\text{ER}/20}\\end{pmatrix}\\mathbf{R}(\\theta)'],
+        summaryValues: { Angle: `${angleDeg.toFixed(1)} deg`, IL: `${ilDb.toFixed(2)} dB` },
+      };
+      continue;
+    }
+
+    if (pType === 'waveplate') {
+      const retDeg = numParam(ph, 'retardanceDeg', 180);
+      const fastDeg = numParam(ph, 'fastAxisDeg', 0);
+      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.1);
+      const J = jonesWaveplate(retDeg, fastDeg, ilDb);
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: J,
+        equations: ['\\mathbf{J} = \\mathbf{R}(-\\theta)\\begin{pmatrix}1 & 0\\\\0 & e^{-i\\Gamma}\\end{pmatrix}\\mathbf{R}(\\theta)'],
+        summaryValues: { Retardance: `${retDeg} deg`, FastAxis: `${fastDeg} deg` },
+      };
+      continue;
+    }
+
+    if (pType === 'mirror') {
+      const refl = isIdeal ? 1.0 : numParam(ph, 'reflectivity', 0.995);
+      const J = jonesMirror(refl, Math.PI);
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: J,
+        equations: ['\\mathbf{J}_{\\text{mirror}} = \\sqrt{R}\\begin{pmatrix}-1 & 0\\\\0 & 1\\end{pmatrix}'],
+        summaryValues: { Reflectivity: `${(refl * 100).toFixed(2)}%` },
+      };
+      continue;
+    }
+
+    if (pType === 'beamsplitter') {
+      const split = Math.max(0.01, Math.min(0.99, numParam(ph, 'splitRatio', 0.5)));
+      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.15);
+      const isPbs = boolParam(ph, 'isPolarizing', false);
+      const ampLoss = Math.pow(10, -ilDb / 20);
+      const tAmp = Math.sqrt(split) * ampLoss;
+      const rAmp = Math.sqrt(1 - split) * ampLoss;
+
+      const jT = isPbs ? jonesPbsTransmitted(ilDb) : jonesScalar(c(tAmp, 0));
+      const jR = isPbs ? jonesPbsReflected(ilDb) : jonesScalar(cMul(C_I, c(rAmp, 0)));
+
+      // Standard 4-port cube: in (-X), out-t (+X), out-r (+Z), in-b (-Z)
+      if (ports.includes('in') && ports.includes('out-t')) {
+        sBlocks.push({ fromKey: `${nodeId}::in`, toKey: `${nodeId}::out-t`, J: jT });
+        sBlocks.push({ fromKey: `${nodeId}::out-t`, toKey: `${nodeId}::in`, J: jT });
+      }
+      if (ports.includes('in') && ports.includes('out-r')) {
+        sBlocks.push({ fromKey: `${nodeId}::in`, toKey: `${nodeId}::out-r`, J: jR });
+        sBlocks.push({ fromKey: `${nodeId}::out-r`, toKey: `${nodeId}::in`, J: jR });
+      }
+      if (ports.includes('in-b') && ports.includes('out-r')) {
+        sBlocks.push({ fromKey: `${nodeId}::in-b`, toKey: `${nodeId}::out-r`, J: jT });
+        sBlocks.push({ fromKey: `${nodeId}::out-r`, toKey: `${nodeId}::in-b`, J: jT });
+      }
+      if (ports.includes('in-b') && ports.includes('out-t')) {
+        sBlocks.push({ fromKey: `${nodeId}::in-b`, toKey: `${nodeId}::out-t`, J: jR });
+        sBlocks.push({ fromKey: `${nodeId}::out-t`, toKey: `${nodeId}::in-b`, J: jR });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: jT,
+        equations: ['|t|^2 + |r|^2 = 10^{-\\text{IL}/10}, \\quad r = i\\sqrt{1-T}'],
+        summaryValues: {
+          Split: `${(split * 100).toFixed(0)}/${((1 - split) * 100).toFixed(0)}`,
+          Type: isPbs ? 'PBS' : 'NPBS',
+        },
+      };
+      continue;
+    }
+
+    if (pType === 'fiber-coupler') {
+      const split = Math.max(0.01, Math.min(0.99, numParam(ph, 'splitRatio', 0.5)));
+      const ilDb = isIdeal ? 0 : numParam(ph, 'excessLossDb', 0.2);
+      const amp = Math.pow(10, -ilDb / 20);
+      const j1 = jonesScalar(c(amp * Math.sqrt(split), 0));
+      const j2 = jonesScalar(c(0, amp * Math.sqrt(1 - split)));
+      if (ports.length >= 3) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J: j1 });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[2]}`, J: j2 });
+      }
+      continue;
+    }
+
+    if (pType === 'isolator') {
+      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.6);
+      const isoDb = isIdeal ? 60 : numParam(ph, 'isolationDb', 38);
+      const jFwd = jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
+      const jRev = jonesScalar(c(Math.pow(10, -isoDb / 20), 0));
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J: jFwd });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J: jRev });
+      }
+      continue;
+    }
+
+    if (pType === 'waveguide' || pType === 'opa-array' || pType === 'phase-shifter') {
+      const lenMm = numParam(ph, 'lengthMm', 10);
+      const lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3);
+      const ilDb = pType === 'opa-array' ? (isIdeal ? 0 : numParam(ph, 'insertionLossDb', 1.5)) : (lenMm / 10) * lossCm;
+      const nEff = numParam(ph, 'nEff', 1.62);
+      const phaseUser =
+        (globalOverrides?.phaseShiftRad ?? 0) + numParam(ph, 'phaseShiftRad', 0);
+      const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
+      const amp = Math.pow(10, -ilDb / 20);
+      const J = jonesScalar(cFromPolar(amp, beta * lenMm + phaseUser));
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: J,
+        equations: ['S_{21} = 10^{-\\alpha L/20}\\,e^{i\\beta L}'],
+        summaryValues: { n_eff: nEff.toFixed(2), Loss: `${ilDb.toFixed(2)} dB` },
+      };
+      continue;
+    }
+
+    // Pass-through: thin-lens, fiber-port, stage-alignment
+    if (
+      pType === 'thin-lens' ||
+      pType === 'fiber-port' ||
+      pType === 'stage-alignment'
+    ) {
+      let ilDb = 0;
+      if (!isIdeal) {
+        if (pType === 'thin-lens') {
+          const r = numParam(ph, 'arCoatingReflectivity', 0.0025);
+          ilDb = -10 * Math.log10(Math.max(0.5, 1 - 2 * r));
+        } else if (pType === 'fiber-port') {
+          ilDb = numParam(ph, 'arLossDb', 0.15);
+        }
+      }
+      const J = jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+    }
+  }
+
+  // Build C * S into A = I - C * S
+  // First map outgoing node ports -> incoming target ports via connections
+  const connAmpMap = new Map<
+    string,
+    {
+      conn: CircuitConnection;
+      amp: Complex;
+      lossDb: number;
+      phaseRad: number;
+      lengthMm: number;
+      te1Pct?: number;
+      fpMinLossDb?: number;
+      fpMaxLossDb?: number;
+      transitionTag: string;
+    }
+  >();
+
+  for (const conn of circuit.connections) {
+    const nFrom = nodeMeta.get(conn.fromNodeId);
+    const nTo = nodeMeta.get(conn.toNodeId);
+    if (!nFrom || !nTo) continue;
+
+    const dx = nTo.node.positionMm.x - nFrom.node.positionMm.x;
+    const dz = nTo.node.positionMm.z - nFrom.node.positionMm.z;
+    const geomLengthMm = Math.max(1, Math.hypot(dx, dz));
+
+    let totalLossDb = 0;
+    let physLengthMm = geomLengthMm + (conn.extraLengthMm ?? 0);
+    let nEff = 1.00027;
+
+    if (conn.medium !== 'free-space') {
+      const fCfg = conn.fiberConfig ?? createFiberLinkConfig(conn.medium);
+      totalLossDb += computeFiberLinkLossDb(fCfg, physicsMode);
+      physLengthMm = fCfg.lengthM * 1000 + (conn.extraLengthMm ?? 0);
+      nEff = 1.468;
+    }
+
+    const tStart = evaluateTransitionLoss(
+      conn.transitionStart,
+      physicsMode,
+      wavelengthNm,
+      globalOverrides
+    );
+    const tEnd = evaluateTransitionLoss(
+      conn.transitionEnd,
+      physicsMode,
+      wavelengthNm,
+      globalOverrides
+    );
+    totalLossDb += tStart.lossDb + tEnd.lossDb;
+
+    // Optional phase shift override on lower MZI arm if connection id contains 'lower'
+    const extraPhase =
+      conn.id.includes('lower') && globalOverrides?.phaseShiftRad !== undefined
+        ? globalOverrides.phaseShiftRad
+        : 0;
+
+    const k0Mm = (2 * Math.PI) / Math.max(0.4e-3, wavelengthNm * 1e-6);
+    const phaseRad = k0Mm * nEff * physLengthMm + extraPhase;
+    const mag = Math.pow(10, -totalLossDb / 20);
+    const amp = cFromPolar(mag, phaseRad);
+
+    connAmpMap.set(conn.id, {
+      conn,
+      amp,
+      lossDb: totalLossDb,
+      phaseRad,
+      lengthMm: physLengthMm,
+      te1Pct: tEnd.te1Pct ?? tStart.te1Pct,
+      fpMinLossDb: tEnd.fpMinLossDb ?? tStart.fpMinLossDb,
+      fpMaxLossDb: tEnd.fpMaxLossDb ?? tStart.fpMaxLossDb,
+      transitionTag:
+        tEnd.tag !== 'Direct' ? tEnd.tag : tStart.tag !== 'Direct' ? tStart.tag : conn.medium,
+    });
+  }
+
+  // Stamp C * S: for every S block (inKey -> outKey) and every connection (outKey -> nextInKey)
+  const connByFrom = new Map<string, CircuitConnection[]>();
+  for (const conn of circuit.connections) {
+    const k = `${conn.fromNodeId}::${conn.fromPortId}`;
+    const list = connByFrom.get(k) ?? [];
+    list.push(conn);
+    connByFrom.set(k, list);
+  }
+
+  for (const blk of sBlocks) {
+    const inIdx = portIndexMap.get(blk.fromKey);
+    if (inIdx === undefined) continue;
+    const outConns = connByFrom.get(blk.toKey) ?? [];
+    for (const conn of outConns) {
+      const cInfo = connAmpMap.get(conn.id);
+      const nextInIdx = portIndexMap.get(`${conn.toNodeId}::${conn.toPortId}`);
+      if (!cInfo || nextInIdx === undefined) continue;
+      // Subtract C * S from A[nextInIdx, inIdx]
+      for (let r = 0; r < 2; r += 1) {
+        for (let col = 0; col < 2; col += 1) {
+          const cs = cMul(cInfo.amp, blk.J[r][col]);
+          A[nextInIdx * 2 + r][inIdx * 2 + col] = cSub(
+            A[nextInIdx * 2 + r][inIdx * 2 + col],
+            cs
+          );
+        }
+      }
+    }
+  }
+
+  // Propagate source excitation bVec through outgoing connections into rhs[toPort]
+  const rhs: Complex[] = Array.from({ length: dim }, () => ({ re: 0, im: 0 }));
+  for (const conn of circuit.connections) {
+    const fromIdx = portIndexMap.get(`${conn.fromNodeId}::${conn.fromPortId}`);
+    const toIdx = portIndexMap.get(`${conn.toNodeId}::${conn.toPortId}`);
+    const cInfo = connAmpMap.get(conn.id);
+    if (fromIdx === undefined || toIdx === undefined || !cInfo) continue;
+    const sH = bVec[fromIdx * 2];
+    const sV = bVec[fromIdx * 2 + 1];
+    if (sH.re !== 0 || sH.im !== 0 || sV.re !== 0 || sV.im !== 0) {
+      rhs[toIdx * 2] = cAdd(rhs[toIdx * 2], cMul(cInfo.amp, sH));
+      rhs[toIdx * 2 + 1] = cAdd(rhs[toIdx * 2 + 1], cMul(cInfo.amp, sV));
+    }
+  }
+
+  const bSolvedInput = solveComplexLinearSystem(A, rhs);
+
+  // Compute outgoing waves at every port: bOut = S * a + bSrc
+  const portOutWaves: JonesVector[] = Array.from({ length: portKeys.length }, (_, i) => [
+    bVec[i * 2],
+    bVec[i * 2 + 1],
+  ]);
+
+  for (const blk of sBlocks) {
+    const inIdx = portIndexMap.get(blk.fromKey);
+    const outIdx = portIndexMap.get(blk.toKey);
+    if (inIdx === undefined || outIdx === undefined) continue;
+    const aIn: JonesVector = [bSolvedInput[inIdx * 2], bSolvedInput[inIdx * 2 + 1]];
+    const contrib = jonesApply(blk.J, aIn);
+    portOutWaves[outIdx] = [
+      cAdd(portOutWaves[outIdx][0], contrib[0]),
+      cAdd(portOutWaves[outIdx][1], contrib[1]),
+    ];
+  }
+
+  // Connection & node powers
+  const nodePowerMw: Record<string, number> = {};
+  const nodeStokes: Record<string, StokesParameters> = {};
+  const connectionPowerMw: Record<string, number> = {};
+  const connectionPhaseRad: Record<string, number> = {};
+  const connectionLossDb: Record<string, number> = {};
+  const linkSnapshots: Record<string, LinkMathSnapshot> = {};
+
+  for (const node of circuit.nodes) {
+    nodePowerMw[node.id] = 0;
+  }
+
+  for (const [nodeId, meta] of nodeMeta.entries()) {
+    if (meta.primitiveType === 'laser-source') {
+      const outIdx = portIndexMap.get(`${nodeId}::${meta.ports[0] ?? 'out'}`);
+      if (outIdx !== undefined) {
+        const w = portOutWaves[outIdx];
+        nodePowerMw[nodeId] = cAbs2(w[0]) + cAbs2(w[1]);
+        nodeStokes[nodeId] = jonesStokes(w);
+      }
+    }
+  }
+
+  for (const [connId, info] of connAmpMap.entries()) {
+    const fromIdx = portIndexMap.get(`${info.conn.fromNodeId}::${info.conn.fromPortId}`);
+    const toIdx = portIndexMap.get(`${info.conn.toNodeId}::${info.conn.toPortId}`);
+    let pConn = 0;
+    let phConn = info.phaseRad;
+    if (fromIdx !== undefined && toIdx !== undefined) {
+      const wFrom = portOutWaves[fromIdx];
+      const wDelivered: JonesVector = [cMul(info.amp, wFrom[0]), cMul(info.amp, wFrom[1])];
+      pConn = cAbs2(wDelivered[0]) + cAbs2(wDelivered[1]);
+      phConn = cArg(wDelivered[0]);
+      nodePowerMw[info.conn.toNodeId] = (nodePowerMw[info.conn.toNodeId] ?? 0) + pConn;
+      nodeStokes[info.conn.toNodeId] = jonesStokes(wDelivered);
+    }
+    connectionPowerMw[connId] = pConn;
+    connectionPhaseRad[connId] = phConn;
+    connectionLossDb[connId] = info.lossDb;
+    linkSnapshots[connId] = {
+      connectionId: connId,
+      label: `${info.conn.fromNodeId} -> ${info.conn.toNodeId}`,
+      medium: info.conn.medium,
+      lengthMm: info.lengthMm,
+      lossDb: info.lossDb,
+      phaseRad: phConn,
+      transitionMode: info.transitionTag,
+      te1Pct: info.te1Pct,
+      fpMinLossDb: info.fpMinLossDb,
+      fpMaxLossDb: info.fpMaxLossDb,
+    };
+  }
+
+  // ABCD Gaussian beam radius propagation along free-space segments
+  const connectionRadiusProfileMm: Record<string, number[]> = {};
+  let detectedSpotRadiusMm = 0.45;
+  if (sourceNodes.length > 0) {
+    const srcMeta = nodeMeta.get(sourceNodes[0]);
+    const w0Mm = srcMeta ? numParam(srcMeta.physics, 'waistMm', 0.45) : 0.45;
+    const m2 = srcMeta ? numParam(srcMeta.physics, 'm2', 1.05) : 1.05;
+    const qMap = new Map<string, Complex>();
+    qMap.set(sourceNodes[0], createWaistQ(w0Mm, wavelengthNm, m2));
+
+    const visitedQ = new Set<string>();
+    const qQueue = [sourceNodes[0]];
+    while (qQueue.length > 0) {
+      const curId = qQueue.shift()!;
+      if (visitedQ.has(curId)) continue;
+      visitedQ.add(curId);
+      let qCur = qMap.get(curId);
+      if (!qCur) continue;
+
+      const curMeta = nodeMeta.get(curId);
+      if (curMeta?.primitiveType === 'thin-lens') {
+        const fMm = numParam(curMeta.physics, 'focalLengthMm', 50);
+        const apMm = numParam(curMeta.physics, 'apertureMm', 22.8);
+        const wAtLens = beamRadiusFromQ(qCur, wavelengthNm, m2);
+        const tAp = isIdeal ? 1.0 : apertureClippingTransmission(wAtLens, apMm);
+        qCur = abcdApplyQ(abcdThinLens(fMm), qCur);
+        const wAfter = beamRadiusFromQ(qCur, wavelengthNm, m2);
+        nodeSnapshots[curId] = {
+          nodeId: curId,
+          label: curMeta.node.label ?? curMeta.node.partNumber,
+          primitiveType: 'thin-lens',
+          beamRadiusInMm: wAtLens,
+          beamRadiusOutMm: wAfter,
+          equations: ['\\mathbf{M} = \\begin{pmatrix}1 & 0\\\\-1/f & 1\\end{pmatrix}, \\quad q_{\\text{out}} = \\frac{Aq_{\\text{in}}+B}{Cq_{\\text{in}}+D}'],
+          summaryValues: {
+            f: `${fMm} mm`,
+            w_in: `${wAtLens.toFixed(3)} mm`,
+            ApertureT: `${(tAp * 100).toFixed(1)}%`,
+          },
+        };
+      }
+
+      for (const conn of circuit.connections) {
+        if (conn.fromNodeId !== curId) continue;
+        const cInfo = connAmpMap.get(conn.id);
+        if (!cInfo) continue;
+        if (conn.medium === 'free-space') {
+          const prof = sampleGaussianProfileMm(qCur, cInfo.lengthMm, wavelengthNm, m2, 10);
+          connectionRadiusProfileMm[conn.id] = prof;
+          const qEnd = abcdApplyQ(abcdFreeSpace(cInfo.lengthMm), qCur);
+          qMap.set(conn.toNodeId, qEnd);
+          if (conn.toNodeId === primaryDetectorId) {
+            detectedSpotRadiusMm = beamRadiusFromQ(qEnd, wavelengthNm, m2);
+          }
+        }
+        qQueue.push(conn.toNodeId);
+      }
+    }
+  }
+
+  // Primary detector & polarizer readout
+  let primaryDetectorPowerMw = 0;
+  if (primaryDetectorId && nodePowerMw[primaryDetectorId] !== undefined) {
+    primaryDetectorPowerMw = nodePowerMw[primaryDetectorId];
+  } else {
+    for (const [id, meta] of nodeMeta.entries()) {
+      if (meta.primitiveType === 'opa-array') {
+        primaryDetectorPowerMw = nodePowerMw[id] ?? 0;
+        break;
+      }
+    }
+  }
+
+  let polarizerTransmission = 1.0;
+  if (primaryPolarizerId) {
+    const pMeta = nodeMeta.get(primaryPolarizerId);
+    const ang =
+      globalOverrides?.polarizerAngleDeg ??
+      (pMeta ? numParam(pMeta.physics, 'polarizerAngleDeg', 0) : 0);
+    const cosP = Math.cos((ang * Math.PI) / 180);
+    polarizerTransmission = Math.max(1e-5, cosP * cosP);
+  }
+
+  // Build per-transition dB waterfall along primary chain
+  const waterfall: WaterfallStage[] = [];
+  if (sourceNodes.length > 0) {
+    let curId = sourceNodes[0];
+    const seen = new Set<string>([curId]);
+    let prevPowerMw = nodePowerMw[curId] ?? 10;
+    let steps = 0;
+    while (steps < 16) {
+      steps += 1;
+      const nextConn = circuit.connections.find(
+        (c) => c.fromNodeId === curId && !seen.has(c.toNodeId)
+      );
+      if (!nextConn) break;
+      const cInfo = connAmpMap.get(nextConn.id);
+      const nextPowerMw = nodePowerMw[nextConn.toNodeId] ?? 0;
+      const inDbm = mwToDbmSafe(prevPowerMw);
+      const outDbm = mwToDbmSafe(nextPowerMw);
+      const toMeta = nodeMeta.get(nextConn.toNodeId);
+      waterfall.push({
+        id: nextConn.id,
+        label: toMeta?.node.label ?? toMeta?.node.partNumber ?? nextConn.toNodeId,
+        detail: cInfo?.transitionTag ?? nextConn.medium,
+        modelTag: isIdeal ? 'Ideal' : cInfo?.transitionTag ?? nextConn.medium,
+        inputDbm: inDbm,
+        outputDbm: outDbm,
+        lossDb: Math.max(0, inDbm - outDbm),
+        te1Pct: cInfo?.te1Pct,
+      });
+      seen.add(nextConn.toNodeId);
+      curId = nextConn.toNodeId;
+      prevPowerMw = nextPowerMw;
+    }
+  }
+
+  // Track Fabry-Perot uncertainty margin across Air-gap UHNA3 transitions
+  let fpMinDeltaDb = 0;
+  let fpMaxDeltaDb = 0;
+  for (const info of connAmpMap.values()) {
+    if (info.fpMinLossDb !== undefined && info.fpMaxLossDb !== undefined) {
+      fpMinDeltaDb += Math.max(0, info.lossDb - info.fpMinLossDb);
+      fpMaxDeltaDb += Math.max(0, info.fpMaxLossDb - info.lossDb);
+    }
+  }
+  const primaryDbm = mwToDbmSafe(primaryDetectorPowerMw);
+  const fpBestPowerDbm = primaryDbm + fpMinDeltaDb;
+  const fpWorstPowerDbm = primaryDbm - fpMaxDeltaDb;
+  const totalFpUncertaintyDb = (fpMinDeltaDb + fpMaxDeltaDb) * 0.5;
+
+  return {
+    physicsMode,
+    wavelengthNm,
+    spatialMode,
+    nodePowerMw,
+    nodeStokes,
+    connectionPowerMw,
+    connectionPhaseRad,
+    connectionLossDb,
+    connectionRadiusProfileMm,
+    primaryDetectorPowerMw,
+    primaryDetectorPowerDbm: primaryDbm,
+    fpBestPowerDbm,
+    fpWorstPowerDbm,
+    totalFpUncertaintyDb,
+    polarizerTransmission,
+    detectedSpotRadiusMm,
+    waterfall,
+    nodeSnapshots,
+    linkSnapshots,
+  };
+}
+
+export function solveSpectrumSweep(
+  circuit: SimuViewCircuit,
+  globalOverrides: Partial<OpticalParams> | undefined,
+  lambdaStartNm = 1520,
+  lambdaEndNm = 1580,
+  points = 97
+): SpectrumSweepResult {
+  const wavelengthsNm: number[] = [];
+  const powerDbm: number[] = [];
+  let peakDbm = -Infinity;
+  let minDbm = Infinity;
+
+  for (let i = 0; i < points; i += 1) {
+    const lam = lambdaStartNm + (i / (points - 1)) * (lambdaEndNm - lambdaStartNm);
+    const res = solveOpticalCircuit(circuit, { ...globalOverrides, wavelengthNm: lam });
+    wavelengthsNm.push(lam);
+    powerDbm.push(res.primaryDetectorPowerDbm);
+    if (res.primaryDetectorPowerDbm > peakDbm) peakDbm = res.primaryDetectorPowerDbm;
+    if (res.primaryDetectorPowerDbm < minDbm) minDbm = res.primaryDetectorPowerDbm;
+  }
+
+  // Estimate FSR from local maxima
+  const peaks: number[] = [];
+  for (let i = 1; i < powerDbm.length - 1; i += 1) {
+    if (powerDbm[i] > powerDbm[i - 1] && powerDbm[i] >= powerDbm[i + 1] && powerDbm[i] > peakDbm - 6) {
+      peaks.push(wavelengthsNm[i]);
+    }
+  }
+  const estimatedFsrNm =
+    peaks.length >= 2 ? Math.abs(peaks[1] - peaks[0]) : null;
+
+  return {
+    wavelengthsNm,
+    powerDbm,
+    peakDbm: Number.isFinite(peakDbm) ? peakDbm : -60,
+    minDbm: Number.isFinite(minDbm) ? minDbm : -60,
+    extinctionDb: Number.isFinite(peakDbm - minDbm) ? Math.max(0, peakDbm - minDbm) : 0,
+    estimatedFsrNm,
+  };
+}
+
+export function evaluateBeamProfilerGrid(
+  solverResult: CircuitSolverResult,
+  gridSize = 64,
+  windowHalfMm = 2.0
+): Float32Array {
+  const out = new Float32Array(gridSize * gridSize);
+  const wMm = Math.max(0.05, solverResult.detectedSpotRadiusMm);
+  const mode = solverResult.spatialMode;
+  for (let y = 0; y < gridSize; y += 1) {
+    const yMm = ((y / (gridSize - 1)) * 2 - 1) * windowHalfMm;
+    for (let x = 0; x < gridSize; x += 1) {
+      const xMm = ((x / (gridSize - 1)) * 2 - 1) * windowHalfMm;
+      out[y * gridSize + x] = evaluateTransverseModeIntensity(mode, xMm, yMm, wMm);
+    }
+  }
+  return out;
+}
