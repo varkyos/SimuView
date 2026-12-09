@@ -1,4 +1,4 @@
-import { BookOpen, Camera, Database, Eye, EyeOff, Sigma } from 'lucide-react';
+import { BookOpen, Camera, Database, Eye, EyeOff, Radio, Sigma } from 'lucide-react';
 import type { SimuViewCircuit } from '../circuit/circuitSchema';
 import type {
   CameraPresetId,
@@ -47,6 +47,9 @@ export interface HudOverlayProps {
   presentationMode?: boolean;
   onTogglePresentation?: () => void;
   onCapturePng?: () => void;
+  floatingFarFieldOpen?: boolean;
+  onToggleFloatingFarField?: () => void;
+  onOpenStandaloneFarField?: () => void;
 }
 
 export function HudOverlay({
@@ -78,6 +81,9 @@ export function HudOverlay({
   presentationMode = false,
   onTogglePresentation,
   onCapturePng,
+  floatingFarFieldOpen = false,
+  onToggleFloatingFarField,
+  onOpenStandaloneFarField,
 }: HudOverlayProps) {
   const { params } = state;
   const { opa } = telemetry;
@@ -210,6 +216,19 @@ export function HudOverlay({
               <Camera size={13} />
             </button>
           )}
+          {onToggleFloatingFarField && (
+            <button
+              type="button"
+              className={`hud-glass hud-icon-btn${floatingFarFieldOpen ? ' ffm-btn-active' : ''}`}
+              onClick={onToggleFloatingFarField}
+              title="Toggle Floating Far-Field Monitor Window (PNG & GIF)"
+              aria-label="Toggle Floating Far-Field Monitor"
+              aria-pressed={floatingFarFieldOpen}
+            >
+              <Radio size={13} />
+              <span className="hud-action-label">Float FF</span>
+            </button>
+          )}
           {onOpenManual && (
             <button
               type="button"
@@ -251,6 +270,8 @@ export function HudOverlay({
         params={params}
         telemetry={telemetry}
         activeCircuit={activeCircuit}
+        onOpenFloatingFarField={onToggleFloatingFarField}
+        onOpenStandaloneFarField={onOpenStandaloneFarField}
       />
 
       {/* Bottom-Center Camera Presets Bar + Subtle Orbit Hint */}

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Crosshair, LineChart, Radio } from 'lucide-react';
+import { Activity, Crosshair, ExternalLink, LineChart, Maximize2, Radio } from 'lucide-react';
 import type { SimuViewCircuit } from '../circuit/circuitSchema';
 import {
   evaluateBeamProfilerGrid,
@@ -16,6 +16,8 @@ export interface DetectorReadoutProps {
   params: OpticalParams;
   telemetry: OpticalTelemetry;
   activeCircuit?: SimuViewCircuit;
+  onOpenFloatingFarField?: () => void;
+  onOpenStandaloneFarField?: () => void;
 }
 
 type InstrumentTab = 'power' | 'osa' | 'profiler' | 'opa';
@@ -69,7 +71,13 @@ function computeAf1dPower(n: number, psi: number): number {
   return ratio * ratio;
 }
 
-export function DetectorReadout({ params, telemetry, activeCircuit }: DetectorReadoutProps) {
+export function DetectorReadout({
+  params,
+  telemetry,
+  activeCircuit,
+  onOpenFloatingFarField,
+  onOpenStandaloneFarField,
+}: DetectorReadoutProps) {
   const isOpa = params.outputMode === 'opa';
   const [activeTab, setActiveTab] = useState<InstrumentTab>(isOpa ? 'opa' : 'power');
   const is2D = params.opaTopology === '2d';
@@ -583,16 +591,42 @@ export function DetectorReadout({ params, telemetry, activeCircuit }: DetectorRe
         <div className="hud-opa-viz-box">
           <div className="hud-opa-viz-head">
             <span className="hud-scope-label">Far-Field |AF(θ)|²</span>
-            <span ref={ffBadgeRef} className="hud-mode-badge hud-mono">
-              FAST CPU
-            </span>
+            <div className="hud-opa-viz-actions">
+              <span ref={ffBadgeRef} className="hud-mode-badge hud-mono">
+                FAST CPU
+              </span>
+              {onOpenFloatingFarField && (
+                <button
+                  type="button"
+                  className="hud-ff-mini-btn"
+                  onClick={onOpenFloatingFarField}
+                  title="Pop out Far-Field Monitor as floating window"
+                  aria-label="Open Floating Far-Field Monitor"
+                >
+                  <ExternalLink size={11} />
+                </button>
+              )}
+              {onOpenStandaloneFarField && (
+                <button
+                  type="button"
+                  className="hud-ff-mini-btn"
+                  onClick={onOpenStandaloneFarField}
+                  title="Open Standalone Far-Field Screen & GIF Studio"
+                  aria-label="Open Standalone Far-Field Screen"
+                >
+                  <Maximize2 size={11} />
+                </button>
+              )}
+            </div>
           </div>
           <div className="hud-opa-viz-row">
             <canvas
               ref={ffCanvasRef}
               width={64}
               height={64}
-              className="hud-ff-canvas"
+              className={`hud-ff-canvas${onOpenFloatingFarField ? ' is-clickable' : ''}`}
+              onClick={onOpenFloatingFarField}
+              title={onOpenFloatingFarField ? 'Click to pop out Far-Field Monitor' : undefined}
               aria-label="Live 2D OPA Far-Field intensity heatmap"
             />
             <canvas

@@ -1,6 +1,6 @@
-import { Box, PenTool } from 'lucide-react';
+import { Box, PenTool, Radio } from 'lucide-react';
 
-export type WorkspaceMode = '3d' | 'designer';
+export type WorkspaceMode = '3d' | 'designer' | 'farfield';
 
 export interface WorkspaceSwitcherProps {
   workspaceMode: WorkspaceMode;
@@ -16,6 +16,8 @@ export function WorkspaceSwitcher({
   circuitPartCount,
 }: WorkspaceSwitcherProps) {
   const isDesigner = workspaceMode === 'designer';
+  const is3D = workspaceMode === '3d';
+  const isFarField = workspaceMode === 'farfield';
   const partLabel = circuitPartCount === 1 ? 'part' : 'parts';
 
   return (
@@ -33,17 +35,28 @@ export function WorkspaceSwitcher({
           onClick={() => onWorkspaceModeChange('designer')}
         >
           <PenTool size={13} strokeWidth={2.1} aria-hidden="true" />
-          <span>2D Circuit Designer</span>
+          <span>2D Designer</span>
         </button>
         <button
           type="button"
           role="tab"
-          aria-selected={!isDesigner}
-          className={`hud-ws-btn${!isDesigner ? ' is-active' : ''}`}
+          aria-selected={is3D}
+          className={`hud-ws-btn${is3D ? ' is-active' : ''}`}
           onClick={() => onWorkspaceModeChange('3d')}
         >
           <Box size={13} strokeWidth={2.1} aria-hidden="true" />
           <span>3D SimuView</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isFarField}
+          className={`hud-ws-btn${isFarField ? ' is-active is-cyan' : ''}`}
+          onClick={() => onWorkspaceModeChange('farfield')}
+          title="Open Standalone Far-Field Monitor & GIF Studio"
+        >
+          <Radio size={13} strokeWidth={2.1} aria-hidden="true" />
+          <span>Far-Field</span>
         </button>
       </div>
 

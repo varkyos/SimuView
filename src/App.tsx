@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { FarFieldMonitor } from './components/FarFieldMonitor';
 import { HudOverlay } from './components/HudOverlay';
 import { LumericalDataModal } from './components/LumericalDataModal';
 import { ManualModal } from './components/ManualModal';
@@ -70,6 +71,7 @@ export function App() {
   const [manualOpen, setManualOpen] = useState(false);
   const [presentationMode, setPresentationMode] = useState(false);
   const [selectedNodeId3D, setSelectedNodeId3D] = useState<string | null>(null);
+  const [floatingFarFieldOpen, setFloatingFarFieldOpen] = useState(false);
 
   const latestParamsRef = useRef<OpticalParams>(state.params);
   latestParamsRef.current = state.params;
@@ -82,6 +84,9 @@ export function App() {
 
   const flowSpeedRef = useRef<number>(state.flowSpeed);
   flowSpeedRef.current = state.flowSpeed;
+
+  const highRateFarFieldRef = useRef<boolean>(false);
+  highRateFarFieldRef.current = workspaceMode === 'farfield' || floatingFarFieldOpen;
 
   const solverResult = useMemo(
     () => solveOpticalCircuit(activeCircuit, state.params),
@@ -157,7 +162,7 @@ export function App() {
   }, [compiled]);
 
   useEffect(() => {
-    controllerRef.current?.setPaused(workspaceMode === 'designer');
+    controllerRef.current?.setPaused(workspaceMode !== '3d');
   }, [workspaceMode]);
 
   useEffect(() => {
@@ -191,7 +196,7 @@ export function App() {
       outputMode !== 'opa' ||
       scanMode === 'manual' ||
       !state.isPlaying ||
-      workspaceMode !== '3d'
+      workspaceMode === 'designer'
     ) {
       return;
     }
@@ -241,7 +246,8 @@ export function App() {
       };
       controllerRef.current?.setOpticalState(liveParams, computeOpticalTelemetry(liveParams));
 
-      if (now - lastHudEmit >= HUD_SCAN_SYNC_MS) {
+      const syncIntervalMs = highRateFarFieldRef.current ? 33 : HUD_SCAN_SYNC_MS;
+      if (now - lastHudEmit >= syncIntervalMs) {
         lastHudEmit = now;
 
         setState((prev) => {
@@ -392,47 +398,90 @@ export function App() {
         style={{ visibility: workspaceMode === '3d' ? 'visible' : 'hidden' }}
       />
       {workspaceMode === '3d' ? (
-        <HudOverlay
-          state={state}
+        <>
+          <HudOverlay
+            state={state}
+            telemetry={telemetry}
+            activeCircuit={activeCircuit}
+            gpuStats={gpuStats}
+            qualityMode={qualityMode}
+            onQualityModeChange={setQualityMode}
+            maxFps={maxFps}
+            onMaxFpsChange={setMaxFps}
+            gpuSelection={gpuSelection}
+            isSwitchingGpu={isSwitchingGpu}
+            onSelectGpu={handleSelectGpu}
+            workspaceMode={workspaceMode}
+            onWorkspaceModeChange={handleWorkspaceModeChange}
+            circuitName={activeCircuit.name}
+            circuitPartCount={activeCircuit.nodes.length}
+            hasOpaChip={compiled.hasOpaChip}
+            onTogglePlay={handleTogglePlay}
+            onFlowSpeedChange={handleFlowSpeedChange}
+            onToggleLabels={handleToggleLabels}
+            onSelectPreset={handleSelectPreset}
+            onUpdateParams={handleUpdateParams}
+            onResetParams={handleResetParams}
+            onOpenMath={() => setMathOpen(true)}
+            onOpenLumerical={() => setLumericalOpen(true)}
+            onOpenManual={() => setManualOpen(true)}
+            presentationMode={presentationMode}
+            onTogglePresentation={() => setPresentationMode((p) => !p)}
+            floatingFarFieldOpen={floatingFarFieldOpen}
+            onToggleFloatingFarField={() => setFloatingFarFieldOpen((open) => !open)}
+            onOpenStandaloneFarField={() => {
+              setFloatingFarFieldOpen(false);
+              setWorkspaceMode('farfield');
+            }}
+            onCapturePng={() => {
+              const url = controllerRef.current?.capturePublicationPng({
+                title: activeCircuit.name,
+                subtitle: `${state.params.wavelengthNm.toFixed(1)} nm · ${state.params.physicsMode}`,
+                readout: `${telemetry.detectedPowerDbm.toFixed(2)} dBm`,
+              });
+              if (url) {
+                const a = document.createElement('a');
+                a.href = url;
+                a.download = `${activeCircuit.id}-figure.png`;
+                a.click();
+              }
+            }}
+          />
+          {floatingFarFieldOpen && !presentationMode && (
+            <FarFieldMonitor
+              mode="floating"
+              params={state.params}
+              telemetry={telemetry}
+              isPlaying={state.isPlaying}
+              onTogglePlay={handleTogglePlay}
+              onUpdateParams={handleUpdateParams}
+              onResetParams={handleResetParams}
+              onSwitchMode={(nextMode) => {
+                if (nextMode === 'standalone') {
+                  setFloatingFarFieldOpen(false);
+                  setWorkspaceMode('farfield');
+                }
+              }}
+              onClose={() => setFloatingFarFieldOpen(false)}
+            />
+          )}
+        </>
+      ) : workspaceMode === 'farfield' ? (
+        <FarFieldMonitor
+          mode="standalone"
+          params={state.params}
           telemetry={telemetry}
-          activeCircuit={activeCircuit}
-          gpuStats={gpuStats}
-          qualityMode={qualityMode}
-          onQualityModeChange={setQualityMode}
-          maxFps={maxFps}
-          onMaxFpsChange={setMaxFps}
-          gpuSelection={gpuSelection}
-          isSwitchingGpu={isSwitchingGpu}
-          onSelectGpu={handleSelectGpu}
-          workspaceMode={workspaceMode}
-          onWorkspaceModeChange={handleWorkspaceModeChange}
-          circuitName={activeCircuit.name}
-          circuitPartCount={activeCircuit.nodes.length}
-          hasOpaChip={compiled.hasOpaChip}
+          isPlaying={state.isPlaying}
           onTogglePlay={handleTogglePlay}
-          onFlowSpeedChange={handleFlowSpeedChange}
-          onToggleLabels={handleToggleLabels}
-          onSelectPreset={handleSelectPreset}
           onUpdateParams={handleUpdateParams}
           onResetParams={handleResetParams}
-          onOpenMath={() => setMathOpen(true)}
-          onOpenLumerical={() => setLumericalOpen(true)}
-          onOpenManual={() => setManualOpen(true)}
-          presentationMode={presentationMode}
-          onTogglePresentation={() => setPresentationMode((p) => !p)}
-          onCapturePng={() => {
-            const url = controllerRef.current?.capturePublicationPng({
-              title: activeCircuit.name,
-              subtitle: `${state.params.wavelengthNm.toFixed(1)} nm · ${state.params.physicsMode}`,
-              readout: `${telemetry.detectedPowerDbm.toFixed(2)} dBm`,
-            });
-            if (url) {
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `${activeCircuit.id}-figure.png`;
-              a.click();
+          onSwitchMode={(nextMode) => {
+            if (nextMode === 'floating') {
+              setWorkspaceMode('3d');
+              setFloatingFarFieldOpen(true);
             }
           }}
+          onClose={() => setWorkspaceMode('3d')}
         />
       ) : (
         <>

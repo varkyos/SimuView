@@ -1,5 +1,8 @@
 {
   "name": "SimuView — 1550 nm Optical Characterization Benchtop",
   "description": "Interactive 3D/2D photonics optical characterization benchtop, circuit designer, and FDTD simulator for 1550 nm setups.",
-  "requestFramePermissions": []
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
 }
