@@ -1,4 +1,8 @@
 import { computeOpticalTelemetry } from '../physics/opticalEngine';
+import {
+  evaluateTflnFarField2D,
+  evaluateTflnFarFieldGrid,
+} from '../physics/tflnOpa4x4';
 import type { OpticalParams, OpticalTelemetry } from '../types/optics';
 
 export type FarFieldColormap =
@@ -237,15 +241,18 @@ export function sampleFarFieldPoint(
   const thZ = thetaZDeg * DEG_TO_RAD;
   const thY = thetaYDeg * DEG_TO_RAD;
 
-  const afZ = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(thZ) - opa.phaseStepZRad);
-  const cosZ = Math.max(0, Math.cos(thZ));
-
   let intensityLinear: number;
-  if (is2D) {
+  if (opa.tfln) {
+    intensityLinear = evaluateTflnFarField2D(opa.tfln, params.wavelengthNm, thZ, thY);
+  } else if (is2D) {
+    const afZ = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(thZ) - opa.phaseStepZRad);
+    const cosZ = Math.max(0, Math.cos(thZ));
     const afY = evalAf1dPower(opa.effectiveCountY, kPitch * Math.sin(thY) - opa.phaseStepYRad);
     const cosY = Math.max(0, Math.cos(thY));
     intensityLinear = clamp(afZ * afY * cosZ * cosY, 0, 1);
   } else {
+    const afZ = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(thZ) - opa.phaseStepZRad);
+    const cosZ = Math.max(0, Math.cos(thZ));
     const vertEnv = Math.exp(-thY * thY * 1.8);
     intensityLinear = clamp(afZ * cosZ * vertEnv, 0, 1);
   }
@@ -294,41 +301,6 @@ export function renderFarFieldFrame(
   const powerNorm = rawPower > 0 ? clamp(Math.pow(rawPower, 0.45), 0, 1.25) : 0;
   const wavelengthShift = clamp((params.wavelengthNm - 1550.0) / 30.0, -1, 1);
 
-  const afZPeak = new Float32Array(plotW);
-  const afZAvg = new Float32Array(plotW);
-  const stepZ = options.azSpanDeg / plotW;
-
-  for (let px = 0; px < plotW; px += 1) {
-    const centerZ = ((px + 0.5) / plotW - 0.5) * options.azSpanDeg;
-    const z0 = (centerZ - stepZ * 0.25) * DEG_TO_RAD;
-    const z1 = (centerZ + stepZ * 0.25) * DEG_TO_RAD;
-    const a0 = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(z0) - opa.phaseStepZRad) * Math.max(0, Math.cos(z0));
-    const a1 = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(z1) - opa.phaseStepZRad) * Math.max(0, Math.cos(z1));
-    afZPeak[px] = Math.max(a0, a1);
-    afZAvg[px] = 0.5 * (a0 + a1);
-  }
-
-  const afYPeak = new Float32Array(plotH);
-  const afYAvg = new Float32Array(plotH);
-  const stepY = options.elSpanDeg / plotH;
-
-  for (let py = 0; py < plotH; py += 1) {
-    const centerY = (0.5 - (py + 0.5) / plotH) * options.elSpanDeg;
-    const y0 = (centerY - stepY * 0.25) * DEG_TO_RAD;
-    const y1 = (centerY + stepY * 0.25) * DEG_TO_RAD;
-    let b0: number;
-    let b1: number;
-    if (is2D) {
-      b0 = evalAf1dPower(opa.effectiveCountY, kPitch * Math.sin(y0) - opa.phaseStepYRad) * Math.max(0, Math.cos(y0));
-      b1 = evalAf1dPower(opa.effectiveCountY, kPitch * Math.sin(y1) - opa.phaseStepYRad) * Math.max(0, Math.cos(y1));
-    } else {
-      b0 = Math.exp(-y0 * y0 * 1.8);
-      b1 = Math.exp(-y1 * y1 * 1.8);
-    }
-    afYPeak[py] = Math.max(b0, b1);
-    afYAvg[py] = 0.5 * (b0 + b1);
-  }
-
   // Build 256-entry RGB LUT for the active colormap so inner pixel loop is blazing fast
   const lutR = new Uint8Array(256);
   const lutG = new Uint8Array(256);
@@ -341,22 +313,90 @@ export function renderFarFieldFrame(
     lutB[i] = clamp(Math.round(tmpRgb[2] * 255), 0, 255);
   }
 
+  const afZPeak = new Float32Array(plotW);
+  const afYPeak = new Float32Array(plotH);
   const img = ctx.createImageData(plotW, plotH);
   const data = img.data;
-  let offset = 0;
 
-  for (let py = 0; py < plotH; py += 1) {
-    const fyPeak = afYPeak[py];
-    const fyAvg = afYAvg[py];
-    for (let px = 0; px < plotW; px += 1) {
-      // Blend peak & average so ultra-narrow N=64 beams never vanish between pixel centers
-      const raw = 0.55 * (afZPeak[px] * fyPeak) + 0.45 * (afZAvg[px] * fyAvg);
-      const norm = mapIntensityToNormalized(raw, powerNorm, options.scale);
+  if (opa.tfln) {
+    // Exact 16-emitter complex coherent summation (heterogeneous Si3N4/TFLN 4×4 PIC)
+    const tflnGrid = evaluateTflnFarFieldGrid(
+      opa.tfln,
+      params.wavelengthNm,
+      options.azSpanDeg,
+      options.elSpanDeg,
+      plotW,
+      plotH,
+    );
+    let offset = 0;
+    for (let i = 0; i < tflnGrid.length; i += 1) {
+      const norm = mapIntensityToNormalized(tflnGrid[i], powerNorm, options.scale);
       const lutIdx = Math.round(norm * 255);
       data[offset++] = lutR[lutIdx];
       data[offset++] = lutG[lutIdx];
       data[offset++] = lutB[lutIdx];
       data[offset++] = 255;
+    }
+
+    // Marginal 1D slices through the steered elevation (azimuth cut) and steered azimuth (elevation cut)
+    const steerElRad = clamp(params.steerElevationDeg, -35, 35) * DEG_TO_RAD;
+    const steerAzRad = clamp(params.steerAzimuthDeg, -45, 45) * DEG_TO_RAD;
+    for (let px = 0; px < plotW; px += 1) {
+      const thZ = (((px + 0.5) / plotW - 0.5) * options.azSpanDeg) * DEG_TO_RAD;
+      afZPeak[px] = evaluateTflnFarField2D(opa.tfln, params.wavelengthNm, thZ, steerElRad);
+    }
+    for (let py = 0; py < plotH; py += 1) {
+      const thY = ((0.5 - (py + 0.5) / plotH) * options.elSpanDeg) * DEG_TO_RAD;
+      afYPeak[py] = evaluateTflnFarField2D(opa.tfln, params.wavelengthNm, steerAzRad, thY);
+    }
+  } else {
+    // Separable 2x supersampled ULA evaluation
+    const afZAvg = new Float32Array(plotW);
+    const stepZ = options.azSpanDeg / plotW;
+
+    for (let px = 0; px < plotW; px += 1) {
+      const centerZ = ((px + 0.5) / plotW - 0.5) * options.azSpanDeg;
+      const z0 = (centerZ - stepZ * 0.25) * DEG_TO_RAD;
+      const z1 = (centerZ + stepZ * 0.25) * DEG_TO_RAD;
+      const a0 = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(z0) - opa.phaseStepZRad) * Math.max(0, Math.cos(z0));
+      const a1 = evalAf1dPower(opa.effectiveCountZ, kPitch * Math.sin(z1) - opa.phaseStepZRad) * Math.max(0, Math.cos(z1));
+      afZPeak[px] = Math.max(a0, a1);
+      afZAvg[px] = 0.5 * (a0 + a1);
+    }
+
+    const afYAvg = new Float32Array(plotH);
+    const stepY = options.elSpanDeg / plotH;
+
+    for (let py = 0; py < plotH; py += 1) {
+      const centerY = (0.5 - (py + 0.5) / plotH) * options.elSpanDeg;
+      const y0 = (centerY - stepY * 0.25) * DEG_TO_RAD;
+      const y1 = (centerY + stepY * 0.25) * DEG_TO_RAD;
+      let b0: number;
+      let b1: number;
+      if (is2D) {
+        b0 = evalAf1dPower(opa.effectiveCountY, kPitch * Math.sin(y0) - opa.phaseStepYRad) * Math.max(0, Math.cos(y0));
+        b1 = evalAf1dPower(opa.effectiveCountY, kPitch * Math.sin(y1) - opa.phaseStepYRad) * Math.max(0, Math.cos(y1));
+      } else {
+        b0 = Math.exp(-y0 * y0 * 1.8);
+        b1 = Math.exp(-y1 * y1 * 1.8);
+      }
+      afYPeak[py] = Math.max(b0, b1);
+      afYAvg[py] = 0.5 * (b0 + b1);
+    }
+
+    let offset = 0;
+    for (let py = 0; py < plotH; py += 1) {
+      const fyPeak = afYPeak[py];
+      const fyAvg = afYAvg[py];
+      for (let px = 0; px < plotW; px += 1) {
+        const raw = 0.55 * (afZPeak[px] * fyPeak) + 0.45 * (afZAvg[px] * fyAvg);
+        const norm = mapIntensityToNormalized(raw, powerNorm, options.scale);
+        const lutIdx = Math.round(norm * 255);
+        data[offset++] = lutR[lutIdx];
+        data[offset++] = lutG[lutIdx];
+        data[offset++] = lutB[lutIdx];
+        data[offset++] = 255;
+      }
     }
   }
 
@@ -542,13 +582,17 @@ export function renderFarFieldFrame(
       ctx.fillText(`${deg > 0 ? '+' : ''}${deg}°`, tx, xLabelY);
     }
 
-    // Axis title annotations
+    // Axis title annotations (placed in gutters so they never collide with degree ticks)
     ctx.fillStyle = '#64748b';
     ctx.font = '600 9px "JetBrains Mono", ui-monospace, monospace';
     ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
     ctx.fillText('θ_y', 6, plotY + 9);
-    ctx.textAlign = 'right';
-    ctx.fillText('θ_z (Azimuth)', plotX + plotW, xLabelY - (options.showSlices ? 0 : 0));
+    if (options.showSlices) {
+      ctx.fillText('θ_z', plotX + plotW + 10, xLabelY);
+    } else {
+      ctx.fillText('θ_z', 6, xLabelY);
+    }
   }
 
   // 8. Optional 1D Marginal Slice Plots (Bottom: Azimuth cut, Right: Elevation cut)
@@ -647,6 +691,8 @@ export function renderFarFieldFrame(
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
+    ctx.fillStyle = 'rgba(6, 10, 20, 0.78)';
+    ctx.fillRect(rightSliceX + 3, plotY + 2, rightSliceW - 6, 13);
     ctx.fillStyle = '#94a3b8';
     ctx.font = '600 8.5px "JetBrains Mono", ui-monospace, monospace';
     ctx.textAlign = 'center';
@@ -702,16 +748,20 @@ export function renderFarFieldFrame(
     ctx.lineTo(width, 30.5);
     ctx.stroke();
 
-    const topoStr = is2D
-      ? `2D ${opa.effectiveCountZ}×${opa.effectiveCountY}`
-      : `1D ${opa.effectiveCountZ}ch`;
+    const topoStr = opa.tfln
+      ? `TFLN 4×4 (FF=${opa.tfln.fillFactor.toFixed(2)})`
+      : is2D
+        ? `2D ${opa.effectiveCountZ}×${opa.effectiveCountY}`
+        : `1D ${opa.effectiveCountZ}ch`;
     const steerStr = is2D
       ? `θ=(${formatSignedDeg(params.steerAzimuthDeg)}, ${formatSignedDeg(params.steerElevationDeg)})`
       : `θ_z=${formatSignedDeg(params.steerAzimuthDeg)}`;
     const leftText = `FAR-FIELD |AF(θ)|² · ${topoStr} · d=${params.emitterPitchUm.toFixed(2)} µm · λ=${params.wavelengthNm.toFixed(1)} nm · ${steerStr}`;
     const rightText =
       options.highlightParamText ??
-      `FWHM ${opa.fwhmAzimuthDeg.toFixed(2)}° · ${opa.directivityDbi.toFixed(1)} dBi`;
+      (opa.tfln
+        ? `SLSR ${opa.tfln.sidelobeSuppressionDb.toFixed(1)} dB · Strehl ${(opa.tfln.strehlRatio * 100).toFixed(0)}%`
+        : `FWHM ${opa.fwhmAzimuthDeg.toFixed(2)}° · ${opa.directivityDbi.toFixed(1)} dBi`);
 
     ctx.font = '600 10.5px "JetBrains Mono", ui-monospace, monospace';
     ctx.textBaseline = 'middle';

@@ -1,4 +1,4 @@
-import { BookOpen, Camera, Database, Eye, EyeOff, Radio, Sigma } from 'lucide-react';
+import { BookOpen, Camera, Cpu, Database, Eye, EyeOff, Radio, Sigma } from 'lucide-react';
 import type { SimuViewCircuit } from '../circuit/circuitSchema';
 import type {
   CameraPresetId,
@@ -50,6 +50,7 @@ export interface HudOverlayProps {
   floatingFarFieldOpen?: boolean;
   onToggleFloatingFarField?: () => void;
   onOpenStandaloneFarField?: () => void;
+  onOpenTflnConsole?: () => void;
 }
 
 export function HudOverlay({
@@ -84,11 +85,13 @@ export function HudOverlay({
   floatingFarFieldOpen = false,
   onToggleFloatingFarField,
   onOpenStandaloneFarField,
+  onOpenTflnConsole,
 }: HudOverlayProps) {
   const { params } = state;
   const { opa } = telemetry;
   const isOpa = hasOpaChip && params.outputMode === 'opa';
-  const is2D = params.opaTopology === '2d';
+  const isTfln = isOpa && params.opaArchitecture === 'tfln-4x4';
+  const is2D = isTfln || params.opaTopology === '2d';
 
   if (presentationMode) {
     return (
@@ -125,9 +128,11 @@ export function HudOverlay({
   }
 
   const modeLabel = params.physicsMode === 'ideal-lossless' ? 'Ideal 0 dB' : 'Realistic Physics';
-  const statusText = isOpa
-    ? `${modeLabel} · PIC-OPA (${opa.effectiveCountZ}${is2D ? `×${opa.effectiveCountY}` : ''}ch)`
-    : `${modeLabel} · Optical Benchtop`;
+  const statusText = isTfln
+    ? `${modeLabel} · Si₃N₄/TFLN 4×4 PIC (FF ${opa.tfln?.fillFactor.toFixed(2) ?? '0.36'})`
+    : isOpa
+      ? `${modeLabel} · PIC-OPA (${opa.effectiveCountZ}${is2D ? `×${opa.effectiveCountY}` : ''}ch)`
+      : `${modeLabel} · Optical Benchtop`;
 
   return (
     <div className="hud-overlay">
@@ -229,6 +234,18 @@ export function HudOverlay({
               <span className="hud-action-label">Float FF</span>
             </button>
           )}
+          {onOpenTflnConsole && (
+            <button
+              type="button"
+              className={`hud-glass hud-icon-btn${isTfln ? ' ffm-btn-active' : ''}`}
+              onClick={onOpenTflnConsole}
+              title="Open Heterogeneous Si3N4 / TFLN 4x4 OPA Chip Console"
+              aria-label="Open TFLN 4x4 Chip Console"
+            >
+              <Cpu size={13} />
+              <span className="hud-action-label">TFLN 4×4</span>
+            </button>
+          )}
           {onOpenManual && (
             <button
               type="button"
@@ -258,6 +275,7 @@ export function HudOverlay({
         telemetry={telemetry}
         hasOpaChip={hasOpaChip}
         onOpenDesigner={() => onWorkspaceModeChange('designer')}
+        onOpenTflnConsole={onOpenTflnConsole}
         onTogglePlay={onTogglePlay}
         onFlowSpeedChange={onFlowSpeedChange}
         onToggleLabels={onToggleLabels}

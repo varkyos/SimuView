@@ -1,3 +1,4 @@
+import { evaluateTflnFarFieldGrid } from '../../physics/tflnOpa4x4';
 import type { OpticalParams, OpticalTelemetry } from '../../types/optics';
 
 const GRID_SIZE = 64;
@@ -459,6 +460,12 @@ export class FarFieldComputeEngine {
     this.lastCtx = ctx;
     this.hasLastParams = true;
 
+    if (telemetry.opa.tfln) {
+      this.renderTflnCpu(telemetry.opa.tfln, params.wavelengthNm, this.uniformScratch[7], this.cpuPixels);
+      this.blitToCanvas(ctx, this.cpuPixels);
+      return;
+    }
+
     if (
       this.webgpuReady &&
       this.device &&
@@ -480,6 +487,61 @@ export class FarFieldComputeEngine {
     // Immediate zero-allocation CPU fallback
     this.computeCpuFallback(this.uniformScratch, this.cpuPixels);
     this.blitToCanvas(ctx, this.cpuPixels);
+  }
+
+  private renderTflnCpu(
+    tfln: NonNullable<OpticalTelemetry['opa']['tfln']>,
+    wavelengthNm: number,
+    powerNorm: number,
+    out: Uint8ClampedArray
+  ): void {
+    const grid = evaluateTflnFarFieldGrid(
+      tfln,
+      wavelengthNm,
+      AZIMUTH_SPAN_DEG,
+      ELEVATION_SPAN_DEG,
+      GRID_SIZE,
+      GRID_SIZE
+    );
+    const rgb = this.rgbScratch;
+    let offset = 0;
+
+    for (let py = 0; py < GRID_SIZE; py++) {
+      const thetaYDeg = (0.5 - (py + 0.5) / GRID_SIZE) * ELEVATION_SPAN_DEG;
+      const thetaY2 = thetaYDeg * thetaYDeg;
+      const onHorizAxis = Math.abs(thetaYDeg) < 0.62;
+
+      for (let px = 0; px < GRID_SIZE; px++) {
+        const thetaZDeg = ((px + 0.5) / GRID_SIZE - 0.5) * AZIMUTH_SPAN_DEG;
+        const scaled = clamp(grid[py * GRID_SIZE + px] * powerNorm, 0.0, 1.35);
+        const perceptual = scaled > 0.000001 ? Math.pow(scaled, 0.42) : 0.0;
+        writeFarFieldColormap(perceptual, rgb);
+
+        if (onHorizAxis || Math.abs(thetaZDeg) < 0.72) {
+          rgb[0] = rgb[0] * 0.80 + 0.45 * 0.20;
+          rgb[1] = rgb[1] * 0.80 + 0.62 * 0.20;
+          rgb[2] = rgb[2] * 0.80 + 0.82 * 0.20;
+        }
+
+        const rDeg = Math.sqrt(thetaZDeg * thetaZDeg + thetaY2);
+        const ringDist = Math.min(
+          Math.abs(rDeg - 15.0),
+          Math.min(Math.abs(rDeg - 30.0), Math.abs(rDeg - 45.0))
+        );
+        if (ringDist < 0.82) {
+          const a = (1.0 - ringDist / 0.82) * 0.28;
+          const invA = 1.0 - a;
+          rgb[0] = rgb[0] * invA + 0.38 * a;
+          rgb[1] = rgb[1] * invA + 0.74 * a;
+          rgb[2] = rgb[2] * invA + 0.94 * a;
+        }
+
+        out[offset++] = clamp(Math.round(rgb[0] * 255), 0, 255);
+        out[offset++] = clamp(Math.round(rgb[1] * 255), 0, 255);
+        out[offset++] = clamp(Math.round(rgb[2] * 255), 0, 255);
+        out[offset++] = 255;
+      }
+    }
   }
 
   private packUniforms(

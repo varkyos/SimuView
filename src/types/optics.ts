@@ -18,7 +18,107 @@ export type OutputMode = 'opa' | 'photodetector';
 
 export type OpaTopology = 'linear' | '2d';
 
+export type OpaArchitectureMode = 'generic-ula' | 'tfln-4x4';
+
 export type OpaScanMode = 'manual' | 'sweep-1d' | 'raster-2d' | 'lissajous';
+
+export interface TflnOpaConfig {
+  /** 4-stage balanced 1x16 binary MMI tree excess loss per stage (dB). */
+  mmiExcessLossDbPerStage: number;
+  /** Lithographic per-stage MMI splitting imbalance (dB). */
+  mmiSplitImbalanceDb: number;
+  /** MMI design center wavelength (nm). */
+  mmiDesignWavelengthNm: number;
+  /** Heterogeneous Si3N4-on-TFLN EO phase shifter active length (mm). Nominal: 3.6 mm. */
+  eoShifterLengthMm: number;
+  /** Half-wave voltage V_pi (V) at 1550 nm. Nominal: 10.0 V (2*pi stroke at 20 V). */
+  eoVpiVolts: number;
+  /** Coplanar GSG electrode pitch before fan-out (um). Nominal: 30 um. */
+  eoElectrodePitchUm: number;
+  /** Hybrid Si3N4/TFLN propagation loss (dB/cm). */
+  eoPropagationLossDbPerCm: number;
+  /** Electrical DAC bit resolution (0 = ideal float, or 4/6/8/10 bits across 0-20 V). */
+  eoDacBits: 0 | 4 | 6 | 8 | 10;
+  /** Adjacent-electrode electro-optic crosstalk percentage (%). */
+  eoCrosstalkPct: number;
+  /** Upper routing waveguide width for 12 peripheral emitters (um). Nominal: 1.0 um. */
+  upperWaveguideWidthUm: number;
+  /** Buried lower routing waveguide width for 4 interior emitters (um). Nominal: 0.5 um. */
+  buriedWaveguideWidthUm: number;
+  /** Additional loss (interlayer transition + 0.5 um sidewall scattering) for 4 interior emitters (dB). */
+  buriedExtraLossDb: number;
+  /** Whether static path-length / n_eff offset of the 4 buried interior channels is calibrated out. */
+  buriedPhaseCalibrated: boolean;
+  /** Individual broad-acceptance emitter width along both axes (um). Nominal: 1.2 um (FF = 0.36 at 2.0 um pitch). */
+  emitterWidthUm: number;
+  /** RMS fabrication/thermal phase noise across the 16 channels (rad). */
+  phaseNoiseStdRad: number;
+  /** Deterministic seed for channel phase noise. */
+  phaseNoiseSeed: number;
+  /** Manual voltage trim offset per channel (V), length 16, row-major (iy * 4 + iz). */
+  channelVoltageOffsetsV: number[];
+  /** Enable/disable flag per channel, length 16, row-major (iy * 4 + iz). */
+  channelEnabled: boolean[];
+  /** Optional FDE-solved effective index overrides from the 2D Maxwell FDE Lab. */
+  fdeNEffUpperOverride?: number;
+  fdeNEffBuriedOverride?: number;
+  fdeNEffHybridEoOverride?: number;
+  /** Optional FDTD-extracted NTFF normalized power pattern |E_elem(theta)|^2 over -60..+60 deg (121 pts). */
+  fdtdElementPattern121?: number[];
+  /** Descriptive label of which Maxwell FDTD structure generated fdtdElementPattern121. */
+  fdtdElementLabel?: string;
+}
+
+export interface EmitterChannelState {
+  index: number;
+  iz: number;
+  iy: number;
+  posZUm: number;
+  posYUm: number;
+  routingLevel: 'upper-peripheral' | 'buried-interior';
+  waveguideWidthUm: number;
+  mmiPathBits: string;
+  mmiLossDb: number;
+  eoLossDb: number;
+  routingLossDb: number;
+  totalOnChipLossDb: number;
+  powerMw: number;
+  powerDbm: number;
+  amplitude: number;
+  driveVoltageV: number;
+  targetPhaseRad: number;
+  actualPhaseRad: number;
+  phaseErrorRad: number;
+  enabled: boolean;
+}
+
+export interface TflnOpaSolution {
+  channels: EmitterChannelState[];
+  emitterWidthUm: number;
+  pitchUm: number;
+  apertureSizeUm: number;
+  fillFactor: number;
+  mmiTreeTotalLossDb: number;
+  eoStageLossDb: number;
+  avgRoutingLossDb: number;
+  totalChipInsertionLossDb: number;
+  totalRadiatedPowerMw: number;
+  totalRadiatedPowerDbm: number;
+  peripheralAvgPowerDbm: number;
+  interiorAvgPowerDbm: number;
+  interiorPowerPenaltyDb: number;
+  maxVoltageV: number;
+  avgVoltageV: number;
+  rmsPhaseErrorRad: number;
+  nEffUpper: number;
+  nEffBuried: number;
+  nEffHybridEo: number;
+  strehlRatio: number;
+  sidelobeSuppressionDb: number;
+  /** Active FDTD NTFF element power table (-60..+60 deg, 121 samples) if pushed from Physics Lab */
+  fdtdElementPattern121?: number[];
+  fdtdElementLabel?: string;
+}
 
 export interface OpticalParams {
   outputMode: OutputMode;
@@ -33,6 +133,8 @@ export interface OpticalParams {
   alignmentGapZUm: number;
   phaseShiftRad: number;
   opaTopology: OpaTopology;
+  opaArchitecture: OpaArchitectureMode;
+  tflnConfig: TflnOpaConfig;
   emitterCountZ: number;
   emitterCountY: number;
   emitterPitchUm: number;
@@ -64,6 +166,7 @@ export interface OpaMetrics {
   gratingLobeFreeFovDeg: number;
   directivityDbi: number;
   gratingLobes: GratingLobeInfo[];
+  tfln?: TflnOpaSolution;
 }
 
 export interface OpticalTelemetry {

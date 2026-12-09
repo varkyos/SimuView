@@ -23,6 +23,7 @@ export interface CircuitDesignerProps {
   globalParams: OpticalParams;
   onCircuitChange: (circuit: SimuViewCircuit) => void;
   onImportTo3D: (circuit: SimuViewCircuit) => void;
+  onOpenPhysicsLab?: (node: CircuitNode) => void;
 }
 
 interface ToastState {
@@ -97,6 +98,7 @@ export const CircuitDesigner: React.FC<CircuitDesignerProps> = ({
   globalParams,
   onCircuitChange,
   onImportTo3D,
+  onOpenPhysicsLab,
 }) => {
   const [selectedNodeId, setSelectedNodeId] = useState<string | null>(null);
   const [selectedConnectionId, setSelectedConnectionId] = useState<string | null>(
@@ -656,6 +658,7 @@ export const CircuitDesigner: React.FC<CircuitDesignerProps> = ({
           onReverseConnection={handleReverseConnection}
           onDeleteConnection={handleDeleteConnection}
           onUpdateCircuitMeta={handleUpdateCircuitMeta}
+          onOpenPhysicsLab={onOpenPhysicsLab}
         />
 
         {toast && (

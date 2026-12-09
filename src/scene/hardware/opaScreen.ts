@@ -1,5 +1,7 @@
 import * as THREE from 'three';
+import { evaluateTflnFarFieldGrid } from '../../physics/tflnOpa4x4';
 import type { OpticalParams, OpticalTelemetry } from '../../types/optics';
+import { sampleColormapRgb } from '../../utils/farFieldRenderer';
 import { OPTICAL_AXIS_Y, POSITIONS } from '../layout';
 import { getHardwareMaterials } from '../materials';
 import { loadThorlabsModelOrFallback } from '../modelLoader';
@@ -12,7 +14,9 @@ export interface OpaScreenRig {
 }
 
 const TWO_PI = Math.PI * 2;
-const RAD_TO_DEG = 180 / Math.PI;
+const DEG_TO_RAD = Math.PI / 180;
+const AZIMUTH_SPAN_DEG = 100.0; // [-50°, +50°] — matches HUD & Standalone Far-Field Monitor
+const ELEVATION_SPAN_DEG = 80.0; // [-40°, +40°] — matches HUD & Standalone Far-Field Monitor
 const TEX_W = 384;
 const TEX_H = 288;
 
@@ -34,9 +38,9 @@ function evalAf1DJS(n: number, psi: number): number {
  * positioned at x = POSITIONS.opaScreenX (21.5), centered at y = OPTICAL_AXIS_Y (7.5),
  * lying strictly in the YZ plane (facing -X, parallel to both entry and emitting planes).
  *
- * Uses a 100% WebGPU + WebGL2 native TSL `MeshBasicNodeMaterial` evaluating the exact
- * analytical 2D Array Factor |AF(theta_z, theta_y)|^2 per pixel on GPU with 4x sub-pixel AA,
- * calibrated ±15°/±30°/±45° angular reticle, C-band false-color shift, and real grating lobes.
+ * Calibrated 1-to-1 with the bottom-left and floating/standalone Far-Field monitors:
+ * ±50° Azimuth × ±40° Elevation angular space, exact analytical |AF(theta_z, theta_y)|^2
+ * with 2x sub-pixel AA, ±15°/±30°/±45° polar angular reticle, and matching IR phosphor palette.
  */
 export function createOpaFarFieldScreenRig(): OpaScreenRig {
   const root = new THREE.Group();
@@ -48,9 +52,6 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
   const frameH = POSITIONS.opaScreenHeight; // 11.0 along Y
   const screenW = frameW - 0.6; // 14.4 along Z
   const screenH = frameH - 0.6; // 10.4 along Y
-  const screenHalfW = screenW * 0.5;
-  const screenHalfH = screenH * 0.5;
-  const screenDist = POSITIONS.opaScreenX - POSITIONS.chipHalfLength; // 19.7
 
   // Two authentic Thorlabs BA1S + PH3 + TR3 post assemblies supporting the screen at z = +/-5.5
   const frameBottomY = OPTICAL_AXIS_Y - frameH / 2; // 2.0
@@ -146,6 +147,7 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
 
   // ---------------------------------------------------------------------------
   // Dirty-Checked Separable CanvasTexture Far-Field Projection (0 ms/frame idle)
+  // Calibrated to [-50°, +50°] azimuth × [-40°, +40°] elevation
   // ---------------------------------------------------------------------------
   const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
   if (canvas) {
@@ -166,8 +168,7 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
   const cosThetaZ = new Float32Array(TEX_W * 2);
   for (let i = 0; i < TEX_W * 2; i++) {
     const u = (i + 0.5) / (TEX_W * 2);
-    const posX = (u * 2 - 1) * screenHalfW;
-    const thZ = Math.atan2(posX, screenDist);
+    const thZ = (u - 0.5) * AZIMUTH_SPAN_DEG * DEG_TO_RAD;
     sinThetaZ[i] = Math.sin(thZ);
     cosThetaZ[i] = Math.cos(thZ);
   }
@@ -176,20 +177,18 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
   const cosThetaY = new Float32Array(TEX_H * 2);
   const afY1DTable = new Float32Array(TEX_H * 2);
   for (let j = 0; j < TEX_H * 2; j++) {
-    const v = 1 - (j + 0.5) / (TEX_H * 2);
-    const posY = (v * 2 - 1) * screenHalfH;
-    const thY = Math.atan2(posY, screenDist);
+    const v = 0.5 - (j + 0.5) / (TEX_H * 2);
+    const thY = v * ELEVATION_SPAN_DEG * DEG_TO_RAD;
     sinThetaY[j] = Math.sin(thY);
     cosThetaY[j] = Math.cos(thY);
-    afY1DTable[j] = Math.exp(-2.4 * thY * thY);
+    afY1DTable[j] = Math.exp(-1.8 * thY * thY);
   }
 
   const reticleMix = new Float32Array(TEX_W * TEX_H);
   const isBorder = new Uint8Array(TEX_W * TEX_H);
   for (let py = 0; py < TEX_H; py++) {
     const v = 1 - (py + 0.5) / TEX_H;
-    const posY = (v * 2 - 1) * screenHalfH;
-    const thetaYDeg = Math.atan2(posY, screenDist) * RAD_TO_DEG;
+    const thetaYDeg = (v - 0.5) * ELEVATION_SPAN_DEG;
 
     for (let px = 0; px < TEX_W; px++) {
       const idx = py * TEX_W + px;
@@ -200,36 +199,41 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
         continue;
       }
 
-      const posX = (u * 2 - 1) * screenHalfW;
-      const thetaZDeg = Math.atan2(posX, screenDist) * RAD_TO_DEG;
+      const thetaZDeg = (u - 0.5) * AZIMUTH_SPAN_DEG;
 
-      const crossH = 1.0 - smoothstepJS(0.18, 0.42, Math.abs(thetaYDeg));
-      const crossV = 1.0 - smoothstepJS(0.18, 0.42, Math.abs(thetaZDeg));
+      const crossH = 1.0 - smoothstepJS(0.28, 0.65, Math.abs(thetaYDeg));
+      const crossV = 1.0 - smoothstepJS(0.32, 0.72, Math.abs(thetaZDeg));
       const crosshair = Math.max(crossH, crossV) * 0.28;
 
       const radialDeg = Math.hypot(thetaZDeg, thetaYDeg);
-      const ring15 = 1.0 - smoothstepJS(0.16, 0.38, Math.abs(radialDeg - 15.0));
-      const ring30 = 1.0 - smoothstepJS(0.16, 0.38, Math.abs(radialDeg - 30.0));
-      const ring45 = 1.0 - smoothstepJS(0.16, 0.38, Math.abs(radialDeg - 45.0));
+      const ring15 = 1.0 - smoothstepJS(0.28, 0.72, Math.abs(radialDeg - 15.0));
+      const ring30 = 1.0 - smoothstepJS(0.28, 0.72, Math.abs(radialDeg - 30.0));
+      const ring45 = 1.0 - smoothstepJS(0.28, 0.72, Math.abs(radialDeg - 45.0));
       const dashAngle = Math.atan2(thetaYDeg, thetaZDeg);
       const dashMask = Math.sin(dashAngle * 24.0) >= 0 ? 1.0 : 0.0;
-      const rings = Math.max(ring15, ring30, ring45) * dashMask * 0.26;
+      const rings = Math.max(ring15, ring30, ring45) * dashMask * 0.30;
 
-      const grid15 = 1.0 - smoothstepJS(0.14, 0.32, Math.abs(Math.abs(thetaZDeg) - 15.0));
-      const grid30 = 1.0 - smoothstepJS(0.14, 0.32, Math.abs(Math.abs(thetaZDeg) - 30.0));
-      const gridY15 = 1.0 - smoothstepJS(0.14, 0.32, Math.abs(Math.abs(thetaYDeg) - 15.0));
-      const gridDash = Math.sin((thetaYDeg + thetaZDeg) * 1.8) >= 0 ? 1.0 : 0.0;
-      const grids = Math.max(grid15, grid30, gridY15) * gridDash * 0.16;
+      const grid15 = 1.0 - smoothstepJS(0.22, 0.55, Math.abs(Math.abs(thetaZDeg) - 15.0));
+      const grid30 = 1.0 - smoothstepJS(0.22, 0.55, Math.abs(Math.abs(thetaZDeg) - 30.0));
+      const grid45 = 1.0 - smoothstepJS(0.22, 0.55, Math.abs(Math.abs(thetaZDeg) - 45.0));
+      const gridY15 = 1.0 - smoothstepJS(0.22, 0.55, Math.abs(Math.abs(thetaYDeg) - 15.0));
+      const gridY30 = 1.0 - smoothstepJS(0.22, 0.55, Math.abs(Math.abs(thetaYDeg) - 30.0));
+      const gridDash = Math.sin((thetaYDeg + thetaZDeg) * 1.1) >= 0 ? 1.0 : 0.0;
+      const grids = Math.max(grid15, grid30, grid45, gridY15, gridY30) * gridDash * 0.16;
 
-      const tickFrac = (radialDeg / 5.0) % 1.0;
-      const tickMask = (tickFrac >= 0.85 ? 1.0 : 0.0) * crosshair * 0.25;
-
-      reticleMix[idx] = Math.min(0.55, crosshair + rings + grids + tickMask);
+      reticleMix[idx] = Math.min(0.55, crosshair + rings + grids);
     }
   }
 
-  const afZBuf = new Float32Array(TEX_W);
-  const afYBuf = new Float32Array(TEX_H);
+  const afZPeakBuf = new Float32Array(TEX_W);
+  const afZAvgBuf = new Float32Array(TEX_W);
+  const afYPeakBuf = new Float32Array(TEX_H);
+  const afYAvgBuf = new Float32Array(TEX_H);
+  const tflnGridBuf = new Float32Array(TEX_W * TEX_H);
+  const lutR = new Uint8Array(256);
+  const lutG = new Uint8Array(256);
+  const lutB = new Uint8Array(256);
+  const rgbScratch: [number, number, number] = [0, 0, 0];
   let lastRenderKey = '';
 
   const screenMaterial = new THREE.MeshBasicMaterial({
@@ -259,59 +263,45 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
       const phaseStepZ = opa.phaseStepZRad;
       const phaseStepY = opa.phaseStepYRad;
       const is2D = params.opaTopology === '2d';
-      const powerFactor = THREE.MathUtils.clamp(
-        (telemetry.detectedPowerMw / 10.0) ** 0.45,
-        0.0,
-        1.45
-      );
-      const intensity = powerFactor * telemetry.polarizerTransmission;
+      const rawPower =
+        (Math.max(params.laserPowerMw, 0) / 10.0) * Math.max(telemetry.polarizerTransmission, 0);
+      const powerNorm =
+        rawPower > 0 ? THREE.MathUtils.clamp(Math.pow(rawPower, 0.45), 0.0, 1.25) : 0.0;
       const wavelengthShift = THREE.MathUtils.clamp(
         (params.wavelengthNm - 1550.0) / 30.0,
         -1.0,
         1.0
       );
 
-      const key = `${countZ}|${countY}|${pitchUm.toFixed(3)}|${wavelengthUm.toFixed(4)}|${phaseStepZ.toFixed(4)}|${phaseStepY.toFixed(4)}|${is2D ? 1 : 0}|${intensity.toFixed(3)}|${wavelengthShift.toFixed(3)}`;
+      const tfln = opa.tfln;
+      const tflnKey = tfln
+        ? `|TFLN|${tfln.emitterWidthUm.toFixed(2)}|${tfln.fdtdElementLabel ?? 'analytic'}|${tfln.rmsPhaseErrorRad.toFixed(4)}|${tfln.strehlRatio.toFixed(4)}|${tfln.totalChipInsertionLossDb.toFixed(3)}|${tfln.channels.map((c) => `${c.enabled ? 1 : 0}:${c.actualPhaseRad.toFixed(3)}:${c.amplitude.toFixed(3)}`).join(',')}`
+        : '';
+
+      const key = `${countZ}|${countY}|${pitchUm.toFixed(3)}|${wavelengthUm.toFixed(4)}|${phaseStepZ.toFixed(4)}|${phaseStepY.toFixed(4)}|${is2D ? 1 : 0}|${powerNorm.toFixed(3)}|${wavelengthShift.toFixed(3)}${tflnKey}`;
       if (key === lastRenderKey) return;
       lastRenderKey = key;
 
-      const kPitch = (TWO_PI / wavelengthUm) * pitchUm;
-
-      for (let px = 0; px < TEX_W; px++) {
-        const i0 = px * 2;
-        const i1 = i0 + 1;
-        const a0 = evalAf1DJS(countZ, kPitch * sinThetaZ[i0] - phaseStepZ) * Math.max(0, cosThetaZ[i0]);
-        const a1 = evalAf1DJS(countZ, kPitch * sinThetaZ[i1] - phaseStepZ) * Math.max(0, cosThetaZ[i1]);
-        afZBuf[px] = 0.5 * (a0 + a1);
+      for (let i = 0; i < 256; i++) {
+        sampleColormapRgb(i / 255, 'ir-phosphor', wavelengthShift, rgbScratch);
+        lutR[i] = Math.round(rgbScratch[0] * 255);
+        lutG[i] = Math.round(rgbScratch[1] * 255);
+        lutB[i] = Math.round(rgbScratch[2] * 255);
       }
 
-      for (let py = 0; py < TEX_H; py++) {
-        const j0 = py * 2;
-        const j1 = j0 + 1;
-        const y0 = is2D
-          ? evalAf1DJS(countY, kPitch * sinThetaY[j0] - phaseStepY)
-          : afY1DTable[j0];
-        const y1 = is2D
-          ? evalAf1DJS(countY, kPitch * sinThetaY[j1] - phaseStepY)
-          : afY1DTable[j1];
-        afYBuf[py] = 0.5 * (y0 * Math.max(0, cosThetaY[j0]) + y1 * Math.max(0, cosThetaY[j1]));
-      }
-
-      // C-band wavelength false-color midtone
-      const tNeg = Math.max(0, Math.min(1, -wavelengthShift));
-      const tPos = Math.max(0, Math.min(1, wavelengthShift));
-      const midR = wavelengthShift < 0 ? 1.0 + (0.68 - 1.0) * tNeg : 1.0;
-      const midG = wavelengthShift < 0 ? 0.22 : 0.22 + (0.38 - 0.22) * tPos;
-      const midB = wavelengthShift < 0 ? 0.52 + (0.98 - 0.52) * tNeg : 0.52 + (0.14 - 0.52) * tPos;
-
-      const clampedInt = Math.max(0, Math.min(1.5, intensity));
       const data = imageData.data;
 
-      for (let py = 0; py < TEX_H; py++) {
-        const fy = afYBuf[py];
-        const rowOffset = py * TEX_W;
-        for (let px = 0; px < TEX_W; px++) {
-          const idx = rowOffset + px;
+      if (tfln) {
+        evaluateTflnFarFieldGrid(
+          tfln,
+          params.wavelengthNm,
+          AZIMUTH_SPAN_DEG,
+          ELEVATION_SPAN_DEG,
+          TEX_W,
+          TEX_H,
+          tflnGridBuf,
+        );
+        for (let idx = 0; idx < TEX_W * TEX_H; idx++) {
           const p = idx * 4;
           if (isBorder[idx] === 1) {
             data[p] = 38;
@@ -320,41 +310,86 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
             data[p + 3] = 255;
             continue;
           }
-
-          const raw = Math.min(1.0, Math.max(0.0, afZBuf[px] * fy));
-          const boosted = Math.min(1.0, Math.pow(raw, 0.42) * clampedInt);
-
-          let r: number;
-          let g: number;
-          let b: number;
-          if (boosted < 0.2) {
-            const t = boosted / 0.2;
-            r = 0.03 + (0.18 - 0.03) * t;
-            g = 0.05 + (0.06 - 0.05) * t;
-            b = 0.09 + (0.28 - 0.09) * t;
-          } else if (boosted < 0.62) {
-            const t = (boosted - 0.2) / 0.42;
-            r = 0.18 + (midR - 0.18) * t;
-            g = 0.06 + (midG - 0.06) * t;
-            b = 0.28 + (midB - 0.28) * t;
-          } else {
-            const t = (boosted - 0.62) / 0.38;
-            r = midR + (1.0 - midR) * t;
-            g = midG + (0.92 - midG) * t;
-            b = midB + (0.82 - midB) * t;
-          }
-
+          const scaled = Math.min(1.35, Math.max(0.0, tflnGridBuf[idx] * powerNorm));
+          const perceptual = scaled > 1e-6 ? Math.min(1.0, Math.pow(scaled, 0.42)) : 0.0;
+          const lutIdx = Math.round(perceptual * 255);
+          let r = lutR[lutIdx];
+          let g = lutG[lutIdx];
+          let b = lutB[lutIdx];
           const rm = reticleMix[idx];
           if (rm > 0) {
-            r = r + (0.42 - r) * rm;
-            g = g + (0.62 - g) * rm;
-            b = b + (0.84 - b) * rm;
+            r = Math.round(r + (107 - r) * rm);
+            g = Math.round(g + (168 - g) * rm);
+            b = Math.round(b + (222 - b) * rm);
           }
-
-          data[p] = Math.round(r * 255);
-          data[p + 1] = Math.round(g * 255);
-          data[p + 2] = Math.round(b * 255);
+          data[p] = r;
+          data[p + 1] = g;
+          data[p + 2] = b;
           data[p + 3] = 255;
+        }
+      } else {
+        const kPitch = (TWO_PI / wavelengthUm) * pitchUm;
+
+        for (let px = 0; px < TEX_W; px++) {
+          const i0 = px * 2;
+          const i1 = i0 + 1;
+          const a0 =
+            evalAf1DJS(countZ, kPitch * sinThetaZ[i0] - phaseStepZ) * Math.max(0, cosThetaZ[i0]);
+          const a1 =
+            evalAf1DJS(countZ, kPitch * sinThetaZ[i1] - phaseStepZ) * Math.max(0, cosThetaZ[i1]);
+          afZPeakBuf[px] = Math.max(a0, a1);
+          afZAvgBuf[px] = 0.5 * (a0 + a1);
+        }
+
+        for (let py = 0; py < TEX_H; py++) {
+          const j0 = py * 2;
+          const j1 = j0 + 1;
+          const y0 = is2D
+            ? evalAf1DJS(countY, kPitch * sinThetaY[j0] - phaseStepY) * Math.max(0, cosThetaY[j0])
+            : afY1DTable[j0];
+          const y1 = is2D
+            ? evalAf1DJS(countY, kPitch * sinThetaY[j1] - phaseStepY) * Math.max(0, cosThetaY[j1])
+            : afY1DTable[j1];
+          afYPeakBuf[py] = Math.max(y0, y1);
+          afYAvgBuf[py] = 0.5 * (y0 + y1);
+        }
+
+        for (let py = 0; py < TEX_H; py++) {
+          const fyPeak = afYPeakBuf[py];
+          const fyAvg = afYAvgBuf[py];
+          const rowOffset = py * TEX_W;
+          for (let px = 0; px < TEX_W; px++) {
+            const idx = rowOffset + px;
+            const p = idx * 4;
+            if (isBorder[idx] === 1) {
+              data[p] = 38;
+              data[p + 1] = 56;
+              data[p + 2] = 82;
+              data[p + 3] = 255;
+              continue;
+            }
+
+            const raw = 0.55 * (afZPeakBuf[px] * fyPeak) + 0.45 * (afZAvgBuf[px] * fyAvg);
+            const scaled = Math.min(1.35, Math.max(0.0, raw * powerNorm));
+            const perceptual = scaled > 1e-6 ? Math.min(1.0, Math.pow(scaled, 0.42)) : 0.0;
+            const lutIdx = Math.round(perceptual * 255);
+
+            let r = lutR[lutIdx];
+            let g = lutG[lutIdx];
+            let b = lutB[lutIdx];
+
+            const rm = reticleMix[idx];
+            if (rm > 0) {
+              r = Math.round(r + (107 - r) * rm);
+              g = Math.round(g + (168 - g) * rm);
+              b = Math.round(b + (222 - b) * rm);
+            }
+
+            data[p] = r;
+            data[p + 1] = g;
+            data[p + 2] = b;
+            data[p + 3] = 255;
+          }
         }
       }
 

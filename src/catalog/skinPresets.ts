@@ -100,6 +100,74 @@ const PART_OVERRIDES: Record<string, Partial<CatalogPhysicsPreset>> = {
       widthUm: 3.5,
     },
   },
+  'PIC-MMI-1X2': {
+    primitiveType: 'mmi-splitter',
+    defaults: {
+      mmiWidthUm: 6.0,
+      mmiLengthUm: 22.8,
+      accessWidthUm: 1.0,
+      nCore: 1.794,
+      excessLossDb: 0.25,
+      imbalanceDb: 0.0,
+    },
+  },
+  'PIC-Y-BRANCH': {
+    primitiveType: 'y-junction',
+    defaults: {
+      branchLengthUm: 28.0,
+      bluntGapUm: 0.18,
+      splitRatio: 0.5,
+      excessLossDb: 0.22,
+    },
+  },
+  'PIC-TFLN-EO': {
+    primitiveType: 'eo-phase-shifter',
+    defaults: {
+      driveVoltageV: 0.0,
+      vPiVolts: 10.0,
+      lengthMm: 3.6,
+      electrodeGapUm: 6.5,
+      nEff: 1.965,
+      lossDbPerCm: 0.45,
+    },
+  },
+  'PIC-WG-BURIED': {
+    primitiveType: 'waveguide',
+    defaults: {
+      lengthMm: 3.6,
+      nEff: 1.662,
+      nGroup: 1.88,
+      lossDbPerCm: 0.35,
+      widthUm: 0.5,
+      phaseShiftRad: 0,
+    },
+  },
+  'PIC-EMITTER-4X4': {
+    primitiveType: 'opa-array',
+    defaults: {
+      opaTopology: '2d',
+      emitterCountZ: 4,
+      emitterCountY: 4,
+      emitterPitchUm: 2.0,
+      steerAzimuthDeg: 10,
+      steerElevationDeg: 0,
+      insertionLossDb: 1.4,
+      widthUm: 1.2,
+    },
+  },
+  'PIC-TFLN-OPA-4X4': {
+    primitiveType: 'opa-array',
+    defaults: {
+      opaTopology: '2d',
+      emitterCountZ: 4,
+      emitterCountY: 4,
+      emitterPitchUm: 2.0,
+      steerAzimuthDeg: 12,
+      steerElevationDeg: 0,
+      insertionLossDb: 3.1,
+      widthUm: 3.5,
+    },
+  },
 };
 
 export function inferPrimitiveType(item: ThorlabsCatalogItem): PhysicsPrimitiveType {

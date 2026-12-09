@@ -5,6 +5,8 @@ import { LumericalDataModal } from './components/LumericalDataModal';
 import { ManualModal } from './components/ManualModal';
 import { MathInspectorModal } from './components/MathInspectorModal';
 import { NodeQuickInspector3D } from './components/NodeQuickInspector3D';
+import { PhysicsLabWorkspace } from './components/PhysicsLabWorkspace';
+import { TflnChipModal } from './components/TflnChipModal';
 import { WorkspaceSwitcher, type WorkspaceMode } from './components/WorkspaceSwitcher';
 import {
   compileCircuitToScene,
@@ -12,6 +14,7 @@ import {
   getCircuitPreset,
   loadCircuitFromStorage,
   saveCircuitToStorage,
+  type CircuitNode,
   type SimuViewCircuit,
 } from './circuit';
 import { CircuitDesigner } from './designer';
@@ -19,6 +22,7 @@ import {
   computeOpticalTelemetry,
   DEFAULT_OPTICAL_PARAMS,
 } from './physics/opticalEngine';
+import { createDefaultTflnOpaConfig } from './physics/tflnOpa4x4';
 import { solveOpticalCircuit } from './physics/solver/circuitSolver';
 import { SceneController } from './scene/SceneController';
 import type {
@@ -72,6 +76,8 @@ export function App() {
   const [presentationMode, setPresentationMode] = useState(false);
   const [selectedNodeId3D, setSelectedNodeId3D] = useState<string | null>(null);
   const [floatingFarFieldOpen, setFloatingFarFieldOpen] = useState(false);
+  const [tflnConsoleOpen, setTflnConsoleOpen] = useState(false);
+  const [labFocusNode, setLabFocusNode] = useState<CircuitNode | null>(null);
 
   const latestParamsRef = useRef<OpticalParams>(state.params);
   latestParamsRef.current = state.params;
@@ -316,22 +322,38 @@ export function App() {
       setState((prev) => {
         const next: OpticalParams = { ...prev.params, ...patch };
 
-        if (
-          (patch.scanMode === 'raster-2d' || patch.scanMode === 'lissajous') &&
-          next.opaTopology !== '2d'
-        ) {
+        if (patch.opaArchitecture === 'tfln-4x4') {
+          next.outputMode = 'opa';
           next.opaTopology = '2d';
+          next.emitterCountZ = 4;
+          next.emitterCountY = 4;
+          if (patch.emitterPitchUm === undefined && prev.params.opaArchitecture !== 'tfln-4x4') {
+            next.emitterPitchUm = 2.0;
+          }
         }
 
-        if (next.opaTopology === '2d') {
-          next.emitterCountZ = Math.max(2, Math.min(16, Math.round(next.emitterCountZ)));
-          next.emitterCountY = Math.max(2, Math.min(16, Math.round(next.emitterCountY || 8)));
+        if (next.opaArchitecture === 'tfln-4x4') {
+          next.opaTopology = '2d';
+          next.emitterCountZ = 4;
+          next.emitterCountY = 4;
         } else {
-          next.emitterCountZ = Math.max(2, Math.min(64, Math.round(next.emitterCountZ)));
-          if (patch.opaTopology === 'linear') {
-            next.steerElevationDeg = 0;
-            if (next.scanMode === 'raster-2d' || next.scanMode === 'lissajous') {
-              next.scanMode = 'manual';
+          if (
+            (patch.scanMode === 'raster-2d' || patch.scanMode === 'lissajous') &&
+            next.opaTopology !== '2d'
+          ) {
+            next.opaTopology = '2d';
+          }
+
+          if (next.opaTopology === '2d') {
+            next.emitterCountZ = Math.max(2, Math.min(16, Math.round(next.emitterCountZ)));
+            next.emitterCountY = Math.max(2, Math.min(16, Math.round(next.emitterCountY || 8)));
+          } else {
+            next.emitterCountZ = Math.max(2, Math.min(64, Math.round(next.emitterCountZ)));
+            if (patch.opaTopology === 'linear') {
+              next.steerElevationDeg = 0;
+              if (next.scanMode === 'raster-2d' || next.scanMode === 'lissajous') {
+                next.scanMode = 'manual';
+              }
             }
           }
         }
@@ -353,7 +375,11 @@ export function App() {
   const handleResetParams = useCallback(() => {
     setState((prev) => ({
       ...prev,
-      params: { ...DEFAULT_OPTICAL_PARAMS, outputMode: prev.params.outputMode },
+      params: {
+        ...DEFAULT_OPTICAL_PARAMS,
+        tflnConfig: createDefaultTflnOpaConfig(),
+        outputMode: prev.params.outputMode,
+      },
     }));
   }, []);
 
@@ -384,6 +410,26 @@ export function App() {
       },
     }));
     setWorkspaceMode('3d');
+  }, []);
+
+  const handleUpdateActiveCircuitNode = useCallback(
+    (nodeId: string, patch: Partial<CircuitNode>) => {
+      setActiveCircuit((prev) => {
+        const next: SimuViewCircuit = {
+          ...prev,
+          nodes: prev.nodes.map((n) => (n.id === nodeId ? { ...n, ...patch } : n)),
+        };
+        setDraftCircuit(next);
+        saveCircuitToStorage(next);
+        return next;
+      });
+    },
+    [],
+  );
+
+  const handleOpenPhysicsLabForNode = useCallback((node: CircuitNode) => {
+    setLabFocusNode({ ...node });
+    setWorkspaceMode('physics-lab');
   }, []);
 
   const designerCircuitName = draftCircuit.name;
@@ -433,6 +479,13 @@ export function App() {
               setFloatingFarFieldOpen(false);
               setWorkspaceMode('farfield');
             }}
+            onOpenTflnConsole={() => {
+              handleUpdateParams({
+                outputMode: 'opa',
+                opaArchitecture: 'tfln-4x4',
+              });
+              setTflnConsoleOpen(true);
+            }}
             onCapturePng={() => {
               const url = controllerRef.current?.capturePublicationPng({
                 title: activeCircuit.name,
@@ -456,6 +509,7 @@ export function App() {
               onTogglePlay={handleTogglePlay}
               onUpdateParams={handleUpdateParams}
               onResetParams={handleResetParams}
+              onOpenTflnConsole={() => setTflnConsoleOpen(true)}
               onSwitchMode={(nextMode) => {
                 if (nextMode === 'standalone') {
                   setFloatingFarFieldOpen(false);
@@ -475,6 +529,7 @@ export function App() {
           onTogglePlay={handleTogglePlay}
           onUpdateParams={handleUpdateParams}
           onResetParams={handleResetParams}
+          onOpenTflnConsole={() => setTflnConsoleOpen(true)}
           onSwitchMode={(nextMode) => {
             if (nextMode === 'floating') {
               setWorkspaceMode('3d');
@@ -483,6 +538,37 @@ export function App() {
           }}
           onClose={() => setWorkspaceMode('3d')}
         />
+      ) : workspaceMode === 'physics-lab' ? (
+        <>
+          <PhysicsLabWorkspace
+            focusNode={labFocusNode}
+            params={state.params}
+            telemetry={telemetry}
+            activeCircuit={activeCircuit}
+            solverResult={solverResult}
+            onUpdateParams={handleUpdateParams}
+            onUpdateCircuitNode={handleUpdateActiveCircuitNode}
+            onLoadPreset={(presetId) => {
+              swapToPreset(presetId);
+              if (presetId === 'tfln-4x4-bench') {
+                handleUpdateParams({
+                  outputMode: 'opa',
+                  opaArchitecture: 'tfln-4x4',
+                });
+              }
+            }}
+            onOpenDesigner={() => setWorkspaceMode('designer')}
+            onOpenFarField={() => setWorkspaceMode('farfield')}
+          />
+          <div className="hud-overlay" style={{ zIndex: 60 }}>
+            <WorkspaceSwitcher
+              workspaceMode={workspaceMode}
+              onWorkspaceModeChange={handleWorkspaceModeChange}
+              circuitName={activeCircuit.name}
+              circuitPartCount={activeCircuit.nodes.length}
+            />
+          </div>
+        </>
       ) : (
         <>
           <div
@@ -496,8 +582,12 @@ export function App() {
             <CircuitDesigner
               circuit={draftCircuit}
               globalParams={state.params}
-              onCircuitChange={setDraftCircuit}
+              onCircuitChange={(next) => {
+                setDraftCircuit(next);
+                setActiveCircuit(next);
+              }}
               onImportTo3D={handleImportTo3D}
+              onOpenPhysicsLab={handleOpenPhysicsLabForNode}
             />
           </div>
           <div className="hud-overlay" style={{ zIndex: 60 }}>
@@ -553,6 +643,13 @@ export function App() {
           }
         }}
         onClose={() => setManualOpen(false)}
+      />
+      <TflnChipModal
+        isOpen={tflnConsoleOpen}
+        params={state.params}
+        telemetry={telemetry}
+        onUpdateParams={handleUpdateParams}
+        onClose={() => setTflnConsoleOpen(false)}
       />
     </main>
   );

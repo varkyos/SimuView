@@ -643,8 +643,8 @@ export class OpaBeamSystem {
       ? THREE.MathUtils.clamp(this.screenDistance * Math.tan(fwhmElRad * 0.68), 0.16, 4.4)
       : 4.75;
 
-    const halfW = POSITIONS.opaScreenWidth * 0.56;
-    const halfH = POSITIONS.opaScreenHeight * 0.56;
+    const halfW = (POSITIONS.opaScreenWidth - 0.6) * 0.5;
+    const halfH = (POSITIONS.opaScreenHeight - 0.6) * 0.5;
     const lobes = opa.gratingLobes;
 
     // 1. Update pre-allocated pool of 9 steered main + grating lobe beams
@@ -657,11 +657,10 @@ export class OpaBeamSystem {
 
       const lobe = lobes[i];
       const isMain = lobe.orderZ === 0 && lobe.orderY === 0;
-      const azRad = lobe.azimuthDeg * DEG2RAD;
-      const elRad = lobe.elevationDeg * DEG2RAD;
 
-      const hitZ = THREE.MathUtils.clamp(this.screenDistance * Math.tan(azRad), -halfW, halfW);
-      const hitY = THREE.MathUtils.clamp(this.screenDistance * Math.tan(elRad), -halfH, halfH);
+      // Match the calibrated ±50° Azimuth × ±40° Elevation mapping of the 3D Far-Field Screen
+      const hitZ = THREE.MathUtils.clamp((lobe.azimuthDeg / 50.0) * halfW, -halfW, halfW);
+      const hitY = THREE.MathUtils.clamp((lobe.elevationDeg / 40.0) * halfH, -halfH, halfH);
 
       h.mesh.visible = true;
       h.uEndPoint.value.set(this.screenDistance, hitY, hitZ);

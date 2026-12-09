@@ -5,6 +5,7 @@ import {
   evaluateBeamProfilerGrid,
   solveSpectrumSweep,
 } from '../physics/solver/circuitSolver';
+import { evaluateTflnFarField2D } from '../physics/tflnOpa4x4';
 import { FarFieldComputeEngine } from '../scene/gpu/webgpuCompute';
 import type {
   LightSegmentId,
@@ -352,6 +353,16 @@ export function DetectorReadout({
     const nZ = t.opa.effectiveCountZ;
     const kPitch = (2 * Math.PI * p.emitterPitchUm) / (p.wavelengthNm / 1000);
     const phaseZ = t.opa.phaseStepZRad;
+    const tfln = t.opa.tfln;
+    const steerElRad = (p.steerElevationDeg * Math.PI) / 180;
+
+    const evalAtAz = (thetaRad: number): number => {
+      if (tfln) {
+        return evaluateTflnFarField2D(tfln, p.wavelengthNm, thetaRad, steerElRad);
+      }
+      const psi = kPitch * Math.sin(thetaRad) - phaseZ;
+      return computeAf1dPower(nZ, psi);
+    };
 
     const fillGrad = ctx.createLinearGradient(0, topPad, 0, h - bottomPad);
     fillGrad.addColorStop(0, 'rgba(255, 59, 127, 0.36)');
@@ -362,10 +373,7 @@ export function DetectorReadout({
     ctx.moveTo(0, h - bottomPad);
     for (let px = 0; px <= w; px++) {
       const thetaDeg = -50 + (px / w) * 100;
-      const thetaRad = (thetaDeg * Math.PI) / 180;
-      const psi = kPitch * Math.sin(thetaRad) - phaseZ;
-      const pwr = computeAf1dPower(nZ, psi);
-      // Gentle perceptual boost so sidelobes are cleanly readable alongside main peak
+      const pwr = evalAtAz((thetaDeg * Math.PI) / 180);
       const disp = Math.pow(pwr, 0.65);
       const y = h - bottomPad - disp * plotH;
       ctx.lineTo(px, y);
@@ -379,9 +387,7 @@ export function DetectorReadout({
     ctx.beginPath();
     for (let px = 0; px <= w; px++) {
       const thetaDeg = -50 + (px / w) * 100;
-      const thetaRad = (thetaDeg * Math.PI) / 180;
-      const psi = kPitch * Math.sin(thetaRad) - phaseZ;
-      const pwr = computeAf1dPower(nZ, psi);
+      const pwr = evalAtAz((thetaDeg * Math.PI) / 180);
       const disp = Math.pow(pwr, 0.65);
       const y = h - bottomPad - disp * plotH;
       if (px === 0) ctx.moveTo(px, y);
@@ -532,7 +538,7 @@ export function DetectorReadout({
             <span className="hud-detector-title">PIC-OPA · Far-Field</span>
           </div>
           <span className={`hud-state-badge hud-mono${is2D ? ' is-cyan-badge' : ' is-active'}`}>
-            {is2D ? '2D PLANAR' : '1D LINEAR'}
+            {opa.tfln ? 'TFLN 4×4' : is2D ? '2D PLANAR' : '1D LINEAR'}
           </span>
         </div>
 

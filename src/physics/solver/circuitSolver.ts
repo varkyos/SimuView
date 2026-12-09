@@ -513,6 +513,134 @@ export function solveOpticalCircuit(
       continue;
     }
 
+    // Symmetric 1x2 MMI splitter / 2x1 combiner: reciprocal 3-port S-matrix with Goos-Hanchen
+    // effective width W_e, beat-length L_pi = 4*n_r*W_e^2/(3*lambda), and quadratic detuning rolloff.
+    if (pType === 'mmi-splitter') {
+      const wUm = Math.max(2.0, numParam(ph, 'mmiWidthUm', 6.0));
+      const lUm = Math.max(5.0, numParam(ph, 'mmiLengthUm', 22.8));
+      const nCore = Math.max(1.45, numParam(ph, 'nCore', 1.794));
+      const baseElDb = isIdeal ? 0 : Math.max(0, numParam(ph, 'excessLossDb', 0.25));
+      const imbDb = isIdeal ? 0 : numParam(ph, 'imbalanceDb', 0.0);
+      const lamUm = Math.max(0.5, wavelengthNm * 1e-3);
+      // Effective MMI width (Goos-Hanchen penetration) and beat length L_pi
+      const nClad = 1.444;
+      const wEff = wUm + (lamUm / Math.PI) / Math.sqrt(Math.max(0.05, nCore * nCore - nClad * nClad));
+      const lPiUm = (4 * nCore * wEff * wEff) / (3 * lamUm);
+      const lOptUm = 0.375 * lPiUm;
+      // Wavelength/length self-imaging detuning penalty
+      const detuneRatio = (lUm - lOptUm) / Math.max(2.0, lOptUm);
+      const detuneLossDb = isIdeal ? 0 : Math.min(8.0, 22.0 * detuneRatio * detuneRatio);
+      const totalElDb = baseElDb + detuneLossDb;
+      const totalTrans = Math.pow(10, -totalElDb / 10);
+      const ratioTopToBot = Math.pow(10, imbDb / 10);
+      const splitTop = ratioTopToBot / (1 + ratioTopToBot);
+      const splitBot = 1 - splitTop;
+      const phiMmi = (2 * Math.PI * nCore * lUm) / lamUm;
+      const sTop = cFromPolar(Math.sqrt(totalTrans * splitTop), phiMmi);
+      const sBot = cFromPolar(Math.sqrt(totalTrans * splitBot), phiMmi);
+      const jTop = jonesScalar(sTop);
+      const jBot = jonesScalar(sBot);
+      const pIn = ports[0] ?? 'in';
+      const pTop = ports[1] ?? 'out-top';
+      const pBot = ports[2] ?? 'out-bot';
+      if (ports.length >= 3) {
+        // Reciprocal 1x2 splitter / 2x1 combiner
+        sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
+        sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
+        sBlocks.push({ fromKey: `${nodeId}::${pTop}`, toKey: `${nodeId}::${pIn}`, J: jTop });
+        sBlocks.push({ fromKey: `${nodeId}::${pBot}`, toKey: `${nodeId}::${pIn}`, J: jBot });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: jTop,
+        equations: ['L_\\pi = \\frac{4 n_r W_e^2}{3 \\lambda}, \\quad L_{\\text{opt}} = \\frac{3}{8} L_\\pi'],
+        summaryValues: {
+          L_opt: `${lOptUm.toFixed(1)} um`,
+          ExcessLoss: `${totalElDb.toFixed(2)} dB`,
+          Split: `${(splitTop * 100).toFixed(1)}/${(splitBot * 100).toFixed(1)}%`,
+        },
+      };
+      continue;
+    }
+
+    // Adiabatic Y-junction splitter / combiner: models lithographic crotch bluntness radiation loss
+    // and S-bend curvature loss across reciprocal in <-> (out-top, out-bot) ports.
+    if (pType === 'y-junction') {
+      const branchLenUm = Math.max(5.0, numParam(ph, 'branchLengthUm', 28.0));
+      const bluntUm = Math.max(0.02, numParam(ph, 'bluntGapUm', 0.18));
+      const split = Math.max(0.05, Math.min(0.95, numParam(ph, 'splitRatio', 0.5)));
+      const baseElDb = isIdeal ? 0 : Math.max(0, numParam(ph, 'excessLossDb', 0.22));
+      const bluntLossDb = isIdeal ? 0 : Math.min(6.0, 2.8 * Math.pow(bluntUm / 1.0, 2));
+      const bendLossDb = isIdeal ? 0 : Math.max(0, 0.35 * Math.pow(18 / Math.max(8, branchLenUm), 2) - 0.1);
+      const totalElDb = baseElDb + bluntLossDb + bendLossDb;
+      const totalTrans = Math.pow(10, -totalElDb / 10);
+      const lamUm = Math.max(0.5, wavelengthNm * 1e-3);
+      const phiY = (2 * Math.PI * 1.72 * branchLenUm) / lamUm;
+      const jTop = jonesScalar(cFromPolar(Math.sqrt(totalTrans * split), phiY));
+      const jBot = jonesScalar(cFromPolar(Math.sqrt(totalTrans * (1 - split)), phiY));
+      const pIn = ports[0] ?? 'in';
+      const pTop = ports[1] ?? 'out-top';
+      const pBot = ports[2] ?? 'out-bot';
+      if (ports.length >= 3) {
+        sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
+        sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
+        sBlocks.push({ fromKey: `${nodeId}::${pTop}`, toKey: `${nodeId}::${pIn}`, J: jTop });
+        sBlocks.push({ fromKey: `${nodeId}::${pBot}`, toKey: `${nodeId}::${pIn}`, J: jBot });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: jTop,
+        equations: ['L_{\\text{blunt}} \\propto (g_{\\text{blunt}}/w)^2, \\quad S_{21} = \\sqrt{\\eta\\kappa}'],
+        summaryValues: {
+          BluntGap: `${(bluntUm * 1000).toFixed(0)} nm`,
+          ExcessLoss: `${totalElDb.toFixed(2)} dB`,
+          Split: `${(split * 100).toFixed(0)}/${((1 - split) * 100).toFixed(0)}%`,
+        },
+      };
+      continue;
+    }
+
+    // Heterogeneous TFLN / Si3N4 electro-optic phase shifter: combines passive optical propagation
+    // phase beta*L with Pockels voltage phase shift Delta_phi = pi * V / V_pi(lambda, g, L).
+    if (pType === 'eo-phase-shifter') {
+      const driveV = numParam(ph, 'driveVoltageV', 0.0);
+      const vPiRef = Math.max(1.0, numParam(ph, 'vPiVolts', 10.0));
+      const lenMm = Math.max(0.2, numParam(ph, 'lengthMm', 3.6));
+      const gapUm = Math.max(2.0, numParam(ph, 'electrodeGapUm', 6.5));
+      const nEff = numParam(ph, 'nEff', 1.965);
+      const lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', 0.45);
+      const ilDb = (lenMm / 10) * lossCm;
+      // V_pi scales linearly with wavelength, electrode gap, and inversely with length
+      const vPiEff = vPiRef * (wavelengthNm / 1550.0) * (gapUm / 6.5) * (3.6 / lenMm);
+      const pockelsPhase = (Math.PI * driveV) / Math.max(0.5, vPiEff);
+      const extraPhase = globalOverrides?.phaseShiftRad ?? 0;
+      const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
+      const amp = Math.pow(10, -ilDb / 20);
+      const J = jonesScalar(cFromPolar(amp, beta * lenMm + pockelsPhase + extraPhase));
+      if (ports.length >= 2) {
+        sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+      }
+      nodeSnapshots[nodeId] = {
+        nodeId,
+        label: meta.node.label ?? meta.node.partNumber,
+        primitiveType: pType,
+        jonesMatrix: J,
+        equations: ['\\Delta\\phi = \\pi \\frac{V}{V_\\pi(\\lambda)}, \\quad V_\\pi L = ' + (vPiEff * lenMm / 10).toFixed(2) + '\\;\\text{V}\\cdot\\text{cm}'],
+        summaryValues: {
+          DriveV: `${driveV.toFixed(1)} V`,
+          V_pi: `${vPiEff.toFixed(2)} V`,
+          DeltaPhi: `${(pockelsPhase / Math.PI).toFixed(2)} pi`,
+          Loss: `${ilDb.toFixed(2)} dB`,
+        },
+      };
+      continue;
+    }
+
     if (pType === 'waveguide' || pType === 'opa-array' || pType === 'phase-shifter') {
       const lenMm = numParam(ph, 'lengthMm', 10);
       const lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3);

@@ -63,6 +63,7 @@ export interface NodeInspector2DProps {
   onUpdateCircuitMeta: (
     patch: Partial<Pick<SimuViewCircuit, 'name' | 'description' | 'breadboardPart'>>
   ) => void;
+  onOpenPhysicsLab?: (node: CircuitNode) => void;
 }
 
 function formatPower(powerMw: number): string {
@@ -96,6 +97,7 @@ export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
   onReverseConnection,
   onDeleteConnection,
   onUpdateCircuitMeta,
+  onOpenPhysicsLab,
 }) => {
   const breadboards = useMemo(() => getCatalogByCategory('breadboards'), []);
 
@@ -405,6 +407,16 @@ export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
                     </div>
                   );
                 })}
+                {onOpenPhysicsLab && (
+                  <button
+                    type="button"
+                    className="designer-btn is-primary"
+                    style={{ width: '100%', marginTop: 8 }}
+                    onClick={() => onOpenPhysicsLab(selectedNode)}
+                  >
+                    Simulate in Maxwell Physics Lab
+                  </button>
+                )}
                 <button
                   type="button"
                   className="designer-btn"

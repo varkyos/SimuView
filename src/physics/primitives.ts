@@ -23,6 +23,9 @@ export type PhysicsPrimitiveType =
   | 'fiber-coupler'
   | 'stage-alignment'
   | 'waveguide'
+  | 'mmi-splitter'
+  | 'y-junction'
+  | 'eo-phase-shifter'
   | 'phase-shifter'
   | 'opa-array'
   | 'smatrix-blackbox'
@@ -293,18 +296,73 @@ export const PRIMITIVE_SPECS: Record<PhysicsPrimitiveType, PrimitiveMetadata> = 
   },
   waveguide: {
     type: 'waveguide',
-    title: 'PIC Strip Waveguide / MZI / MRR',
+    title: 'PIC Strip Waveguide / Buried Corridor',
     category: 'PIC Chips',
-    summary: 'Integrated Si/SiN waveguide with effective index, propagation loss, and optional MZI/MRR interference.',
+    summary: 'Integrated Si/Si3N4 routing waveguide with effective index, propagation loss, cross-section width, and optional path-length dispersion.',
     equations: [
       '\\beta = \\frac{2\\pi n_{\\text{eff}}}{\\lambda}, \\quad \\text{FSR} = \\frac{\\lambda^2}{n_g \\Delta L}',
     ],
     parameters: [
-      { key: 'lengthMm', label: 'Chip Length', unit: 'mm', min: 1, max: 50, step: 0.5, defaultValue: 10 },
-      { key: 'nEff', label: 'Effective Index', unit: '', min: 1.4, max: 3.5, step: 0.01, defaultValue: 1.62 },
+      { key: 'lengthMm', label: 'Waveguide Length', unit: 'mm', min: 0.5, max: 50, step: 0.2, defaultValue: 3.6 },
+      { key: 'nEff', label: 'Effective Index', unit: '', min: 1.4, max: 3.5, step: 0.005, defaultValue: 1.66 },
       { key: 'lossDbPerCm', label: 'Prop. Loss', unit: 'dB/cm', min: 0, max: 5, step: 0.05, defaultValue: 0.3 },
-      { key: 'widthUm', label: 'Facet Width', unit: 'um', min: 2.0, max: 4.5, step: 0.1, defaultValue: 3.5 },
-      { key: 'phaseShiftRad', label: 'Phase Shift', unit: 'rad', min: -6.28, max: 6.28, step: 0.05, defaultValue: 0 },
+      { key: 'widthUm', label: 'Core Width', unit: 'um', min: 0.4, max: 4.5, step: 0.05, defaultValue: 1.0 },
+      { key: 'phaseShiftRad', label: 'Phase Trim', unit: 'rad', min: -6.28, max: 6.28, step: 0.05, defaultValue: 0 },
+    ],
+  },
+  'mmi-splitter': {
+    type: 'mmi-splitter',
+    title: '1x2 Multi-Mode Interference (MMI) Splitter',
+    category: 'PIC Chips',
+    summary:
+      'Symmetric 1x2 multimode interference power divider / combiner with lithographic self-imaging length L = 3 L_pi / 8, C-band wavelength detuning, and excess loss.',
+    equations: [
+      'L_\\pi = \\frac{4 n_r W_e^2}{3 \\lambda_0}, \\quad L_{1\\times 2} = \\frac{3}{8} L_\\pi',
+      'S_{21} = S_{31} = \\frac{1}{\\sqrt{2}} 10^{-\\text{EL}(\\lambda)/20} e^{i\\phi_{\\text{MMI}}}',
+    ],
+    parameters: [
+      { key: 'mmiWidthUm', label: 'MMI Width W', unit: 'um', min: 3.0, max: 12.0, step: 0.1, defaultValue: 6.0 },
+      { key: 'mmiLengthUm', label: 'MMI Length L', unit: 'um', min: 10.0, max: 65.0, step: 0.2, defaultValue: 22.8 },
+      { key: 'accessWidthUm', label: 'Access WG Width', unit: 'um', min: 0.5, max: 2.0, step: 0.05, defaultValue: 1.0 },
+      { key: 'nCore', label: 'Slab Index n_r', unit: '', min: 1.55, max: 3.4, step: 0.005, defaultValue: 1.794 },
+      { key: 'excessLossDb', label: 'Excess Loss', unit: 'dB', min: 0, max: 3.0, step: 0.02, defaultValue: 0.25 },
+      { key: 'imbalanceDb', label: 'Split Imbalance', unit: 'dB', min: -2.0, max: 2.0, step: 0.02, defaultValue: 0.0 },
+    ],
+  },
+  'y-junction': {
+    type: 'y-junction',
+    title: 'Adiabatic Y-Junction Splitter / Combiner',
+    category: 'PIC Chips',
+    summary:
+      'Broadband symmetric waveguide Y-branch power divider with lithographic crotch bluntness radiation loss and S-bend transition.',
+    equations: [
+      'L_{\\text{blunt}} \\approx 0.22 + 2.8\\,(g_{\\text{blunt}}/w)^2\\;\\text{dB}',
+      'S_{21} = \\sqrt{\\eta\\,\\kappa}, \\quad S_{31} = \\sqrt{\\eta(1-\\kappa)}',
+    ],
+    parameters: [
+      { key: 'branchLengthUm', label: 'S-Bend Length', unit: 'um', min: 10.0, max: 60.0, step: 0.5, defaultValue: 28.0 },
+      { key: 'bluntGapUm', label: 'Crotch Bluntness', unit: 'um', min: 0.04, max: 0.5, step: 0.01, defaultValue: 0.18 },
+      { key: 'splitRatio', label: 'Top Split Ratio', unit: '', min: 0.2, max: 0.8, step: 0.01, defaultValue: 0.5 },
+      { key: 'excessLossDb', label: 'Base Excess Loss', unit: 'dB', min: 0, max: 3.0, step: 0.02, defaultValue: 0.22 },
+    ],
+  },
+  'eo-phase-shifter': {
+    type: 'eo-phase-shifter',
+    title: 'Heterogeneous TFLN / Si3N4 EO Phase Shifter',
+    category: 'PIC Chips',
+    summary:
+      'Unetched thin-film LiNbO3 (x-cut, r33 = 30.8 pm/V) slab loaded by a Si3N4 waveguide with 30 um pitch coplanar GSG electrodes (V_pi = 10 V at L = 3.6 mm).',
+    equations: [
+      '\\Delta\\phi(V, \\lambda) = \\pi \\frac{V}{V_\\pi(\\lambda)} = \\frac{\\pi n_e^3 r_{33} \\Gamma_{\\text{EO}} L}{\\lambda g} V',
+      'S_{21} = 10^{-\\alpha L / 20}\\,e^{i(\\beta L + \\Delta\\phi)}',
+    ],
+    parameters: [
+      { key: 'driveVoltageV', label: 'Drive Voltage V', unit: 'V', min: -20, max: 20, step: 0.2, defaultValue: 0.0 },
+      { key: 'vPiVolts', label: 'Half-Wave V_pi', unit: 'V', min: 3.0, max: 25.0, step: 0.1, defaultValue: 10.0 },
+      { key: 'lengthMm', label: 'Electrode Length', unit: 'mm', min: 0.5, max: 8.0, step: 0.1, defaultValue: 3.6 },
+      { key: 'electrodeGapUm', label: 'Electrode Gap g', unit: 'um', min: 3.0, max: 12.0, step: 0.1, defaultValue: 6.5 },
+      { key: 'nEff', label: 'Hybrid n_eff', unit: '', min: 1.6, max: 2.3, step: 0.005, defaultValue: 1.965 },
+      { key: 'lossDbPerCm', label: 'Prop. Loss', unit: 'dB/cm', min: 0.05, max: 3.0, step: 0.05, defaultValue: 0.45 },
     ],
   },
   'phase-shifter': {

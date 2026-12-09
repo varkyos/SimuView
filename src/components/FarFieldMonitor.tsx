@@ -4,6 +4,7 @@ import {
   Check,
   Circle,
   Copy,
+  Cpu,
   Download,
   Eye,
   EyeOff,
@@ -19,6 +20,7 @@ import {
   X,
 } from 'lucide-react';
 import { computeOpticalTelemetry } from '../physics/opticalEngine';
+import { createDefaultTflnOpaConfig } from '../physics/tflnOpa4x4';
 import type {
   OpaScanMode,
   OpaTopology,
@@ -48,6 +50,7 @@ export interface FarFieldMonitorProps {
   onUpdateParams: (patch: Partial<OpticalParams>) => void;
   onResetParams: () => void;
   onSwitchMode: (mode: FarFieldMonitorMode) => void;
+  onOpenTflnConsole?: () => void;
   onClose: () => void;
 }
 
@@ -61,6 +64,10 @@ type SweepTargetId =
   | 'emitterCountZ'
   | 'wavelengthNm'
   | 'polarizerAngleDeg'
+  | 'tfln-phaseNoise'
+  | 'tfln-mmiImbalance'
+  | 'tfln-buriedLoss'
+  | 'tfln-emitterWidth'
   | 'scan-sweep-1d'
   | 'scan-raster-2d'
   | 'scan-lissajous';
@@ -139,6 +146,50 @@ const SWEEP_TARGETS: SweepTargetSpec[] = [
     step: 1,
     defaultStart: 0,
     defaultEnd: 85,
+  },
+  {
+    id: 'tfln-phaseNoise',
+    label: 'TFLN 4×4: Phase Noise (σ_φ)',
+    unit: 'rad',
+    min: 0,
+    max: 0.8,
+    step: 0.02,
+    defaultStart: 0.0,
+    defaultEnd: 0.65,
+    requires2D: true,
+  },
+  {
+    id: 'tfln-mmiImbalance',
+    label: 'TFLN 4×4: MMI Split Imbalance',
+    unit: 'dB',
+    min: 0,
+    max: 1.5,
+    step: 0.05,
+    defaultStart: 0.0,
+    defaultEnd: 1.2,
+    requires2D: true,
+  },
+  {
+    id: 'tfln-buriedLoss',
+    label: 'TFLN 4×4: Buried 0.5µm Loss',
+    unit: 'dB',
+    min: 0,
+    max: 3.0,
+    step: 0.05,
+    defaultStart: 0.0,
+    defaultEnd: 2.5,
+    requires2D: true,
+  },
+  {
+    id: 'tfln-emitterWidth',
+    label: 'TFLN 4×4: Emitter Width (w_e)',
+    unit: 'µm',
+    min: 0.6,
+    max: 1.8,
+    step: 0.05,
+    defaultStart: 0.6,
+    defaultEnd: 1.8,
+    requires2D: true,
   },
   {
     id: 'scan-sweep-1d',
@@ -306,6 +357,47 @@ function buildSweepFrameParams(
     };
   }
 
+  if (
+    target.id === 'tfln-phaseNoise' ||
+    target.id === 'tfln-mmiImbalance' ||
+    target.id === 'tfln-buriedLoss' ||
+    target.id === 'tfln-emitterWidth'
+  ) {
+    next.opaArchitecture = 'tfln-4x4';
+    next.opaTopology = '2d';
+    next.emitterCountZ = 4;
+    next.emitterCountY = 4;
+    const baseCfg = next.tflnConfig ?? createDefaultTflnOpaConfig();
+    if (target.id === 'tfln-phaseNoise') {
+      next.tflnConfig = { ...baseCfg, phaseNoiseStdRad: Math.round(val * 100) / 100 };
+      const tel = computeOpticalTelemetry(next);
+      return {
+        frameParams: next,
+        highlightText: `TFLN σ_φ=${next.tflnConfig.phaseNoiseStdRad.toFixed(2)} rad · S=${(tel.opa.tfln?.strehlRatio ?? 1).toFixed(2)}`,
+      };
+    }
+    if (target.id === 'tfln-mmiImbalance') {
+      next.tflnConfig = { ...baseCfg, mmiSplitImbalanceDb: Math.round(val * 100) / 100 };
+      return {
+        frameParams: next,
+        highlightText: `TFLN MMI IMBAL ${next.tflnConfig.mmiSplitImbalanceDb.toFixed(2)} dB/stg`,
+      };
+    }
+    if (target.id === 'tfln-buriedLoss') {
+      next.tflnConfig = { ...baseCfg, buriedExtraLossDb: Math.round(val * 100) / 100 };
+      return {
+        frameParams: next,
+        highlightText: `BURIED 0.5µm LOSS +${next.tflnConfig.buriedExtraLossDb.toFixed(2)} dB`,
+      };
+    }
+    next.tflnConfig = { ...baseCfg, emitterWidthUm: Math.round(val * 100) / 100 };
+    const ff = (next.tflnConfig.emitterWidthUm / next.emitterPitchUm) ** 2;
+    return {
+      frameParams: next,
+      highlightText: `EMITTER w_e=${next.tflnConfig.emitterWidthUm.toFixed(2)} µm · FF=${ff.toFixed(2)}`,
+    };
+  }
+
   // polarizerAngleDeg
   next.polarizerAngleDeg = Math.round(val * 10) / 10;
   const malusPct = Math.cos((next.polarizerAngleDeg * Math.PI) / 180) ** 2 * 100;
@@ -335,10 +427,12 @@ export function FarFieldMonitor({
   onUpdateParams,
   onResetParams,
   onSwitchMode,
+  onOpenTflnConsole,
   onClose,
 }: FarFieldMonitorProps) {
   const isFloating = mode === 'floating';
-  const is2D = params.opaTopology === '2d';
+  const isTfln = params.opaArchitecture === 'tfln-4x4';
+  const is2D = isTfln || params.opaTopology === '2d';
   const { opa } = telemetry;
 
   // Display options shared seamlessly between Floating & Standalone
@@ -984,87 +1078,260 @@ export function FarFieldMonitor({
           <div className="ffm-panel-section-stack">
             <div className="ffm-group">
               <div className="ffm-group-head">
-                <span className="ffm-group-title">Array Topology</span>
+                <span className="ffm-group-title">OPA Architecture</span>
                 <span className="ffm-mono-dim hud-mono">
-                  {is2D ? `${opa.effectiveCountZ}×${opa.effectiveCountY}` : `1×${opa.effectiveCountZ}`}
+                  {isTfln
+                    ? `TFLN 4×4 (FF ${(opa.tfln?.fillFactor ?? 0.36).toFixed(2)})`
+                    : is2D
+                      ? `${opa.effectiveCountZ}×${opa.effectiveCountY}`
+                      : `1×${opa.effectiveCountZ}`}
                 </span>
               </div>
               <div className="hud-medium-toggle">
                 <button
                   type="button"
-                  className={`hud-seg-btn${!is2D ? ' is-active' : ''}`}
-                  onClick={() => handleTopology('linear')}
+                  className={`hud-seg-btn${!isTfln ? ' is-active' : ''}`}
+                  onClick={() => onUpdateParams({ outputMode: 'opa', opaArchitecture: 'generic-ula' })}
                 >
-                  1D Linear
+                  Generic ULA
                 </button>
                 <button
                   type="button"
-                  className={`hud-seg-btn${is2D ? ' is-active is-cyan' : ''}`}
-                  onClick={() => handleTopology('2d')}
+                  className={`hud-seg-btn${isTfln ? ' is-active is-cyan' : ''}`}
+                  onClick={() =>
+                    onUpdateParams({
+                      outputMode: 'opa',
+                      opaArchitecture: 'tfln-4x4',
+                      opaTopology: '2d',
+                      emitterCountZ: 4,
+                      emitterCountY: 4,
+                      emitterPitchUm: 2.0,
+                    })
+                  }
                 >
-                  2D Planar
+                  TFLN 4×4 PIC
                 </button>
               </div>
             </div>
 
-            <div className="ffm-group">
-              <div className="ffm-slider-row">
-                <label htmlFor="ffm-nz">{is2D ? 'Horizontal N_z' : 'Emitters N'}</label>
-                <span className="hud-mono hud-accent-cyan">{opa.effectiveCountZ}</span>
-              </div>
-              <input
-                id="ffm-nz"
-                type="range"
-                className="hud-slider hud-slider-cyan"
-                min={2}
-                max={is2D ? 16 : 64}
-                step={1}
-                value={opa.effectiveCountZ}
-                onChange={(e) =>
-                  onUpdateParams({ outputMode: 'opa', emitterCountZ: Number(e.target.value) })
-                }
-              />
+            {isTfln ? (
+              <div className="ffm-group">
+                {onOpenTflnConsole && (
+                  <button
+                    type="button"
+                    className="tfln-console-btn"
+                    onClick={onOpenTflnConsole}
+                  >
+                    <Cpu size={13} />
+                    <span>Open TFLN 4×4 Chip Console</span>
+                  </button>
+                )}
 
-              {is2D && (
-                <>
+                <div className="ffm-slider-row">
+                  <label htmlFor="ffm-tfln-we">Emitter Width w_e</label>
+                  <span className="hud-mono hud-accent-emerald">
+                    {params.tflnConfig.emitterWidthUm.toFixed(2)} µm (FF{' '}
+                    {(opa.tfln?.fillFactor ?? 0.36).toFixed(2)})
+                  </span>
+                </div>
+                <input
+                  id="ffm-tfln-we"
+                  type="range"
+                  className="hud-slider hud-slider-cyan"
+                  min={0.6}
+                  max={1.8}
+                  step={0.05}
+                  value={params.tflnConfig.emitterWidthUm}
+                  onChange={(e) =>
+                    onUpdateParams({
+                      outputMode: 'opa',
+                      opaArchitecture: 'tfln-4x4',
+                      tflnConfig: { ...params.tflnConfig, emitterWidthUm: Number(e.target.value) },
+                    })
+                  }
+                />
+
+                <div className="ffm-slider-row">
+                  <label htmlFor="ffm-tfln-noise">Phase Noise σ_φ</label>
+                  <span className="hud-mono hud-accent-amber">
+                    {params.tflnConfig.phaseNoiseStdRad.toFixed(2)} rad
+                  </span>
+                </div>
+                <input
+                  id="ffm-tfln-noise"
+                  type="range"
+                  className="hud-slider hud-slider-amber"
+                  min={0}
+                  max={0.8}
+                  step={0.02}
+                  value={params.tflnConfig.phaseNoiseStdRad}
+                  onChange={(e) =>
+                    onUpdateParams({
+                      outputMode: 'opa',
+                      opaArchitecture: 'tfln-4x4',
+                      tflnConfig: { ...params.tflnConfig, phaseNoiseStdRad: Number(e.target.value) },
+                    })
+                  }
+                />
+
+                <div className="ffm-slider-row">
+                  <label htmlFor="ffm-tfln-imb">MMI Split Imbalance</label>
+                  <span className="hud-mono hud-accent-amber">
+                    {params.tflnConfig.mmiSplitImbalanceDb.toFixed(2)} dB
+                  </span>
+                </div>
+                <input
+                  id="ffm-tfln-imb"
+                  type="range"
+                  className="hud-slider hud-slider-amber"
+                  min={0}
+                  max={1.5}
+                  step={0.05}
+                  value={params.tflnConfig.mmiSplitImbalanceDb}
+                  onChange={(e) =>
+                    onUpdateParams({
+                      outputMode: 'opa',
+                      opaArchitecture: 'tfln-4x4',
+                      tflnConfig: { ...params.tflnConfig, mmiSplitImbalanceDb: Number(e.target.value) },
+                    })
+                  }
+                />
+
+                <div className="hud-medium-toggle">
+                  <button
+                    type="button"
+                    className={`hud-seg-btn${params.tflnConfig.buriedPhaseCalibrated ? ' is-active is-cyan' : ''}`}
+                    onClick={() =>
+                      onUpdateParams({
+                        outputMode: 'opa',
+                        opaArchitecture: 'tfln-4x4',
+                        tflnConfig: { ...params.tflnConfig, buriedPhaseCalibrated: true },
+                      })
+                    }
+                  >
+                    Buried Calibrated
+                  </button>
+                  <button
+                    type="button"
+                    className={`hud-seg-btn${!params.tflnConfig.buriedPhaseCalibrated ? ' is-active' : ''}`}
+                    onClick={() =>
+                      onUpdateParams({
+                        outputMode: 'opa',
+                        opaArchitecture: 'tfln-4x4',
+                        tflnConfig: { ...params.tflnConfig, buriedPhaseCalibrated: false },
+                      })
+                    }
+                  >
+                    Buried Raw Δn
+                  </button>
+                </div>
+
+                <div className="ffm-slider-row">
+                  <label htmlFor="ffm-pitch">Lattice Pitch (d)</label>
+                  <span className={`hud-mono ${opa.isAliasingFree ? 'hud-accent-cyan' : 'hud-accent-amber'}`}>
+                    {params.emitterPitchUm.toFixed(2)} µm (d/λ={opa.pitchLambdaRatio.toFixed(2)})
+                  </span>
+                </div>
+                <input
+                  id="ffm-pitch"
+                  type="range"
+                  className={`hud-slider ${opa.isAliasingFree ? 'hud-slider-cyan' : 'hud-slider-amber'}`}
+                  min={1.0}
+                  max={4.0}
+                  step={0.05}
+                  value={params.emitterPitchUm}
+                  onChange={(e) =>
+                    onUpdateParams({ outputMode: 'opa', emitterPitchUm: Number(e.target.value) })
+                  }
+                />
+              </div>
+            ) : (
+              <>
+                <div className="ffm-group">
+                  <div className="ffm-group-head">
+                    <span className="ffm-group-title">Array Topology</span>
+                    <span className="ffm-mono-dim hud-mono">
+                      {is2D ? `${opa.effectiveCountZ}×${opa.effectiveCountY}` : `1×${opa.effectiveCountZ}`}
+                    </span>
+                  </div>
+                  <div className="hud-medium-toggle">
+                    <button
+                      type="button"
+                      className={`hud-seg-btn${!is2D ? ' is-active' : ''}`}
+                      onClick={() => handleTopology('linear')}
+                    >
+                      1D Linear
+                    </button>
+                    <button
+                      type="button"
+                      className={`hud-seg-btn${is2D ? ' is-active is-cyan' : ''}`}
+                      onClick={() => handleTopology('2d')}
+                    >
+                      2D Planar
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ffm-group">
                   <div className="ffm-slider-row">
-                    <label htmlFor="ffm-ny">Vertical N_y</label>
-                    <span className="hud-mono hud-accent-cyan">{opa.effectiveCountY}</span>
+                    <label htmlFor="ffm-nz">{is2D ? 'Horizontal N_z' : 'Emitters N'}</label>
+                    <span className="hud-mono hud-accent-cyan">{opa.effectiveCountZ}</span>
                   </div>
                   <input
-                    id="ffm-ny"
+                    id="ffm-nz"
                     type="range"
                     className="hud-slider hud-slider-cyan"
                     min={2}
-                    max={16}
+                    max={is2D ? 16 : 64}
                     step={1}
-                    value={opa.effectiveCountY}
+                    value={opa.effectiveCountZ}
                     onChange={(e) =>
-                      onUpdateParams({ outputMode: 'opa', emitterCountY: Number(e.target.value) })
+                      onUpdateParams({ outputMode: 'opa', emitterCountZ: Number(e.target.value) })
                     }
                   />
-                </>
-              )}
 
-              <div className="ffm-slider-row">
-                <label htmlFor="ffm-pitch">Emitter Pitch (d)</label>
-                <span className={`hud-mono ${opa.isAliasingFree ? 'hud-accent-cyan' : 'hud-accent-amber'}`}>
-                  {params.emitterPitchUm.toFixed(2)} µm (d/λ={opa.pitchLambdaRatio.toFixed(2)})
-                </span>
-              </div>
-              <input
-                id="ffm-pitch"
-                type="range"
-                className={`hud-slider ${opa.isAliasingFree ? 'hud-slider-cyan' : 'hud-slider-amber'}`}
-                min={0.5}
-                max={5.0}
-                step={0.05}
-                value={params.emitterPitchUm}
-                onChange={(e) =>
-                  onUpdateParams({ outputMode: 'opa', emitterPitchUm: Number(e.target.value) })
-                }
-              />
-            </div>
+                  {is2D && (
+                    <>
+                      <div className="ffm-slider-row">
+                        <label htmlFor="ffm-ny">Vertical N_y</label>
+                        <span className="hud-mono hud-accent-cyan">{opa.effectiveCountY}</span>
+                      </div>
+                      <input
+                        id="ffm-ny"
+                        type="range"
+                        className="hud-slider hud-slider-cyan"
+                        min={2}
+                        max={16}
+                        step={1}
+                        value={opa.effectiveCountY}
+                        onChange={(e) =>
+                          onUpdateParams({ outputMode: 'opa', emitterCountY: Number(e.target.value) })
+                        }
+                      />
+                    </>
+                  )}
+
+                  <div className="ffm-slider-row">
+                    <label htmlFor="ffm-pitch">Emitter Pitch (d)</label>
+                    <span className={`hud-mono ${opa.isAliasingFree ? 'hud-accent-cyan' : 'hud-accent-amber'}`}>
+                      {params.emitterPitchUm.toFixed(2)} µm (d/λ={opa.pitchLambdaRatio.toFixed(2)})
+                    </span>
+                  </div>
+                  <input
+                    id="ffm-pitch"
+                    type="range"
+                    className={`hud-slider ${opa.isAliasingFree ? 'hud-slider-cyan' : 'hud-slider-amber'}`}
+                    min={0.5}
+                    max={5.0}
+                    step={0.05}
+                    value={params.emitterPitchUm}
+                    onChange={(e) =>
+                      onUpdateParams({ outputMode: 'opa', emitterPitchUm: Number(e.target.value) })
+                    }
+                  />
+                </div>
+              </>
+            )}
 
             <div className="hud-divider" />
 

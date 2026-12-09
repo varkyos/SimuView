@@ -1,4 +1,9 @@
 import type { CircuitSolverResult } from './solver/circuitSolver';
+import {
+  createDefaultTflnOpaConfig,
+  evaluateTflnFarField2D,
+  solveTflnOpa4x4,
+} from './tflnOpa4x4';
 import type {
   GratingLobeInfo,
   LightSegmentId,
@@ -35,6 +40,8 @@ export const DEFAULT_OPTICAL_PARAMS: OpticalParams = {
   alignmentGapZUm: 0,
   phaseShiftRad: 0,
   opaTopology: 'linear',
+  opaArchitecture: 'generic-ula',
+  tflnConfig: createDefaultTflnOpaConfig(),
   emitterCountZ: 16,
   emitterCountY: 8,
   emitterPitchUm: 1.55,
@@ -105,6 +112,10 @@ export function evaluateOpaFarField(
   thetaZRad: number,
   thetaYRad: number,
 ): number {
+  if (params.opaArchitecture === 'tfln-4x4') {
+    const tfln = solveTflnOpa4x4(params, Math.max(0.01, params.laserPowerMw));
+    return evaluateTflnFarField2D(tfln, params.wavelengthNm, thetaZRad, thetaYRad);
+  }
   const is2D = params.opaTopology === '2d';
   const effectiveCountZ = clampInt(params.emitterCountZ, 2, is2D ? 16 : 64);
   const effectiveCountY = is2D ? clampInt(params.emitterCountY, 2, 16) : 1;
@@ -152,10 +163,11 @@ export function evaluateOpaFarField(
   return clamp(afProd * afProd * elementEnvelope, 0, 1);
 }
 
-function computeOpaMetrics(params: OpticalParams): OpaMetrics {
-  const is2D = params.opaTopology === '2d';
-  const effectiveCountZ = clampInt(params.emitterCountZ, 2, is2D ? 16 : 64);
-  const effectiveCountY = is2D ? clampInt(params.emitterCountY, 2, 16) : 1;
+function computeOpaMetrics(params: OpticalParams, chipInputPowerMw: number): OpaMetrics {
+  const isTfln = params.opaArchitecture === 'tfln-4x4';
+  const is2D = isTfln || params.opaTopology === '2d';
+  const effectiveCountZ = isTfln ? 4 : clampInt(params.emitterCountZ, 2, is2D ? 16 : 64);
+  const effectiveCountY = isTfln ? 4 : is2D ? clampInt(params.emitterCountY, 2, 16) : 1;
   const totalEmitters = effectiveCountZ * effectiveCountY;
 
   const wavelengthUm = clamp(params.wavelengthNm, 1000, 2000) / 1000;
@@ -242,6 +254,8 @@ function computeOpaMetrics(params: OpticalParams): OpaMetrics {
     );
   });
 
+  const tfln = isTfln ? solveTflnOpa4x4(params, chipInputPowerMw) : undefined;
+
   return {
     effectiveCountZ,
     effectiveCountY,
@@ -253,8 +267,11 @@ function computeOpaMetrics(params: OpticalParams): OpaMetrics {
     fwhmAzimuthDeg,
     fwhmElevationDeg,
     gratingLobeFreeFovDeg,
-    directivityDbi,
+    directivityDbi: tfln
+      ? directivityDbi + 10 * Math.log10(Math.max(0.05, tfln.strehlRatio))
+      : directivityDbi,
     gratingLobes: gratingLobes.slice(0, MAX_VISIBLE_LOBES),
+    tfln,
   };
 }
 
@@ -318,7 +335,7 @@ export function computeOpticalTelemetry(
 
   const detectedPowerMw = solverResult ? solverResult.primaryDetectorPowerMw : pAfterPolarizer;
   const detectedPowerDbm = solverResult ? solverResult.primaryDetectorPowerDbm : mwToDbm(detectedPowerMw);
-  const opa = computeOpaMetrics(params);
+  const opa = computeOpaMetrics(params, detectedPowerMw);
 
   return {
     segmentIntensities,

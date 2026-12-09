@@ -2,6 +2,7 @@ import { useState } from 'react';
 import {
   ChevronRight,
   Compass,
+  Cpu,
   Grid,
   PenTool,
   RotateCcw,
@@ -9,6 +10,7 @@ import {
   Zap,
 } from 'lucide-react';
 import type {
+  OpaArchitectureMode,
   OpaScanMode,
   OpaTopology,
   OpticalParams,
@@ -23,6 +25,7 @@ export interface ParameterRackProps {
   telemetry: OpticalTelemetry;
   hasOpaChip: boolean;
   onOpenDesigner: () => void;
+  onOpenTflnConsole?: () => void;
   onTogglePlay: () => void;
   onFlowSpeedChange: (speed: number) => void;
   onToggleLabels: () => void;
@@ -127,6 +130,7 @@ export function ParameterRack({
   telemetry,
   hasOpaChip,
   onOpenDesigner,
+  onOpenTflnConsole,
   onTogglePlay,
   onFlowSpeedChange,
   onToggleLabels,
@@ -137,11 +141,27 @@ export function ParameterRack({
   const { params } = state;
   const { opa } = telemetry;
   const isOpa = hasOpaChip && params.outputMode === 'opa';
-  const is2D = params.opaTopology === '2d';
+  const isTfln = params.opaArchitecture === 'tfln-4x4';
+  const is2D = isTfln || params.opaTopology === '2d';
   const malusPct = (telemetry.polarizerTransmission * 100).toFixed(1);
 
   const handleOutputMode = (outputMode: OutputMode) => {
     onUpdateParams({ outputMode });
+  };
+
+  const handleArchitecture = (opaArchitecture: OpaArchitectureMode) => {
+    if (opaArchitecture === 'tfln-4x4') {
+      onUpdateParams({
+        outputMode: 'opa',
+        opaArchitecture: 'tfln-4x4',
+        opaTopology: '2d',
+        emitterCountZ: 4,
+        emitterCountY: 4,
+        emitterPitchUm: 2.0,
+      });
+    } else {
+      onUpdateParams({ opaArchitecture: 'generic-ula' });
+    }
   };
 
   const handleTopology = (opaTopology: OpaTopology) => {
@@ -273,67 +293,129 @@ export function ParameterRack({
                     : `1 × ${opa.effectiveCountZ}`}
                 </span>
               </div>
-              <div className="hud-section-sub">Parallel +X End-Fire Facet</div>
+              <div className="hud-section-sub">
+                {isTfln
+                  ? 'Heterogeneous Si₃N₄ / Unetched TFLN 4×4 PIC'
+                  : 'Parallel +X End-Fire Facet'}
+              </div>
 
-              <div className="hud-medium-toggle" role="group" aria-label="OPA array topology">
+              <div className="hud-medium-toggle" role="group" aria-label="OPA photonic architecture">
                 <button
                   type="button"
-                  className={`hud-seg-btn${!is2D ? ' is-active' : ''}`}
-                  onClick={() => handleTopology('linear')}
-                  aria-pressed={!is2D}
+                  className={`hud-seg-btn${!isTfln ? ' is-active' : ''}`}
+                  onClick={() => handleArchitecture('generic-ula')}
+                  aria-pressed={!isTfln}
                 >
-                  1D Linear
+                  Generic ULA
                 </button>
                 <button
                   type="button"
-                  className={`hud-seg-btn${is2D ? ' is-active is-cyan' : ''}`}
-                  onClick={() => handleTopology('2d')}
-                  aria-pressed={is2D}
+                  className={`hud-seg-btn${isTfln ? ' is-active is-cyan' : ''}`}
+                  onClick={() => handleArchitecture('tfln-4x4')}
+                  aria-pressed={isTfln}
                 >
-                  2D Planar
+                  TFLN 4×4 PIC
                 </button>
               </div>
 
-              {!is2D ? (
-                <SliderControl
-                  id="simuview-opa-nz"
-                  label="Emitters (N)"
-                  readout={`${opa.effectiveCountZ} ch`}
-                  min={2}
-                  max={64}
-                  step={1}
-                  value={params.emitterCountZ}
-                  accent="cyan"
-                  onChange={(emitterCountZ) => onUpdateParams({ emitterCountZ: Math.round(emitterCountZ) })}
-                />
+              {isTfln && opa.tfln ? (
+                <div className="tfln-rack-card">
+                  <div className="tfln-rack-specs hud-mono">
+                    4-stage 1×16 MMI · 16× {params.tflnConfig.eoShifterLengthMm.toFixed(1)} mm TFLN EO
+                    (Vπ={params.tflnConfig.eoVpiVolts.toFixed(0)} V, 30 µm pitch) · Bi-level 0.5 µm buried ·{' '}
+                    {opa.tfln.apertureSizeUm.toFixed(0)}×{opa.tfln.apertureSizeUm.toFixed(0)} µm (FF{' '}
+                    {opa.tfln.fillFactor.toFixed(2)})
+                  </div>
+                  <div className="tfln-rack-metrics hud-mono">
+                    <span>
+                      Strehl <strong>{opa.tfln.strehlRatio.toFixed(3)}</strong>
+                    </span>
+                    <span>
+                      SLSR <strong>{opa.tfln.sidelobeSuppressionDb.toFixed(1)} dB</strong>
+                    </span>
+                    <span>
+                      Avg/Max <strong>{opa.tfln.avgVoltageV.toFixed(1)}/{opa.tfln.maxVoltageV.toFixed(1)} V</strong>
+                    </span>
+                    <span>
+                      Chip IL <strong>-{opa.tfln.totalChipInsertionLossDb.toFixed(1)} dB</strong>
+                    </span>
+                  </div>
+                  {onOpenTflnConsole && (
+                    <button
+                      type="button"
+                      className="tfln-console-btn"
+                      onClick={onOpenTflnConsole}
+                    >
+                      <Cpu size={13} strokeWidth={2.1} aria-hidden="true" />
+                      <span>Open TFLN 4×4 Chip Console</span>
+                    </button>
+                  )}
+                </div>
               ) : (
                 <>
-                  <SliderControl
-                    id="simuview-opa-nz-2d"
-                    label="Horizontal (N_z)"
-                    readout={`${opa.effectiveCountZ}`}
-                    min={2}
-                    max={16}
-                    step={1}
-                    value={Math.min(16, params.emitterCountZ)}
-                    accent="cyan"
-                    onChange={(emitterCountZ) =>
-                      onUpdateParams({ emitterCountZ: Math.round(emitterCountZ) })
-                    }
-                  />
-                  <SliderControl
-                    id="simuview-opa-ny-2d"
-                    label="Vertical (N_y)"
-                    readout={`${opa.effectiveCountY}`}
-                    min={2}
-                    max={16}
-                    step={1}
-                    value={Math.min(16, Math.max(2, params.emitterCountY))}
-                    accent="cyan"
-                    onChange={(emitterCountY) =>
-                      onUpdateParams({ emitterCountY: Math.round(emitterCountY) })
-                    }
-                  />
+                  <div className="hud-medium-toggle" role="group" aria-label="OPA array topology">
+                    <button
+                      type="button"
+                      className={`hud-seg-btn${!is2D ? ' is-active' : ''}`}
+                      onClick={() => handleTopology('linear')}
+                      aria-pressed={!is2D}
+                    >
+                      1D Linear
+                    </button>
+                    <button
+                      type="button"
+                      className={`hud-seg-btn${is2D ? ' is-active is-cyan' : ''}`}
+                      onClick={() => handleTopology('2d')}
+                      aria-pressed={is2D}
+                    >
+                      2D Planar
+                    </button>
+                  </div>
+
+                  {!is2D ? (
+                    <SliderControl
+                      id="simuview-opa-nz"
+                      label="Emitters (N)"
+                      readout={`${opa.effectiveCountZ} ch`}
+                      min={2}
+                      max={64}
+                      step={1}
+                      value={params.emitterCountZ}
+                      accent="cyan"
+                      onChange={(emitterCountZ) =>
+                        onUpdateParams({ emitterCountZ: Math.round(emitterCountZ) })
+                      }
+                    />
+                  ) : (
+                    <>
+                      <SliderControl
+                        id="simuview-opa-nz-2d"
+                        label="Horizontal (N_z)"
+                        readout={`${opa.effectiveCountZ}`}
+                        min={2}
+                        max={16}
+                        step={1}
+                        value={Math.min(16, params.emitterCountZ)}
+                        accent="cyan"
+                        onChange={(emitterCountZ) =>
+                          onUpdateParams({ emitterCountZ: Math.round(emitterCountZ) })
+                        }
+                      />
+                      <SliderControl
+                        id="simuview-opa-ny-2d"
+                        label="Vertical (N_y)"
+                        readout={`${opa.effectiveCountY}`}
+                        min={2}
+                        max={16}
+                        step={1}
+                        value={Math.min(16, Math.max(2, params.emitterCountY))}
+                        accent="cyan"
+                        onChange={(emitterCountY) =>
+                          onUpdateParams({ emitterCountY: Math.round(emitterCountY) })
+                        }
+                      />
+                    </>
+                  )}
                 </>
               )}
 

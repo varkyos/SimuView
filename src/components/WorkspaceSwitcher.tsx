@@ -1,6 +1,6 @@
-import { Box, PenTool, Radio } from 'lucide-react';
+import { Box, Cpu, PenTool, Radio } from 'lucide-react';
 
-export type WorkspaceMode = '3d' | 'designer' | 'farfield';
+export type WorkspaceMode = '3d' | 'designer' | 'farfield' | 'physics-lab';
 
 export interface WorkspaceSwitcherProps {
   workspaceMode: WorkspaceMode;
@@ -18,6 +18,7 @@ export function WorkspaceSwitcher({
   const isDesigner = workspaceMode === 'designer';
   const is3D = workspaceMode === '3d';
   const isFarField = workspaceMode === 'farfield';
+  const isPhysicsLab = workspaceMode === 'physics-lab';
   const partLabel = circuitPartCount === 1 ? 'part' : 'parts';
 
   return (
@@ -57,6 +58,17 @@ export function WorkspaceSwitcher({
         >
           <Radio size={13} strokeWidth={2.1} aria-hidden="true" />
           <span>Far-Field</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={isPhysicsLab}
+          className={`hud-ws-btn${isPhysicsLab ? ' is-active' : ''}`}
+          onClick={() => onWorkspaceModeChange('physics-lab')}
+          title="Open Maxwell Physics Lab (2D FDE, 2.5D BPM, 2D FDTD & Circuit S-Matrix)"
+        >
+          <Cpu size={13} strokeWidth={2.1} aria-hidden="true" />
+          <span>Physics Lab</span>
         </button>
       </div>
 
