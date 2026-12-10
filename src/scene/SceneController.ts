@@ -5,6 +5,10 @@ import { CSS2DRenderer, CSS2DObject } from 'three/examples/jsm/renderers/CSS2DRe
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { CompiledCircuitScene } from '../circuit/circuitSchema';
 import type {
+  CircuitSolverResult,
+  NodeLossMetrics,
+} from '../physics/solver/circuitSolver';
+import type {
   CameraPresetId,
   ComponentLabelInfo,
   GpuAdapterOption,
@@ -42,6 +46,14 @@ interface CameraTransition {
 interface LabelEntry {
   obj: CSS2DObject;
   modes?: OutputMode[];
+  nodeId: string;
+  cumEl: HTMLSpanElement;
+  inValEl: HTMLSpanElement;
+  inPwrEl: HTMLSpanElement;
+  outValEl: HTMLSpanElement;
+  outPwrEl: HTMLSpanElement;
+  footEl: HTMLDivElement;
+  lastSig: string;
 }
 
 interface InitializedRendererBundle {
@@ -101,6 +113,8 @@ export class SceneController {
   private readonly savedTarget = new THREE.Vector3();
   private opticalParams: OpticalParams | null = null;
   private opticalTelemetry: OpticalTelemetry | null = null;
+  private lastSolverResult: CircuitSolverResult | null = null;
+  private opaNodeId: string | null = 'opa-chip';
   private perfStatsCallback: ((stats: GpuPerfStats) => void) | null = null;
   private animationFrameId: number | null = null;
   private lastTimestamp = 0;
@@ -641,6 +655,10 @@ export class SceneController {
     this.beamSystem.rebuildFromCircuit(compiled);
 
     // 4. Rebuild 3D component labels cleanly (removing old DOM elements to prevent leaks)
+    this.opaNodeId = compiled.opaNode?.node.id ?? null;
+    if (compiled.solverResult) {
+      this.lastSolverResult = compiled.solverResult;
+    }
     this.rebuildLabels(compiled.labels);
 
     // 5. Fit shadow camera frustum to the new breadboard dimensions
@@ -658,6 +676,9 @@ export class SceneController {
     if (this.opticalParams && this.opticalTelemetry) {
       this.beamSystem.applyOpticalState(this.opticalParams, this.opticalTelemetry);
       this.benchRig.update(this.opticalParams, this.opticalTelemetry, 0);
+      this.updateLabelLossMetrics(this.opticalParams, this.opticalTelemetry);
+    } else {
+      this.updateLabelLossMetrics(this.opticalParams, this.opticalTelemetry);
     }
 
     if (this.renderer && this.rendererReady) {
@@ -744,9 +765,11 @@ export class SceneController {
     this.clearLabels();
 
     for (const info of labels) {
+      const nodeId = info.nodeId ?? info.id.replace(/^label-/, '');
       const el = document.createElement('div');
       el.className = 'optical-label';
       el.dataset.labelId = info.id;
+      el.dataset.nodeId = nodeId;
 
       const titleSpan = document.createElement('span');
       titleSpan.className = 'optical-label__title';
@@ -760,13 +783,197 @@ export class SceneController {
         el.appendChild(partSpan);
       }
 
+      // Hover popover showing live Input Loss and Output Loss
+      const card = document.createElement('div');
+      card.className = 'optical-label__loss-card';
+      card.setAttribute('role', 'tooltip');
+
+      const head = document.createElement('div');
+      head.className = 'optical-label__loss-head';
+      const headTitle = document.createElement('span');
+      headTitle.className = 'optical-label__loss-title';
+      headTitle.textContent = 'OPTICAL LOSS';
+      const cumEl = document.createElement('span');
+      cumEl.className = 'optical-label__loss-cum';
+      cumEl.textContent = 'Σ 0.00 dB';
+      head.appendChild(headTitle);
+      head.appendChild(cumEl);
+      card.appendChild(head);
+
+      const inRow = document.createElement('div');
+      inRow.className = 'optical-label__loss-row';
+      const inKey = document.createElement('span');
+      inKey.className = 'optical-label__loss-key';
+      inKey.textContent = 'Input Loss';
+      const inValEl = document.createElement('span');
+      inValEl.className = 'optical-label__loss-val is-good';
+      inValEl.textContent = '0.00 dB';
+      const inPwrEl = document.createElement('span');
+      inPwrEl.className = 'optical-label__loss-pwr';
+      inPwrEl.textContent = '—';
+      inRow.appendChild(inKey);
+      inRow.appendChild(inValEl);
+      inRow.appendChild(inPwrEl);
+      card.appendChild(inRow);
+
+      const outRow = document.createElement('div');
+      outRow.className = 'optical-label__loss-row';
+      const outKey = document.createElement('span');
+      outKey.className = 'optical-label__loss-key';
+      outKey.textContent = 'Output Loss';
+      const outValEl = document.createElement('span');
+      outValEl.className = 'optical-label__loss-val is-good';
+      outValEl.textContent = '0.00 dB';
+      const outPwrEl = document.createElement('span');
+      outPwrEl.className = 'optical-label__loss-pwr';
+      outPwrEl.textContent = '—';
+      outRow.appendChild(outKey);
+      outRow.appendChild(outValEl);
+      outRow.appendChild(outPwrEl);
+      card.appendChild(outRow);
+
+      const footEl = document.createElement('div');
+      footEl.className = 'optical-label__loss-foot';
+      footEl.textContent = '—';
+      card.appendChild(footEl);
+
+      el.appendChild(card);
+
+      // Keep hover card inside viewport bounds near top edge
+      el.addEventListener('mouseenter', () => {
+        const rect = el.getBoundingClientRect();
+        el.classList.toggle('is-flip-below', rect.top < 135);
+      });
+
       const labelObj = new CSS2DObject(el);
       labelObj.position.set(...info.position);
       labelObj.name = `label-${info.id}`;
       this.labelsGroup.add(labelObj);
-      this.labelEntries.push({ obj: labelObj, modes: info.modes });
+      this.labelEntries.push({
+        obj: labelObj,
+        modes: info.modes,
+        nodeId,
+        cumEl,
+        inValEl,
+        inPwrEl,
+        outValEl,
+        outPwrEl,
+        footEl,
+        lastSig: '',
+      });
     }
     this.syncLabelVisibility();
+    this.updateLabelLossMetrics(this.opticalParams, this.opticalTelemetry);
+  }
+
+  private formatSignedDbm(dbm: number): string {
+    if (!Number.isFinite(dbm) || dbm <= -115) return '—';
+    return `${dbm >= 0 ? '+' : ''}${dbm.toFixed(2)} dBm`;
+  }
+
+  private lossSeverityClass(lossDb: number, unpowered: boolean): string {
+    if (unpowered) return 'optical-label__loss-val is-muted';
+    if (lossDb < 0.05) return 'optical-label__loss-val is-good';
+    if (lossDb < 1.5) return 'optical-label__loss-val is-mid';
+    if (lossDb < 6.0) return 'optical-label__loss-val is-warn';
+    return 'optical-label__loss-val is-high';
+  }
+
+  private resolveMetricsForLabel(
+    nodeId: string,
+    solver: CircuitSolverResult | null,
+    params: OpticalParams | null,
+    telemetry: OpticalTelemetry | null
+  ): NodeLossMetrics | null {
+    const base = solver?.nodeLossMetrics?.[nodeId];
+    if (!base) return null;
+
+    // Align PIC-OPA chip node with exact TFLN 4x4 on-chip loss when TFLN architecture is active
+    if (
+      params &&
+      params.opaArchitecture === 'tfln-4x4' &&
+      nodeId === this.opaNodeId &&
+      telemetry?.opa?.tfln &&
+      !base.unpowered
+    ) {
+      const chipLoss =
+        params.physicsMode === 'ideal-lossless' ? 0 : telemetry.opa.tfln.totalChipInsertionLossDb;
+      const outLoss = chipLoss + base.exitCouplingLossDb;
+      const outDbm = base.inputPowerDbm - outLoss;
+      const sourceDbm =
+        10 * Math.log10(Math.max(params.laserPowerMw, 1e-12));
+      return {
+        ...base,
+        insertionLossDb: chipLoss,
+        outputLossDb: outLoss,
+        outputPowerDbm: outDbm,
+        outputPowerMw: Math.pow(10, outDbm / 10),
+        cumulativeLossDb: Math.max(0, sourceDbm - outDbm),
+        outputMechanism:
+          params.physicsMode === 'ideal-lossless' ? 'Ideal TFLN' : 'TFLN 4×4 Chip',
+      };
+    }
+
+    return base;
+  }
+
+  private updateLabelLossMetrics(
+    params: OpticalParams | null,
+    telemetry: OpticalTelemetry | null
+  ): void {
+    const solver = telemetry?.solverResult ?? this.lastSolverResult;
+    if (!solver || this.labelEntries.length === 0) return;
+
+    for (const entry of this.labelEntries) {
+      const m = this.resolveMetricsForLabel(entry.nodeId, solver, params, telemetry);
+      if (!m) {
+        const sig = 'none';
+        if (entry.lastSig !== sig) {
+          entry.lastSig = sig;
+          entry.cumEl.textContent = 'No Signal';
+          entry.inValEl.textContent = '—';
+          entry.inValEl.className = 'optical-label__loss-val is-muted';
+          entry.inPwrEl.textContent = '—';
+          entry.outValEl.textContent = '—';
+          entry.outValEl.className = 'optical-label__loss-val is-muted';
+          entry.outPwrEl.textContent = '—';
+          entry.footEl.textContent = 'Not in active optical path';
+        }
+        continue;
+      }
+
+      const inLossTxt = m.unpowered ? '—' : `${m.inputLossDb.toFixed(2)} dB`;
+      const outLossTxt = m.unpowered ? '—' : `${m.outputLossDb.toFixed(2)} dB`;
+      const inPwrTxt =
+        m.role === 'source'
+          ? 'Source'
+          : m.unpowered
+            ? 'Unpowered'
+            : this.formatSignedDbm(m.inputPowerDbm);
+      const outPwrTxt =
+        m.role === 'sink'
+          ? 'Terminated'
+          : m.unpowered
+            ? 'Unpowered'
+            : this.formatSignedDbm(m.outputPowerDbm);
+      const cumTxt = m.unpowered
+        ? 'No Signal'
+        : `Σ ${m.cumulativeLossDb.toFixed(2)} dB`;
+      const footTxt = `${m.inputMechanism} → ${m.outputMechanism}`;
+
+      const sig = `${inLossTxt}|${outLossTxt}|${inPwrTxt}|${outPwrTxt}|${cumTxt}|${footTxt}`;
+      if (entry.lastSig === sig) continue;
+      entry.lastSig = sig;
+
+      entry.cumEl.textContent = cumTxt;
+      entry.inValEl.textContent = inLossTxt;
+      entry.inValEl.className = this.lossSeverityClass(m.inputLossDb, m.unpowered);
+      entry.inPwrEl.textContent = inPwrTxt;
+      entry.outValEl.textContent = outLossTxt;
+      entry.outValEl.className = this.lossSeverityClass(m.outputLossDb, m.unpowered);
+      entry.outPwrEl.textContent = outPwrTxt;
+      entry.footEl.textContent = footTxt;
+    }
   }
 
   private syncLabelVisibility(): void {
@@ -972,7 +1179,11 @@ export class SceneController {
       params.opaEmissionMode !== this.opticalParams.opaEmissionMode;
     this.opticalParams = params;
     this.opticalTelemetry = telemetry;
+    if (telemetry.solverResult) {
+      this.lastSolverResult = telemetry.solverResult;
+    }
     this.beamSystem.applyOpticalState(params, telemetry);
+    this.updateLabelLossMetrics(params, telemetry);
     this.markDirty(false);
 
     if (modeChanged || emissionChanged) {

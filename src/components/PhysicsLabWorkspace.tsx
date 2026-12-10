@@ -15,10 +15,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
+  AlertTriangle,
   ArrowRight,
   Check,
   Cpu,
   FastForward,
+  FlaskConical,
   Layers,
   Pause,
   PenTool,
@@ -40,6 +42,7 @@ import {
 } from '../physics/solver/circuitSolver';
 import {
   createDefaultFdeConfig,
+  sellmeierMaterials,
   solveFdeCrossSection,
   type CrossSectionKind,
   type FdeCrossSectionConfig,
@@ -58,8 +61,30 @@ import {
   type FdtdLabStructure,
   type FdtdNtffResult,
 } from '../physics/solvers/fdtdEmitterSolver';
+import {
+  buildFdtd3dGeometry,
+  compute3dCourantStep,
+  extract2dRefractiveSlice,
+  type Fdtd3dGridSpec,
+  type FdtdSliceAxis,
+} from '../physics/solvers/fdtd3dGeometry';
+import {
+  autoDownscaleToSafeVram,
+  autoFitGridToGpu,
+  DEFAULT_FDTD_GPU_LIMITS,
+  DEFAULT_VRAM_CONFIRM_THRESHOLD_MB,
+  estimateFdtd3dMemory,
+  requestWebGpuFdtdContext,
+  type WebGpuFdtdContextInfo,
+} from '../physics/solvers/webgpuFdtdContext';
+import {
+  WebGpuFdtd3dSolver,
+  type Fdtd3dSliceFrame,
+} from '../physics/solvers/webgpuFdtdSolver';
 import type { OpticalParams, OpticalTelemetry } from '../types/optics';
 import { sampleColormapRgb } from '../utils/farFieldRenderer';
+import { FdtdConfirmModal } from './FdtdConfirmModal';
+import { FdtdMemoryBar } from './FdtdMemoryBar';
 
 export type PhysicsLabTab = 'fde' | 'bpm' | 'fdtd' | 'circuit';
 
@@ -79,6 +104,20 @@ export interface PhysicsLabWorkspaceProps {
 
 type FdeViewMode = 'te0' | 'te1' | 'rf-ex' | 'fiber' | 'index';
 type FdtdDisplayMode = 'ez' | 'intensity';
+type FdtdEngineMode = 'webgpu-3d' | 'cpu-2d';
+type FdtdNtffViewMode = '1d' | '2d';
+
+const FDTD_STRUCTURE_OPTIONS: Array<{ value: FdtdLabStructure; label: string; group: string }> = [
+  { value: 'bilevel-endfire-facet', label: 'End-Fire (+X) Bi-Level Cleaved Facet', group: '3D Photonic Structures' },
+  { value: 'surface-grating-emitter', label: 'Upward Surface-Grating (+Y) Emitter', group: '3D Photonic Structures' },
+  { value: 'vertical-interlayer-coupler', label: '3D Vertical Interlayer Coupler / Taper', group: '3D Photonic Structures' },
+  { value: 'fresnel-slab-benchmark', label: 'Fresnel Slab Benchmark (Analytical Validation)', group: 'Benchmarks' },
+  { value: 'nano-antenna-emitter', label: '1.2 µm Nano-Antenna Emitter', group: 'Standard Emitters & PICs' },
+  { value: 'emitter-unit-cell-3x', label: '3× Unit Cell Mutual Coupling (2.0 µm)', group: 'Standard Emitters & PICs' },
+  { value: 'grating-coupler', label: 'Short Etched Grating Coupler', group: 'Standard Emitters & PICs' },
+  { value: 'edge-coupler', label: 'Fiber-to-Chip Edge Coupler', group: 'Standard Emitters & PICs' },
+  { value: 'mmi-1x2-fdtd', label: '1×2 MMI Splitter (FDTD)', group: 'Standard Emitters & PICs' },
+];
 
 function mapNodeToLabConfig(
   node: CircuitNode,
@@ -171,19 +210,144 @@ export function PhysicsLabWorkspace({
 
   const bpmSolution = useMemo(() => solveBpmDevice(bpmConfig), [bpmConfig]);
 
-  // ── 3. Calibrated 2D Maxwell FDTD + NTFF State ────────────────────────────
+  // ── 3. 3D WebGPU WGSL FDTD + CPU 2D Fallback State ────────────────────────
   const [fdtdConfig, setFdtdConfig] = useState<FdtdLabConfig>(() => ({
-    ...createDefaultFdtdLabConfig('nano-antenna-emitter'),
+    ...createDefaultFdtdLabConfig('bilevel-endfire-facet'),
     wavelengthNm: params.wavelengthNm,
     emitterWidthUm: params.tflnConfig.emitterWidthUm,
     pitchUm: params.emitterPitchUm,
   }));
+  const [fdtdGrid, setFdtdGrid] = useState<Fdtd3dGridSpec>({
+    nx: 128,
+    ny: 96,
+    nz: 64,
+    dxUm: 0.06,
+    dyUm: 0.06,
+    dzUm: 0.06,
+    pmlCells: 12,
+  });
+  const [vramThresholdMb, setVramThresholdMb] = useState<number>(DEFAULT_VRAM_CONFIRM_THRESHOLD_MB);
+  const [webgpuCtx, setWebgpuCtx] = useState<WebGpuFdtdContextInfo | null>(null);
+  const [fdtdEngine, setFdtdEngine] = useState<FdtdEngineMode>('cpu-2d');
   const [fdtdDisplay, setFdtdDisplay] = useState<FdtdDisplayMode>('ez');
+  const [fdtdSliceAxis, setFdtdSliceAxis] = useState<FdtdSliceAxis>('xy');
+  const [fdtdSliceFrac, setFdtdSliceFrac] = useState<number>(0.5);
+  const [fdtdNtffView, setFdtdNtffView] = useState<FdtdNtffViewMode>('1d');
   const [fdtdPlaying, setFdtdPlaying] = useState(true);
   const [fdtdNtff, setFdtdNtff] = useState<FdtdNtffResult | null>(null);
+  const [confirmModalOpen, setConfirmModalOpen] = useState(false);
+  const [gpuRecoveryBanner, setGpuRecoveryBanner] = useState<string | null>(null);
+  const [gpuRunRevision, setGpuRunRevision] = useState(0);
+
   const fdtdSolverRef = useRef<CalibratedFdtdSolver | null>(null);
+  const webgpuSolverRef = useRef<WebGpuFdtd3dSolver | null>(null);
+  const gpuBusyRef = useRef(false);
   const fdtdCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ntffCanvasRef = useRef<HTMLCanvasElement | null>(null);
+
+  // Initialize WebGPU adapter/device with explicit high-limit request + device.lost listener
+  useEffect(() => {
+    let cancelled = false;
+    let activeCtx: WebGpuFdtdContextInfo | null = null;
+    let unsubLost: (() => void) | null = null;
+
+    void requestWebGpuFdtdContext().then((ctx) => {
+      if (cancelled) {
+        ctx.destroyDevice();
+        return;
+      }
+      activeCtx = ctx;
+      setWebgpuCtx(ctx);
+      if (ctx.available) {
+        setFdtdEngine('webgpu-3d');
+      }
+      unsubLost = ctx.onDeviceLost((msg) => {
+        if (cancelled) return;
+        webgpuSolverRef.current?.dispose();
+        webgpuSolverRef.current = null;
+        setGpuRecoveryBanner(msg);
+        setFdtdEngine('cpu-2d');
+      });
+    });
+
+    return () => {
+      cancelled = true;
+      unsubLost?.();
+      webgpuSolverRef.current?.dispose();
+      webgpuSolverRef.current = null;
+      activeCtx?.destroyDevice();
+    };
+  }, []);
+
+  const activeGpuLimits = webgpuCtx?.limits ?? DEFAULT_FDTD_GPU_LIMITS;
+
+  const fdtdMemoryEstimate = useMemo(
+    () =>
+      estimateFdtd3dMemory(
+        {
+          nx: fdtdGrid.nx,
+          ny: fdtdGrid.ny,
+          nz: fdtdGrid.nz,
+          pmlCells: fdtdGrid.pmlCells,
+          dftMonitorCount:
+            fdtdConfig.structure === 'surface-grating-emitter' ||
+            fdtdConfig.structure === 'grating-coupler'
+              ? 4
+              : 3,
+          targetSteps: 1000,
+          confirmThresholdMb: vramThresholdMb,
+        },
+        activeGpuLimits,
+      ),
+    [fdtdGrid, fdtdConfig.structure, vramThresholdMb, activeGpuLimits],
+  );
+
+  const safePresetDims = useMemo(
+    () =>
+      autoDownscaleToSafeVram(
+        fdtdGrid.nx,
+        fdtdGrid.ny,
+        fdtdGrid.nz,
+        fdtdGrid.pmlCells,
+        3,
+        vramThresholdMb,
+        activeGpuLimits,
+      ),
+    [fdtdGrid.nx, fdtdGrid.ny, fdtdGrid.nz, fdtdGrid.pmlCells, vramThresholdMb, activeGpuLimits],
+  );
+
+  const courant3d = useMemo(
+    () => compute3dCourantStep(fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm),
+    [fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm],
+  );
+
+  const sellmeierAtLambda = useMemo(
+    () => sellmeierMaterials(fdtdConfig.wavelengthNm),
+    [fdtdConfig.wavelengthNm],
+  );
+
+  const maxSliceIndex = useMemo(() => {
+    if (fdtdSliceAxis === 'xy') return Math.max(0, fdtdGrid.nz - 1);
+    if (fdtdSliceAxis === 'xz') return Math.max(0, fdtdGrid.ny - 1);
+    return Math.max(0, fdtdGrid.nx - 1);
+  }, [fdtdSliceAxis, fdtdGrid.nx, fdtdGrid.ny, fdtdGrid.nz]);
+
+  const activeSliceIndex = Math.round(fdtdSliceFrac * maxSliceIndex);
+
+  // Lightweight 3D dielectric preview for XZ / YZ slices when in CPU 2D fallback mode
+  const fallback3dGeomPreview = useMemo(() => {
+    if (activeTab !== 'fdtd' || fdtdEngine === 'webgpu-3d' || fdtdSliceAxis === 'xy') return null;
+    const previewGrid: Fdtd3dGridSpec = {
+      nx: 96,
+      ny: 72,
+      nz: 48,
+      dxUm: fdtdGrid.dxUm,
+      dyUm: fdtdGrid.dyUm,
+      dzUm: fdtdGrid.dzUm,
+      pmlCells: 12,
+    };
+    return buildFdtd3dGeometry(fdtdConfig, previewGrid);
+  }, [activeTab, fdtdEngine, fdtdSliceAxis, fdtdConfig, fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm]);
 
   // Sync incoming focusNode from 2D Designer
   useEffect(() => {
@@ -527,215 +691,608 @@ export function PhysicsLabWorkspace({
     }
   }, [activeTab, bpmSolution]);
 
-  // ── FDTD Solver Lifecycle & Animation Loop ────────────────────────────────
-  const drawFdtdAndNtff = useCallback((solver: CalibratedFdtdSolver, ntff: FdtdNtffResult) => {
-    const canvas = fdtdCanvasRef.current;
-    if (canvas) {
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        const W = canvas.width;
-        const H = canvas.height;
-        const { nx, ny, ez, intensityAvg, nMap } = solver;
-        const img = ctx.createImageData(W, H);
+  // ── FDTD Canvas Renderers (3D WebGPU Slice + CPU 2D Fallback + 1D/2D NTFF) ─
+  const drawNtffCanvas = useCallback(
+    (ntff: FdtdNtffResult) => {
+      const nCanvas = ntffCanvasRef.current;
+      if (!nCanvas) return;
+      const ctx = nCanvas.getContext('2d');
+      if (!ctx) return;
+
+      const W = nCanvas.width;
+      const H = nCanvas.height;
+      const padL = 40;
+      const padR = 14;
+      const padT = 20;
+      const padB = 26;
+      const pW = W - padL - padR;
+      const pH = H - padT - padB;
+
+      ctx.fillStyle = '#070b14';
+      ctx.fillRect(0, 0, W, H);
+
+      if (fdtdNtffView === '2d' && ntff.ntff2D) {
+        const { azAnglesDeg, elAnglesDeg, pattern2D, beamwidthAz3dBDeg, beamwidthEl3dBDeg } =
+          ntff.ntff2D;
+        const nAz = azAnglesDeg.length;
+        const nEl = elAnglesDeg.length;
+        const img = ctx.createImageData(pW, pH);
         const data = img.data;
         const rgb: [number, number, number] = [0, 0, 0];
 
-        let maxI = 1e-4;
-        if (fdtdDisplay === 'intensity') {
-          for (let k = 0; k < intensityAvg.length; k += 1) {
-            if (intensityAvg[k] > maxI) maxI = intensityAvg[k];
+        for (let py = 0; py < pH; py += 1) {
+          const iEl = Math.min(nEl - 1, Math.max(0, Math.round((1 - (py + 0.5) / pH) * (nEl - 1))));
+          for (let px = 0; px < pW; px += 1) {
+            const iAz = Math.min(nAz - 1, Math.max(0, Math.round(((px + 0.5) / pW) * (nAz - 1))));
+            const v = Math.pow(Math.max(0, Math.min(1, pattern2D[iEl * nAz + iAz])), 0.52);
+            sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
+            const p = (py * pW + px) * 4;
+            data[p] = Math.round(rgb[0] * 255);
+            data[p + 1] = Math.round(rgb[1] * 255);
+            data[p + 2] = Math.round(rgb[2] * 255);
+            data[p + 3] = 255;
           }
         }
+        ctx.putImageData(img, padL, padT);
 
-        for (let py = 0; py < H; py += 1) {
-          const iy = Math.min(ny - 1, Math.floor((py / H) * ny));
-          for (let px = 0; px < W; px += 1) {
-            const ix = Math.min(nx - 1, Math.floor((px / W) * nx));
-            const idx = iy * nx + ix;
-            const p = (py * W + px) * 4;
-
-            // Subtle dielectric edge contour
-            const nHere = nMap[idx];
-            const isEdge =
-              (ix > 0 && Math.abs(nHere - nMap[idx - 1]) > 0.15) ||
-              (iy > 0 && Math.abs(nHere - nMap[idx - nx]) > 0.15);
-
-            if (isEdge) {
-              data[p] = 226;
-              data[p + 1] = 240;
-              data[p + 2] = 255;
-              data[p + 3] = 255;
-              continue;
-            }
-
-            if (fdtdDisplay === 'ez') {
-              const [r, g, b] = bipolarColor(ez[idx] * 2.2);
-              const tint = nHere > 1.6 ? 16 : nHere > 1.2 ? 6 : 0;
-              data[p] = Math.min(255, r + tint);
-              data[p + 1] = Math.min(255, g + tint);
-              data[p + 2] = Math.min(255, b + tint + (nHere > 1.6 ? 12 : 0));
-              data[p + 3] = 255;
-            } else {
-              const v = Math.min(1, Math.pow(intensityAvg[idx] / maxI, 0.45));
-              sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
-              data[p] = Math.round(rgb[0] * 255);
-              data[p + 1] = Math.round(rgb[1] * 255);
-              data[p + 2] = Math.round(rgb[2] * 255);
-              data[p + 3] = 255;
-            }
-          }
-        }
-        ctx.putImageData(img, 0, 0);
-
-        // Draw PML boundary and DFT monitors
-        const sx = W / nx;
-        const sy = H / ny;
-        ctx.strokeStyle = 'rgba(148,163,184,0.35)';
-        ctx.setLineDash([4, 4]);
-        ctx.strokeRect(16 * sx, 16 * sy, (nx - 32) * sx, (ny - 32) * sy);
-        ctx.setLineDash([]);
-
-        // Source plane (amber)
-        ctx.strokeStyle = 'rgba(251,191,36,0.75)';
-        ctx.lineWidth = 1.5;
-        ctx.beginPath();
-        ctx.moveTo(solver.srcX * sx, 16 * sy);
-        ctx.lineTo(solver.srcX * sx, (ny - 16) * sy);
-        ctx.stroke();
-
-        // NTFF radiation monitor (cyan)
-        ctx.strokeStyle = 'rgba(56,189,248,0.85)';
-        ctx.lineWidth = 1.8;
-        if (solver.getConfig().structure === 'grating-coupler') {
-          ctx.beginPath();
-          ctx.moveTo(16 * sx, solver.monTopY * sy);
-          ctx.lineTo((nx - 16) * sx, solver.monTopY * sy);
-          ctx.stroke();
-        } else {
-          ctx.beginPath();
-          ctx.moveTo(solver.monX * sx, 16 * sy);
-          ctx.lineTo(solver.monX * sx, (ny - 16) * sy);
-          ctx.stroke();
-        }
-
-        // Overlay labels
-        ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillText('SRC', solver.srcX * sx + 4, 28);
-        ctx.fillStyle = '#38bdf8';
-        ctx.fillText(
-          'NTFF MON',
-          solver.getConfig().structure === 'grating-coupler' ? 28 : solver.monX * sx - 56,
-          solver.getConfig().structure === 'grating-coupler' ? solver.monTopY * sy - 5 : 28,
-        );
-        ctx.fillStyle = '#cbd5e1';
-        ctx.fillText(
-          `Step ${solver.stepCount} · Grid ${nx}×${ny} (60 nm/cell)`,
-          22,
-          H - 12,
-        );
-      }
-    }
-
-    // Draw NTFF Angular Pattern Comparison Canvas
-    const nCanvas = ntffCanvasRef.current;
-    if (nCanvas) {
-      const ctx = nCanvas.getContext('2d');
-      if (ctx) {
-        const W = nCanvas.width;
-        const H = nCanvas.height;
-        const padL = 36;
-        const padR = 14;
-        const padT = 20;
-        const padB = 26;
-        const pW = W - padL - padR;
-        const pH = H - padT - padB;
-
-        ctx.fillStyle = '#070b14';
-        ctx.fillRect(0, 0, W, H);
-
-        // Grid
-        ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+        // Crosshair at 0,0
+        ctx.strokeStyle = 'rgba(226,232,240,0.28)';
         ctx.lineWidth = 1;
-        for (let g = 0; g <= 4; g += 1) {
-          const y = padT + (g / 4) * pH;
-          ctx.beginPath();
-          ctx.moveTo(padL, y);
-          ctx.lineTo(padL + pW, y);
-          ctx.stroke();
-        }
-        // Center 0 deg line
+        ctx.strokeRect(padL, padT, pW, pH);
         ctx.beginPath();
         ctx.moveTo(padL + pW / 2, padT);
         ctx.lineTo(padL + pW / 2, padT + pH);
+        ctx.moveTo(padL, padT + pH / 2);
+        ctx.lineTo(padL + pW, padT + pH / 2);
         ctx.stroke();
 
-        // Analytic sinc*cos curve (amber dashed)
-        ctx.strokeStyle = '#fbbf24';
-        ctx.lineWidth = 1.5;
-        ctx.setLineDash([4, 3]);
-        ctx.beginPath();
-        ntff.analyticSincPattern.forEach((v, idx) => {
-          const x = padL + (idx / (ntff.anglesDeg.length - 1)) * pW;
-          const y = padT + (1 - Math.max(0, Math.min(1, v))) * pH;
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-        ctx.setLineDash([]);
-
-        // FDTD NTFF curve (cyan solid + subtle fill)
-        ctx.strokeStyle = '#38bdf8';
-        ctx.lineWidth = 2.2;
-        ctx.beginPath();
-        ntff.fdtdPattern.forEach((v, idx) => {
-          const x = padL + (idx / (ntff.anglesDeg.length - 1)) * pW;
-          const y = padT + (1 - Math.max(0, Math.min(1, v))) * pH;
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
-        ctx.stroke();
-
-        // Axis ticks
         ctx.fillStyle = '#94a3b8';
         ctx.font = '9.5px ui-monospace, SFMono-Regular, monospace';
         ctx.textAlign = 'center';
-        ctx.fillText('-60°', padL + 10, H - 8);
-        ctx.fillText('-30°', padL + pW * 0.25, H - 8);
-        ctx.fillText('0°', padL + pW * 0.5, H - 8);
-        ctx.fillText('+30°', padL + pW * 0.75, H - 8);
-        ctx.fillText('+60°', padL + pW - 12, H - 8);
+        ctx.fillText('-50°', padL + 10, H - 8);
+        ctx.fillText('-25°', padL + pW * 0.25, H - 8);
+        ctx.fillText('0° AZ', padL + pW * 0.5, H - 8);
+        ctx.fillText('+25°', padL + pW * 0.75, H - 8);
+        ctx.fillText('+50°', padL + pW - 12, H - 8);
 
         ctx.textAlign = 'right';
-        ctx.fillText('1.0', padL - 5, padT + 4);
-        ctx.fillText('0.5', padL - 5, padT + pH * 0.5 + 3);
-        ctx.fillText('0.0', padL - 5, padT + pH + 3);
+        ctx.fillText('+40°', padL - 4, padT + 6);
+        ctx.fillText('0°', padL - 4, padT + pH * 0.5 + 3);
+        ctx.fillText('-40°', padL - 4, padT + pH);
 
         ctx.textAlign = 'left';
         ctx.fillStyle = '#38bdf8';
-        ctx.fillText('— FDTD Maxwell NTFF', padL + 6, padT - 6);
-        ctx.fillStyle = '#fbbf24';
-        ctx.fillText('-- Analytic sinc·cos', padL + 148, padT - 6);
+        ctx.fillText(
+          `2D Huygens NTFF |E(θ_AZ, θ_EL)|² · 3-dB BW: ${beamwidthAz3dBDeg.toFixed(0)}° AZ × ${beamwidthEl3dBDeg.toFixed(0)}° EL`,
+          padL + 6,
+          padT - 6,
+        );
+        return;
       }
-    }
-  }, [fdtdDisplay]);
 
-  // Rebuild FDTD solver whenever config changes
+      // 1D Angular Cut comparison
+      ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+      ctx.lineWidth = 1;
+      for (let g = 0; g <= 4; g += 1) {
+        const y = padT + (g / 4) * pH;
+        ctx.beginPath();
+        ctx.moveTo(padL, y);
+        ctx.lineTo(padL + pW, y);
+        ctx.stroke();
+      }
+      ctx.beginPath();
+      ctx.moveTo(padL + pW / 2, padT);
+      ctx.lineTo(padL + pW / 2, padT + pH);
+      ctx.stroke();
+
+      // Analytic sinc*cos curve (amber dashed)
+      ctx.strokeStyle = '#fbbf24';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ntff.analyticSincPattern.forEach((v, idx) => {
+        const x = padL + (idx / Math.max(1, ntff.anglesDeg.length - 1)) * pW;
+        const y = padT + (1 - Math.max(0, Math.min(1, v))) * pH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // FDTD NTFF curve (cyan solid)
+      ctx.strokeStyle = '#38bdf8';
+      ctx.lineWidth = 2.2;
+      ctx.beginPath();
+      ntff.fdtdPattern.forEach((v, idx) => {
+        const x = padL + (idx / Math.max(1, ntff.anglesDeg.length - 1)) * pW;
+        const y = padT + (1 - Math.max(0, Math.min(1, v))) * pH;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '9.5px ui-monospace, SFMono-Regular, monospace';
+      ctx.textAlign = 'center';
+      ctx.fillText('-60°', padL + 10, H - 8);
+      ctx.fillText('-30°', padL + pW * 0.25, H - 8);
+      ctx.fillText('0°', padL + pW * 0.5, H - 8);
+      ctx.fillText('+30°', padL + pW * 0.75, H - 8);
+      ctx.fillText('+60°', padL + pW - 12, H - 8);
+
+      ctx.textAlign = 'right';
+      ctx.fillText('1.0', padL - 5, padT + 4);
+      ctx.fillText('0.5', padL - 5, padT + pH * 0.5 + 3);
+      ctx.fillText('0.0', padL - 5, padT + pH + 3);
+
+      ctx.textAlign = 'left';
+      ctx.fillStyle = '#38bdf8';
+      ctx.fillText(
+        `— FDTD Maxwell NTFF (${ntff.solverBackend === 'webgpu-3d' ? '3D WebGPU' : '2D CPU'})`,
+        padL + 6,
+        padT - 6,
+      );
+      ctx.fillStyle = '#fbbf24';
+      ctx.fillText('-- Analytic sinc·cos', padL + 225, padT - 6);
+    },
+    [fdtdNtffView],
+  );
+
+  const draw3dSliceFrame = useCallback(
+    (frame: Fdtd3dSliceFrame, ntff: FdtdNtffResult) => {
+      const canvas = fdtdCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const W = canvas.width;
+          const H = canvas.height;
+          const img = ctx.createImageData(W, H);
+          const data = img.data;
+          const rgb: [number, number, number] = [0, 0, 0];
+
+          let peak = 1e-4;
+          for (let i = 0; i < frame.fieldData.length; i += 1) {
+            const a = Math.abs(frame.fieldData[i]);
+            if (a > peak) peak = a;
+          }
+
+          const fw = frame.width;
+          const fh = frame.height;
+          for (let py = 0; py < H; py += 1) {
+            const fy = Math.min(fh - 1, Math.floor(((H - 1 - py) / H) * fh));
+            for (let px = 0; px < W; px += 1) {
+              const fx = Math.min(fw - 1, Math.floor((px / W) * fw));
+              const idx = fy * fw + fx;
+              const p = (py * W + px) * 4;
+              const nHere = frame.nSlice[idx] ?? 1.0;
+              const isEdge =
+                (fx > 0 && Math.abs(nHere - (frame.nSlice[idx - 1] ?? nHere)) > 0.14) ||
+                (fy > 0 && Math.abs(nHere - (frame.nSlice[idx - fw] ?? nHere)) > 0.14);
+
+              if (isEdge) {
+                data[p] = 226;
+                data[p + 1] = 240;
+                data[p + 2] = 255;
+                data[p + 3] = 255;
+                continue;
+              }
+
+              if (fdtdDisplay === 'ez') {
+                const [r, g, b] = bipolarColor((frame.fieldData[idx] / peak) * 1.45);
+                const tint = nHere > 1.7 ? 16 : nHere > 1.25 ? 6 : 0;
+                data[p] = Math.min(255, r + tint);
+                data[p + 1] = Math.min(255, g + tint);
+                data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 12 : 0));
+                data[p + 3] = 255;
+              } else {
+                const v = Math.min(1, Math.pow(Math.max(0, frame.fieldData[idx]) / peak, 0.45));
+                sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
+                data[p] = Math.round(rgb[0] * 255);
+                data[p + 1] = Math.round(rgb[1] * 255);
+                data[p + 2] = Math.round(rgb[2] * 255);
+                data[p + 3] = 255;
+              }
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+
+          const pml = fdtdGrid.pmlCells;
+          const sx = W / fw;
+          const sy = H / fh;
+          ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+          ctx.setLineDash([4, 4]);
+          ctx.strokeRect(pml * sx, pml * sy, (fw - 2 * pml) * sx, (fh - 2 * pml) * sy);
+          ctx.setLineDash([]);
+
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillStyle = '#e2e8f0';
+          ctx.fillText(
+            `WebGPU 3D · ${frame.axis.toUpperCase()} slice #${frame.sliceIndex} · Step ${frame.stepCount} · ${fdtdGrid.nx}×${fdtdGrid.ny}×${fdtdGrid.nz} (${(fdtdGrid.dxUm * 1000).toFixed(0)} nm, Δt=${courant3d.dtFs.toFixed(3)} fs)`,
+            14,
+            H - 11,
+          );
+        }
+      }
+      drawNtffCanvas(ntff);
+    },
+    [fdtdDisplay, fdtdGrid, courant3d.dtFs, drawNtffCanvas],
+  );
+
+  const drawFdtdAndNtff = useCallback(
+    (solver: CalibratedFdtdSolver, ntff: FdtdNtffResult) => {
+      const canvas = fdtdCanvasRef.current;
+      if (canvas) {
+        const ctx = canvas.getContext('2d');
+        if (ctx) {
+          const W = canvas.width;
+          const H = canvas.height;
+          const img = ctx.createImageData(W, H);
+          const data = img.data;
+          const rgb: [number, number, number] = [0, 0, 0];
+
+          // When user inspects XZ or YZ plane in CPU 2D fallback, render the exact 3D Sellmeier dielectric slice
+          if (fdtdSliceAxis !== 'xy' && fallback3dGeomPreview) {
+            const pg = fallback3dGeomPreview.grid;
+            const maxIdx = fdtdSliceAxis === 'xz' ? pg.ny - 1 : pg.nx - 1;
+            const idx3 = Math.round(fdtdSliceFrac * maxIdx);
+            const slice = extract2dRefractiveSlice(
+              fallback3dGeomPreview.nMap,
+              pg.nx,
+              pg.ny,
+              pg.nz,
+              fdtdSliceAxis,
+              idx3,
+            );
+            const fw = slice.width;
+            const fh = slice.height;
+            for (let py = 0; py < H; py += 1) {
+              const fy = Math.min(fh - 1, Math.floor(((H - 1 - py) / H) * fh));
+              for (let px = 0; px < W; px += 1) {
+                const fx = Math.min(fw - 1, Math.floor((px / W) * fw));
+                const idx = fy * fw + fx;
+                const nHere = slice.data[idx];
+                const isEdge =
+                  (fx > 0 && Math.abs(nHere - slice.data[idx - 1]) > 0.14) ||
+                  (fy > 0 && Math.abs(nHere - slice.data[idx - fw]) > 0.14);
+                const p = (py * W + px) * 4;
+                if (isEdge) {
+                  data[p] = 226;
+                  data[p + 1] = 240;
+                  data[p + 2] = 255;
+                  data[p + 3] = 255;
+                } else {
+                  // Project 2D wavefield envelope onto the 3D cross-section
+                  const sx2 = Math.min(solver.nx - 1, Math.floor((fx / fw) * solver.nx));
+                  const sy2 = Math.min(solver.ny - 1, Math.floor(solver.ny * 0.5));
+                  const fieldVal =
+                    fdtdSliceAxis === 'xz'
+                      ? solver.ez[sy2 * solver.nx + sx2] *
+                        Math.exp(-Math.pow((fy - fh * 0.5) / Math.max(4, fh * 0.2), 2))
+                      : solver.ez[Math.min(solver.ny - 1, Math.floor((fx / fw) * solver.ny)) * solver.nx + Math.min(solver.nx - 1, Math.round(fdtdSliceFrac * (solver.nx - 1)))] *
+                        Math.exp(-Math.pow((fy - fh * 0.5) / Math.max(4, fh * 0.22), 2));
+                  const [r, g, b] = bipolarColor(fieldVal * 2.1);
+                  const tint = nHere > 3.0 ? 34 : nHere > 1.7 ? 20 : nHere > 1.25 ? 8 : 0;
+                  data[p] = Math.min(255, r + tint);
+                  data[p + 1] = Math.min(255, g + tint);
+                  data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 18 : 0));
+                  data[p + 3] = 255;
+                }
+              }
+            }
+            ctx.putImageData(img, 0, 0);
+            ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+            ctx.fillStyle = '#e2e8f0';
+            ctx.fillText(
+              `3D Sellmeier ${fdtdSliceAxis.toUpperCase()} Cross-Section (slice #${activeSliceIndex}) · CPU 2D Wavefield Projection · Step ${solver.stepCount}`,
+              14,
+              H - 11,
+            );
+            drawNtffCanvas(ntff);
+            return;
+          }
+
+          const { nx, ny, ez, intensityAvg, nMap } = solver;
+          let maxI = 1e-4;
+          if (fdtdDisplay === 'intensity') {
+            for (let k = 0; k < intensityAvg.length; k += 1) {
+              if (intensityAvg[k] > maxI) maxI = intensityAvg[k];
+            }
+          }
+
+          for (let py = 0; py < H; py += 1) {
+            const iy = Math.min(ny - 1, Math.floor((py / H) * ny));
+            for (let px = 0; px < W; px += 1) {
+              const ix = Math.min(nx - 1, Math.floor((px / W) * nx));
+              const idx = iy * nx + ix;
+              const p = (py * W + px) * 4;
+
+              const nHere = nMap[idx];
+              const isEdge =
+                (ix > 0 && Math.abs(nHere - nMap[idx - 1]) > 0.14) ||
+                (iy > 0 && Math.abs(nHere - nMap[idx - nx]) > 0.14);
+
+              if (isEdge) {
+                data[p] = 226;
+                data[p + 1] = 240;
+                data[p + 2] = 255;
+                data[p + 3] = 255;
+                continue;
+              }
+
+              if (fdtdDisplay === 'ez') {
+                const [r, g, b] = bipolarColor(ez[idx] * 2.2);
+                const tint = nHere > 3.0 ? 28 : nHere > 1.65 ? 16 : nHere > 1.2 ? 6 : 0;
+                data[p] = Math.min(255, r + tint);
+                data[p + 1] = Math.min(255, g + tint);
+                data[p + 2] = Math.min(255, b + tint + (nHere > 1.65 ? 12 : 0));
+                data[p + 3] = 255;
+              } else {
+                const v = Math.min(1, Math.pow(intensityAvg[idx] / maxI, 0.45));
+                sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
+                data[p] = Math.round(rgb[0] * 255);
+                data[p + 1] = Math.round(rgb[1] * 255);
+                data[p + 2] = Math.round(rgb[2] * 255);
+                data[p + 3] = 255;
+              }
+            }
+          }
+          ctx.putImageData(img, 0, 0);
+
+          const sx = W / nx;
+          const sy = H / ny;
+          ctx.strokeStyle = 'rgba(148,163,184,0.35)';
+          ctx.setLineDash([4, 4]);
+          ctx.strokeRect(16 * sx, 16 * sy, (nx - 32) * sx, (ny - 32) * sy);
+          ctx.setLineDash([]);
+
+          ctx.strokeStyle = 'rgba(251,191,36,0.75)';
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.moveTo(solver.srcX * sx, 16 * sy);
+          ctx.lineTo(solver.srcX * sx, (ny - 16) * sy);
+          ctx.stroke();
+
+          const isUpward =
+            solver.getConfig().structure === 'grating-coupler' ||
+            solver.getConfig().structure === 'surface-grating-emitter';
+          ctx.strokeStyle = 'rgba(56,189,248,0.85)';
+          ctx.lineWidth = 1.8;
+          if (isUpward) {
+            ctx.beginPath();
+            ctx.moveTo(16 * sx, solver.monTopY * sy);
+            ctx.lineTo((nx - 16) * sx, solver.monTopY * sy);
+            ctx.stroke();
+          } else {
+            ctx.beginPath();
+            ctx.moveTo(solver.monX * sx, 16 * sy);
+            ctx.lineTo(solver.monX * sx, (ny - 16) * sy);
+            ctx.stroke();
+          }
+
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillStyle = '#fbbf24';
+          ctx.fillText('SRC', solver.srcX * sx + 4, 28);
+          ctx.fillStyle = '#38bdf8';
+          ctx.fillText(
+            'NTFF MON',
+            isUpward ? 28 : solver.monX * sx - 56,
+            isUpward ? solver.monTopY * sy - 5 : 28,
+          );
+          const caption = `CPU 2D Fallback · XY Plane · Step ${solver.stepCount} · Grid ${nx}×${ny} (60 nm/cell)`;
+          ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+          const tw = ctx.measureText(caption).width;
+          ctx.fillStyle = 'rgba(7, 11, 20, 0.82)';
+          ctx.fillRect(10, H - 23, tw + 12, 16);
+          ctx.fillStyle = '#cbd5e1';
+          ctx.fillText(caption, 16, H - 11);
+        }
+      }
+      drawNtffCanvas(ntff);
+    },
+    [fdtdDisplay, fdtdSliceAxis, fdtdSliceFrac, activeSliceIndex, fallback3dGeomPreview, drawNtffCanvas],
+  );
+
+  // Rebuild CPU 2D fallback solver whenever config changes
   useEffect(() => {
     const solver = new CalibratedFdtdSolver(fdtdConfig);
-    // Warm up 360 steps so guided wave propagates past facet and accumulates converged steady-state DFT phasors
-    solver.step(360);
+    const warmup = fdtdConfig.structure === 'fresnel-slab-benchmark' ? 480 : 360;
+    solver.step(warmup);
     fdtdSolverRef.current = solver;
-    const ntff = solver.extractNtffAndMetrics();
-    setFdtdNtff(ntff);
-    if (activeTab === 'fdtd') {
-      drawFdtdAndNtff(solver, ntff);
+    if (fdtdEngine === 'cpu-2d') {
+      const ntff = solver.extractNtffAndMetrics();
+      setFdtdNtff(ntff);
+      if (activeTab === 'fdtd') {
+        drawFdtdAndNtff(solver, ntff);
+      }
     }
-  }, [fdtdConfig]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [fdtdConfig, fdtdEngine]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Animate FDTD while tab is active & playing
+  // Re-draw NTFF canvas when switching 1D/2D view mode
+  useEffect(() => {
+    if (activeTab === 'fdtd' && fdtdNtff) {
+      drawNtffCanvas(fdtdNtff);
+    }
+  }, [activeTab, fdtdNtffView, fdtdNtff, drawNtffCanvas]);
+
+  // Execute a confirmed / safe simulation launch (destroys previous GPUBuffers first)
+  const executeSimulationLaunch = useCallback(
+    async (gridToRun: Fdtd3dGridSpec) => {
+      setGpuRecoveryBanner(null);
+
+      // Strictly destroy any previous WebGPU solver buffers before allocating new ones
+      webgpuSolverRef.current?.dispose();
+      webgpuSolverRef.current = null;
+
+      if (fdtdEngine === 'webgpu-3d' && webgpuCtx?.available && webgpuCtx.device) {
+        try {
+          const gpuSolver = new WebGpuFdtd3dSolver(webgpuCtx, fdtdConfig, gridToRun);
+          webgpuSolverRef.current = gpuSolver;
+          const res = await gpuSolver.stepBatch(180, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+          if (res.diverged) {
+            setGpuRecoveryBanner(
+              'On-GPU field-energy stability guard detected numerical divergence and automatically freed all GPU VRAM.',
+            );
+            setFdtdPlaying(false);
+            return;
+          }
+          const [sliceFrame, ntff] = await Promise.all([
+            gpuSolver.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
+            gpuSolver.readDftAndExtractNtff(),
+          ]);
+          setFdtdNtff(ntff);
+          if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+          setFdtdPlaying(true);
+          setGpuRunRevision((r) => r + 1);
+          flashNotice(
+            `Started 3D WebGPU WGSL FDTD (${gridToRun.nx}×${gridToRun.ny}×${gridToRun.nz}, Δt=${courant3d.dtFs.toFixed(3)} fs)`,
+          );
+          return;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          webgpuSolverRef.current?.dispose();
+          webgpuSolverRef.current = null;
+          setGpuRecoveryBanner(`WebGPU allocation failed (${msg}). Switched safely to CPU 2D fallback.`);
+          setFdtdEngine('cpu-2d');
+        }
+      }
+
+      // CPU 2D automatic fallback run
+      const solver = new CalibratedFdtdSolver(fdtdConfig);
+      solver.step(fdtdConfig.structure === 'fresnel-slab-benchmark' ? 480 : 360);
+      fdtdSolverRef.current = solver;
+      const ntff = solver.extractNtffAndMetrics();
+      setFdtdNtff(ntff);
+      drawFdtdAndNtff(solver, ntff);
+      setFdtdPlaying(true);
+      flashNotice(
+        fdtdConfig.structure === 'fresnel-slab-benchmark'
+          ? 'Ran Fresnel Slab Benchmark (CPU 2D Fallback)'
+          : `Running Maxwell FDTD (${fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : 'CPU 2D Fallback'})`,
+      );
+    },
+    [
+      fdtdEngine,
+      webgpuCtx,
+      fdtdConfig,
+      fdtdSliceAxis,
+      activeSliceIndex,
+      fdtdDisplay,
+      courant3d.dtFs,
+      draw3dSliceFrame,
+      drawFdtdAndNtff,
+      flashNotice,
+    ],
+  );
+
+  // Guarded "Run Simulation" button handler
+  const handleRunFdtdSimulation = () => {
+    if (fdtdMemoryEstimate.status === 'blocked') {
+      return;
+    }
+    if (fdtdMemoryEstimate.status === 'confirm') {
+      setConfirmModalOpen(true);
+      return;
+    }
+    void executeSimulationLaunch(fdtdGrid);
+  };
+
+  const handleAutoFitGrid = () => {
+    const fitted = autoFitGridToGpu(fdtdGrid.nx, fdtdGrid.ny, fdtdGrid.nz, activeGpuLimits);
+    setFdtdGrid((g) => ({ ...g, ...fitted }));
+    flashNotice(`Auto-fit 3D grid to GPU limits: ${fitted.nx}×${fitted.ny}×${fitted.nz}`);
+  };
+
+  const handleConfirmAutoDownscale = () => {
+    const scaledGrid: Fdtd3dGridSpec = { ...fdtdGrid, ...safePresetDims };
+    setFdtdGrid(scaledGrid);
+    setConfirmModalOpen(false);
+    void executeSimulationLaunch(scaledGrid);
+  };
+
+  const handleConfirmProceed = () => {
+    setConfirmModalOpen(false);
+    void executeSimulationLaunch(fdtdGrid);
+  };
+
+  // Animate active FDTD solver (3D WebGPU or CPU 2D fallback) while tab is active
   useEffect(() => {
     if (activeTab !== 'fdtd') return;
+
+    if (fdtdEngine === 'webgpu-3d' && webgpuCtx?.available) {
+      const gpuSolver = webgpuSolverRef.current;
+      if (!gpuSolver || gpuSolver.isDisposed()) {
+        // Auto-launch safe grids on initial entry into WebGPU 3D mode
+        if (fdtdMemoryEstimate.status === 'ok' && !gpuBusyRef.current) {
+          void executeSimulationLaunch(fdtdGrid);
+        }
+        return;
+      }
+
+      if (!fdtdPlaying) {
+        void (async () => {
+          if (gpuBusyRef.current || gpuSolver.isDisposed()) return;
+          gpuBusyRef.current = true;
+          try {
+            const [sliceFrame, ntff] = await Promise.all([
+              gpuSolver.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
+              gpuSolver.readDftAndExtractNtff(),
+            ]);
+            setFdtdNtff(ntff);
+            if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+          } finally {
+            gpuBusyRef.current = false;
+          }
+        })();
+        return;
+      }
+
+      let cancelled = false;
+      let raf = 0;
+      let tick = 0;
+      const loopGpu = () => {
+        if (cancelled) return;
+        if (!gpuBusyRef.current && !gpuSolver.isDisposed()) {
+          gpuBusyRef.current = true;
+          void (async () => {
+            try {
+              const res = await gpuSolver.stepBatch(6, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+              if (cancelled) return;
+              if (res.diverged) {
+                setGpuRecoveryBanner(
+                  'On-GPU field-energy stability guard detected numerical divergence and freed VRAM.',
+                );
+                setFdtdPlaying(false);
+                return;
+              }
+              tick += 1;
+              const sliceFrame = await gpuSolver.extractLiveSlice(
+                fdtdSliceAxis,
+                activeSliceIndex,
+                fdtdDisplay,
+              );
+              const ntff =
+                tick % 6 === 0 || !fdtdNtff
+                  ? await gpuSolver.readDftAndExtractNtff()
+                  : fdtdNtff;
+              if (!cancelled) {
+                if (tick % 6 === 0) setFdtdNtff(ntff);
+                if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+              }
+            } finally {
+              gpuBusyRef.current = false;
+            }
+          })();
+        }
+        raf = requestAnimationFrame(loopGpu);
+      };
+      raf = requestAnimationFrame(loopGpu);
+      return () => {
+        cancelled = true;
+        cancelAnimationFrame(raf);
+      };
+    }
+
+    // CPU 2D fallback animation loop
     const solver = fdtdSolverRef.current;
     if (!solver) return;
     if (!fdtdPlaying) {
@@ -759,7 +1316,17 @@ export function PhysicsLabWorkspace({
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
-  }, [activeTab, fdtdPlaying, drawFdtdAndNtff]);
+  }, [
+    activeTab,
+    fdtdEngine,
+    fdtdPlaying,
+    fdtdSliceAxis,
+    activeSliceIndex,
+    fdtdDisplay,
+    gpuRunRevision,
+    drawFdtdAndNtff,
+    draw3dSliceFrame,
+  ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Draw Circuit C-Band Transfer Function Canvas
   useEffect(() => {
@@ -890,24 +1457,103 @@ export function PhysicsLabWorkspace({
 
   const handlePushFdtdToFarField = () => {
     if (!fdtdNtff) return;
+    const engineTag = fdtdNtff.solverBackend === 'webgpu-3d' ? '3D WebGPU' : '2D FDTD';
     const labelMap: Record<FdtdLabStructure, string> = {
-      'nano-antenna-emitter': `FDTD Nano-Antenna (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
-      'emitter-unit-cell-3x': `FDTD 3× Unit Cell (${fdtdConfig.pitchUm.toFixed(2)} µm pitch)`,
-      'grating-coupler': `FDTD Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
-      'edge-coupler': `FDTD Edge Coupler (gap=${fdtdConfig.gapZUm.toFixed(1)} µm)`,
-      'mmi-1x2-fdtd': `FDTD 1×2 MMI`,
+      'bilevel-endfire-facet': `${engineTag} Bi-Level Facet (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
+      'surface-grating-emitter': `${engineTag} Surface Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
+      'vertical-interlayer-coupler': `${engineTag} 3D Vertical Coupler`,
+      'fresnel-slab-benchmark': `${engineTag} Fresnel Slab`,
+      'nano-antenna-emitter': `${engineTag} Nano-Antenna (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
+      'emitter-unit-cell-3x': `${engineTag} 3× Unit Cell (${fdtdConfig.pitchUm.toFixed(2)} µm pitch)`,
+      'grating-coupler': `${engineTag} Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
+      'edge-coupler': `${engineTag} Edge Coupler (gap=${fdtdConfig.gapZUm.toFixed(1)} µm)`,
+      'mmi-1x2-fdtd': `${engineTag} 1×2 MMI`,
     };
+
+    const solvedIlDb = Number(
+      Math.max(0.05, Math.min(8.0, -10 * Math.log10(Math.max(0.05, fdtdNtff.transmissionFrac)))).toFixed(2),
+    );
+    const isUpwardGrating =
+      fdtdConfig.structure === 'surface-grating-emitter' ||
+      fdtdConfig.structure === 'grating-coupler';
+
+    const fdtdElementPattern2D = fdtdNtff.ntff2D
+      ? {
+          azCount: fdtdNtff.ntff2D.azAnglesDeg.length,
+          elCount: fdtdNtff.ntff2D.elAnglesDeg.length,
+          azSpanDeg: 100,
+          elSpanDeg: 80,
+          data: Array.from(fdtdNtff.ntff2D.pattern2D),
+        }
+      : undefined;
+
     onUpdateParams({
       outputMode: 'opa',
       opaArchitecture: 'tfln-4x4',
+      opaEmissionMode: isUpwardGrating ? 'surface-grating' : 'end-fire',
       tflnConfig: {
         ...params.tflnConfig,
         emitterWidthUm: fdtdConfig.emitterWidthUm,
         fdtdElementPattern121: [...fdtdNtff.fdtdPattern],
+        fdtdElementPattern2D,
+        fdtdInsertionLossDb: solvedIlDb,
         fdtdElementLabel: labelMap[fdtdConfig.structure],
+        ...(fdtdConfig.structure === 'vertical-interlayer-coupler' ||
+        fdtdConfig.structure === 'bilevel-endfire-facet'
+          ? { buriedExtraLossDb: Math.min(3.5, Math.max(0.25, solvedIlDb)) }
+          : {}),
       },
     });
-    flashNotice(`Pushed live Maxwell FDTD NTFF pattern (${fdtdNtff.beamwidth3dBDeg.toFixed(0)}° 3-dB BW) to all Far-Field Monitors`);
+
+    // Also push solved insertion loss & return loss into active S-matrix circuit nodes
+    let updatedNodes = 0;
+    for (const node of activeCircuit.nodes) {
+      const item = getCatalogItem(node.partNumber);
+      const pType = item ? resolveNodePhysics(node, item).primitiveType : null;
+      if (
+        node.partNumber === 'PIC-EMITTER-4X4' ||
+        node.partNumber === 'PIC-TFLN-OPA-4X4' ||
+        pType === 'opa-array'
+      ) {
+        onUpdateCircuitNode(node.id, {
+          params: {
+            ...(node.params ?? {}),
+            insertionLossDb: solvedIlDb,
+            widthUm: fdtdConfig.emitterWidthUm,
+          },
+          physics: {
+            ...(node.physics ?? {}),
+            insertionLossDb: solvedIlDb,
+            returnLossDb: Number(fdtdNtff.returnLossDb.toFixed(1)),
+            widthUm: fdtdConfig.emitterWidthUm,
+          },
+        });
+        updatedNodes += 1;
+      } else if (
+        node.partNumber === 'PIC-WG-BURIED' &&
+        (fdtdConfig.structure === 'bilevel-endfire-facet' ||
+          fdtdConfig.structure === 'vertical-interlayer-coupler')
+      ) {
+        onUpdateCircuitNode(node.id, {
+          params: {
+            ...(node.params ?? {}),
+            insertionLossDb: solvedIlDb,
+          },
+          physics: {
+            ...(node.physics ?? {}),
+            insertionLossDb: solvedIlDb,
+            returnLossDb: Number(fdtdNtff.returnLossDb.toFixed(1)),
+          },
+        });
+        updatedNodes += 1;
+      }
+    }
+
+    flashNotice(
+      `Pushed ${engineTag} NTFF (${fdtdNtff.beamwidth3dBDeg.toFixed(0)}° BW, -${solvedIlDb.toFixed(2)} dB IL) to TFLN 4×4 OPA, Far-Field screens${
+        updatedNodes > 0 ? ` & ${updatedNodes} S-matrix node${updatedNodes > 1 ? 's' : ''}` : ''
+      }`,
+    );
   };
 
   const handleClearFdtdPattern = () => {
@@ -915,6 +1561,8 @@ export function PhysicsLabWorkspace({
       tflnConfig: {
         ...params.tflnConfig,
         fdtdElementPattern121: undefined,
+        fdtdElementPattern2D: undefined,
+        fdtdInsertionLossDb: undefined,
         fdtdElementLabel: undefined,
       },
     });
@@ -944,7 +1592,7 @@ export function PhysicsLabWorkspace({
           <Cpu size={14} className="plab-accent-icon" />
           <span className="plab-title">Maxwell &amp; Photonic Solver Suite</span>
           <span className="plab-subtitle">
-            2D FDE · Electrostatic Laplace · 2.5D BPM · 2D Yee FDTD + NTFF
+            2D FDE · Electrostatic Laplace · 2.5D BPM · 3D WebGPU FDTD + NTFF
           </span>
         </div>
 
@@ -977,7 +1625,7 @@ export function PhysicsLabWorkspace({
             onClick={() => setActiveTab('fdtd')}
           >
             <Zap size={13} />
-            <span>2D FDTD &amp; NTFF</span>
+            <span>3D FDTD &amp; NTFF</span>
           </button>
           <button
             type="button"
@@ -1582,41 +2230,228 @@ export function PhysicsLabWorkspace({
         </div>
       )}
 
-      {/* ═══════════════════ TAB 3: 2D MAXWELL FDTD & NTFF ═══════════════════ */}
+      {/* ═══════════════════ TAB 3: 3D WEBGPU MAXWELL FDTD & NTFF ═══════════════════ */}
       {activeTab === 'fdtd' && (
         <div className="plab-body">
           <aside className="plab-sidebar">
+            {/* Solver Engine & Structure Dropdown + 1-Click Fresnel Benchmark */}
             <div className="plab-card">
-              <div className="plab-card-label">Full-Wave Maxwell Structure</div>
-              <div className="plab-btn-grid">
-                {(
-                  [
-                    ['nano-antenna-emitter', '1.2µm Nano-Antenna'],
-                    ['emitter-unit-cell-3x', '3× Unit Cell (2.0µm)'],
-                    ['grating-coupler', 'Etched Grating'],
-                    ['edge-coupler', 'Fiber-Chip Edge'],
-                    ['mmi-1x2-fdtd', '1×2 MMI (FDTD)'],
-                  ] as Array<[FdtdLabStructure, string]>
-                ).map(([st, lbl]) => (
-                  <button
-                    key={st}
-                    type="button"
-                    className={`plab-chip-btn${fdtdConfig.structure === st ? ' is-active' : ''}`}
-                    onClick={() =>
-                      setFdtdConfig({
-                        ...createDefaultFdtdLabConfig(st),
-                        wavelengthNm: fdtdConfig.wavelengthNm,
-                      })
-                    }
-                  >
-                    {lbl}
-                  </button>
-                ))}
+              <div className="plab-card-label">3D WebGPU FDTD Engine &amp; Structure</div>
+              <div className="plab-seg-row">
+                <button
+                  type="button"
+                  className={`plab-chip-btn${fdtdEngine === 'webgpu-3d' ? ' is-active' : ''}`}
+                  disabled={!webgpuCtx?.available}
+                  title={
+                    webgpuCtx?.available
+                      ? `Hardware-accelerated 3D WebGPU WGSL (${webgpuCtx.adapterName})`
+                      : webgpuCtx?.unavailableReason ?? 'WebGPU unavailable in this browser'
+                  }
+                  onClick={() => setFdtdEngine('webgpu-3d')}
+                >
+                  <Zap size={12} />
+                  <span>3D WebGPU</span>
+                </button>
+                <button
+                  type="button"
+                  className={`plab-chip-btn${fdtdEngine === 'cpu-2d' ? ' is-active' : ''}`}
+                  onClick={() => {
+                    webgpuSolverRef.current?.dispose();
+                    webgpuSolverRef.current = null;
+                    setFdtdEngine('cpu-2d');
+                  }}
+                >
+                  <Cpu size={12} />
+                  <span>2D CPU Fallback</span>
+                </button>
+              </div>
+
+              <label className="plab-select-wrap">
+                <span>Photonic Structure / Benchmark</span>
+                <select
+                  className="plab-select"
+                  value={fdtdConfig.structure}
+                  data-testid="fdtd-structure-select"
+                  onChange={(e) => {
+                    const st = e.target.value as FdtdLabStructure;
+                    setFdtdConfig({
+                      ...createDefaultFdtdLabConfig(st),
+                      wavelengthNm: fdtdConfig.wavelengthNm,
+                    });
+                  }}
+                >
+                  {FDTD_STRUCTURE_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <button
+                type="button"
+                className={`plab-chip-btn${
+                  fdtdConfig.structure === 'fresnel-slab-benchmark' ? ' is-active' : ''
+                }`}
+                data-testid="fdtd-fresnel-preset-btn"
+                onClick={() => {
+                  setFdtdConfig({
+                    ...createDefaultFdtdLabConfig('fresnel-slab-benchmark'),
+                    wavelengthNm: fdtdConfig.wavelengthNm,
+                  });
+                  flashNotice('Loaded Fresnel Slab Benchmark (Air → Sellmeier Si₃N₄)');
+                }}
+              >
+                <FlaskConical size={12} />
+                <span>Fresnel Slab Benchmark</span>
+              </button>
+
+              <div className="plab-sellmeier-strip hud-mono">
+                <span>Si₃N₄ {sellmeierAtLambda.nSi3N4.toFixed(4)}</span>
+                <span>SiO₂ {sellmeierAtLambda.nSiO2.toFixed(4)}</span>
+                <span>Si {sellmeierAtLambda.nSi.toFixed(3)}</span>
+                <span>LiNbO₃ {sellmeierAtLambda.nTflnE.toFixed(4)}</span>
               </div>
             </div>
 
+            {/* Live Pre-Flight Memory & Storage Footprint Bar */}
+            <FdtdMemoryBar
+              estimate={fdtdMemoryEstimate}
+              webgpuAvailable={Boolean(webgpuCtx?.available)}
+              adapterName={webgpuCtx?.adapterName ?? 'Probing WebGPU adapter…'}
+              onAutoFit={handleAutoFitGrid}
+            />
+
+            {/* 3D Yee Grid & Spatial Step Controls */}
             <div className="plab-card">
-              <div className="plab-card-label">Time-Domain Controls</div>
+              <div className="plab-card-label">
+                3D Yee Lattice ({fdtdGrid.nx}×{fdtdGrid.ny}×{fdtdGrid.nz} · 12-cell CPML)
+              </div>
+              <div className="plab-btn-grid">
+                <button
+                  type="button"
+                  className="plab-chip-btn"
+                  data-testid="fdtd-grid-safe-btn"
+                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 96, ny: 72, nz: 48 }))}
+                >
+                  Safe 96×72×48
+                </button>
+                <button
+                  type="button"
+                  className="plab-chip-btn"
+                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 160, ny: 120, nz: 80 }))}
+                >
+                  Fine 160×120×80
+                </button>
+                <button
+                  type="button"
+                  className="plab-chip-btn"
+                  data-testid="fdtd-grid-confirm-btn"
+                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 320, ny: 240, nz: 160 }))}
+                >
+                  High &gt;512 MB
+                </button>
+                <button
+                  type="button"
+                  className="plab-chip-btn"
+                  data-testid="fdtd-grid-block-btn"
+                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 384, ny: 320, nz: 288 }))}
+                >
+                  Max &gt;128 MB Buf
+                </button>
+              </div>
+
+              <label className="plab-slider-row">
+                <span>Grid Nx</span>
+                <span className="hud-mono">{fdtdGrid.nx} cells</span>
+                <input
+                  type="range"
+                  min={48}
+                  max={480}
+                  step={8}
+                  value={fdtdGrid.nx}
+                  onChange={(e) =>
+                    setFdtdGrid((g) => ({ ...g, nx: parseInt(e.target.value, 10) }))
+                  }
+                />
+              </label>
+              <label className="plab-slider-row">
+                <span>Grid Ny</span>
+                <span className="hud-mono">{fdtdGrid.ny} cells</span>
+                <input
+                  type="range"
+                  min={48}
+                  max={384}
+                  step={8}
+                  value={fdtdGrid.ny}
+                  onChange={(e) =>
+                    setFdtdGrid((g) => ({ ...g, ny: parseInt(e.target.value, 10) }))
+                  }
+                />
+              </label>
+              <label className="plab-slider-row">
+                <span>Grid Nz</span>
+                <span className="hud-mono">{fdtdGrid.nz} cells</span>
+                <input
+                  type="range"
+                  min={32}
+                  max={320}
+                  step={4}
+                  value={fdtdGrid.nz}
+                  onChange={(e) =>
+                    setFdtdGrid((g) => ({ ...g, nz: parseInt(e.target.value, 10) }))
+                  }
+                />
+              </label>
+              <label className="plab-slider-row">
+                <span>Spatial Step Δx = Δy = Δz</span>
+                <span className="hud-mono">
+                  {(fdtdGrid.dxUm * 1000).toFixed(0)} nm · Δt {courant3d.dtFs.toFixed(3)} fs
+                </span>
+                <input
+                  type="range"
+                  min={0.03}
+                  max={0.1}
+                  step={0.005}
+                  value={fdtdGrid.dxUm}
+                  onChange={(e) => {
+                    const d = parseFloat(e.target.value);
+                    setFdtdGrid((g) => ({ ...g, dxUm: d, dyUm: d, dzUm: d }));
+                  }}
+                />
+              </label>
+              <label className="plab-slider-row">
+                <span>VRAM Confirm Threshold</span>
+                <span className="hud-mono">{vramThresholdMb} MB</span>
+                <input
+                  type="range"
+                  min={256}
+                  max={2048}
+                  step={128}
+                  value={vramThresholdMb}
+                  onChange={(e) => setVramThresholdMb(parseInt(e.target.value, 10))}
+                />
+              </label>
+            </div>
+
+            {/* Run / Step / Reset Controls */}
+            <div className="plab-card">
+              <div className="plab-card-label">Time-Domain Simulation Controls</div>
+              <button
+                type="button"
+                className="plab-btn-primary"
+                disabled={fdtdMemoryEstimate.status === 'blocked'}
+                onClick={handleRunFdtdSimulation}
+                data-testid="fdtd-run-btn"
+              >
+                <Play size={13} />
+                <span>
+                  {fdtdMemoryEstimate.status === 'blocked'
+                    ? 'Run Disabled (Exceeds GPU Limit)'
+                    : 'Run Simulation'}
+                </span>
+              </button>
+
               <div className="plab-seg-row">
                 <button
                   type="button"
@@ -1624,12 +2459,25 @@ export function PhysicsLabWorkspace({
                   onClick={() => setFdtdPlaying((p) => !p)}
                 >
                   {fdtdPlaying ? <Pause size={12} /> : <Play size={12} />}
-                  <span>{fdtdPlaying ? 'Pause' : 'Run'}</span>
+                  <span>{fdtdPlaying ? 'Pause' : 'Resume'}</span>
                 </button>
                 <button
                   type="button"
                   className="plab-chip-btn"
                   onClick={() => {
+                    if (fdtdEngine === 'webgpu-3d' && webgpuSolverRef.current) {
+                      const gs = webgpuSolverRef.current;
+                      void (async () => {
+                        await gs.stepBatch(200, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+                        const [sf, ntff] = await Promise.all([
+                          gs.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
+                          gs.readDftAndExtractNtff(),
+                        ]);
+                        setFdtdNtff(ntff);
+                        if (sf) draw3dSliceFrame(sf, ntff);
+                      })();
+                      return;
+                    }
                     const s = fdtdSolverRef.current;
                     if (!s) return;
                     s.step(320);
@@ -1639,12 +2487,16 @@ export function PhysicsLabWorkspace({
                   }}
                 >
                   <FastForward size={12} />
-                  <span>+320 Steps</span>
+                  <span>+320</span>
                 </button>
                 <button
                   type="button"
                   className="plab-chip-btn"
                   onClick={() => {
+                    if (fdtdEngine === 'webgpu-3d') {
+                      handleRunFdtdSimulation();
+                      return;
+                    }
                     const s = fdtdSolverRef.current;
                     if (!s) return;
                     s.resetFields();
@@ -1658,26 +2510,11 @@ export function PhysicsLabWorkspace({
                   <span>Reset</span>
                 </button>
               </div>
-              <div className="plab-seg-row" style={{ marginTop: 6 }}>
-                <button
-                  type="button"
-                  className={`plab-chip-btn${fdtdDisplay === 'ez' ? ' is-active' : ''}`}
-                  onClick={() => setFdtdDisplay('ez')}
-                >
-                  Ez(x,y,t) Wavefield
-                </button>
-                <button
-                  type="button"
-                  className={`plab-chip-btn${fdtdDisplay === 'intensity' ? ' is-active' : ''}`}
-                  onClick={() => setFdtdDisplay('intensity')}
-                >
-                  Steady-State |E|²
-                </button>
-              </div>
             </div>
 
+            {/* Aperture & Dispersion Geometry Controls */}
             <div className="plab-card">
-              <div className="plab-card-label">Aperture & Boundary Geometry</div>
+              <div className="plab-card-label">Aperture &amp; Wavelength Parameters</div>
               <label className="plab-slider-row">
                 <span>Wavelength λ</span>
                 <span className="hud-mono">{fdtdConfig.wavelengthNm.toFixed(1)} nm</span>
@@ -1687,9 +2524,16 @@ export function PhysicsLabWorkspace({
                   max={1580}
                   step={2}
                   value={fdtdConfig.wavelengthNm}
-                  onChange={(e) =>
-                    setFdtdConfig((c) => ({ ...c, wavelengthNm: parseFloat(e.target.value) }))
-                  }
+                  onChange={(e) => {
+                    const lam = parseFloat(e.target.value);
+                    const sell = sellmeierMaterials(lam);
+                    setFdtdConfig((c) => ({
+                      ...c,
+                      wavelengthNm: lam,
+                      nCore: Number(sell.nSi3N4.toFixed(4)),
+                      nClad: Number(sell.nSiO2.toFixed(4)),
+                    }));
+                  }}
                 />
               </label>
               <label className="plab-slider-row">
@@ -1722,7 +2566,8 @@ export function PhysicsLabWorkspace({
                   />
                 </label>
               )}
-              {fdtdConfig.structure === 'grating-coupler' && (
+              {(fdtdConfig.structure === 'grating-coupler' ||
+                fdtdConfig.structure === 'surface-grating-emitter') && (
                 <label className="plab-slider-row">
                   <span>Grating Period Λ</span>
                   <span className="hud-mono">{fdtdConfig.gratingPeriodUm.toFixed(2)} µm</span>
@@ -1780,9 +2625,10 @@ export function PhysicsLabWorkspace({
               className="plab-btn-primary"
               onClick={handlePushFdtdToFarField}
               disabled={!fdtdNtff}
+              data-testid="fdtd-push-calibration-btn"
             >
               <Radio size={13} />
-              <span>Push FDTD Pattern to All Far-Field Monitors</span>
+              <span>Push Calibration to TFLN 4×4 OPA &amp; Far-Field</span>
             </button>
             {params.tflnConfig.fdtdElementLabel && (
               <button type="button" className="plab-btn-ghost" onClick={handleClearFdtdPattern}>
@@ -1793,6 +2639,20 @@ export function PhysicsLabWorkspace({
           </aside>
 
           <section className="plab-main">
+            {gpuRecoveryBanner && (
+              <div className="plab-recovery-banner" role="alert">
+                <AlertTriangle size={14} />
+                <span>{gpuRecoveryBanner}</span>
+                <button
+                  type="button"
+                  className="plab-mini-btn"
+                  onClick={() => setGpuRecoveryBanner(null)}
+                >
+                  Dismiss
+                </button>
+              </div>
+            )}
+
             <div className="plab-kpi-grid">
               <div className="plab-kpi is-highlight">
                 <span className="plab-kpi-label">NTFF 3-dB Acceptance</span>
@@ -1800,7 +2660,9 @@ export function PhysicsLabWorkspace({
                   {fdtdNtff ? `${fdtdNtff.beamwidth3dBDeg.toFixed(0)}°` : '—'}
                 </span>
                 <span className="plab-kpi-sub">
-                  Peak emission: {fdtdNtff ? `${fdtdNtff.peakAngleDeg >= 0 ? '+' : ''}${fdtdNtff.peakAngleDeg}°` : '—'}
+                  {fdtdNtff?.ntff2D
+                    ? `AZ ${fdtdNtff.ntff2D.beamwidthAz3dBDeg.toFixed(0)}° × EL ${fdtdNtff.ntff2D.beamwidthEl3dBDeg.toFixed(0)}°`
+                    : `Peak: ${fdtdNtff ? `${fdtdNtff.peakAngleDeg >= 0 ? '+' : ''}${fdtdNtff.peakAngleDeg}°` : '—'}`}
                 </span>
               </div>
               <div className="plab-kpi">
@@ -1809,7 +2671,7 @@ export function PhysicsLabWorkspace({
                   {fdtdNtff ? `${(fdtdNtff.transmissionFrac * 100).toFixed(1)}%` : '—'}
                 </span>
                 <span className="plab-kpi-sub">
-                  Loss:{' '}
+                  IL:{' '}
                   {fdtdNtff
                     ? `${(-10 * Math.log10(Math.max(1e-3, fdtdNtff.transmissionFrac))).toFixed(2)} dB`
                     : '—'}
@@ -1825,9 +2687,10 @@ export function PhysicsLabWorkspace({
                 </span>
               </div>
               <div className="plab-kpi">
-                <span className="plab-kpi-label">Far-Field Envelope Source</span>
-                <span className="plab-kpi-val hud-mono" style={{ fontSize: 12 }}>
-                  {params.tflnConfig.fdtdElementLabel ? 'FDTD NTFF' : 'Analytic sinc'}
+                <span className="plab-kpi-label">Active Backend &amp; Envelope</span>
+                <span className="plab-kpi-val hud-mono" style={{ fontSize: 13 }}>
+                  {fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : '2D CPU'} ·{' '}
+                  {params.tflnConfig.fdtdElementLabel ? 'Calibrated' : 'Analytic'}
                 </span>
                 <span className="plab-kpi-sub">
                   {params.tflnConfig.fdtdElementLabel ?? 'Click Push to couple into 4×4 OPA'}
@@ -1835,10 +2698,94 @@ export function PhysicsLabWorkspace({
               </div>
             </div>
 
+            {/* Fresnel Slab Benchmark Analytical Validation Panel */}
+            {fdtdConfig.structure === 'fresnel-slab-benchmark' && fdtdNtff?.fresnelBenchmark && (
+              <div className="plab-fresnel-card" data-testid="fdtd-fresnel-readout">
+                <div className="plab-fresnel-head">
+                  <span className="plab-card-label">
+                    <FlaskConical size={11} style={{ marginRight: 5, verticalAlign: -1 }} />
+                    Fresnel Planar Interface Benchmark · R = ((n₁ − n₂)/(n₁ + n₂))²
+                  </span>
+                  <span className="hud-mono plab-fresnel-err">
+                    Rel. Error {fdtdNtff.fresnelBenchmark.relativeErrorPct.toFixed(2)}%
+                  </span>
+                </div>
+                <div className="plab-fresnel-grid hud-mono">
+                  <div>
+                    <span className="plab-mem-k">Interface n₁ → n₂(λ)</span>
+                    <span className="plab-fresnel-val">
+                      {fdtdNtff.fresnelBenchmark.n1.toFixed(4)} →{' '}
+                      {fdtdNtff.fresnelBenchmark.n2.toFixed(4)}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="plab-mem-k">Analytical Fresnel R</span>
+                    <span className="plab-fresnel-val">
+                      {(fdtdNtff.fresnelBenchmark.analyticalR * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="plab-mem-k">Simulated FDTD R</span>
+                    <span className="plab-fresnel-val is-cyan">
+                      {(fdtdNtff.fresnelBenchmark.simulatedR * 100).toFixed(2)}%
+                    </span>
+                  </div>
+                  <div>
+                    <span className="plab-mem-k">Transmitted T (Sim / Ideal)</span>
+                    <span className="plab-fresnel-val">
+                      {(fdtdNtff.fresnelBenchmark.simulatedT * 100).toFixed(1)}% /{' '}
+                      {(fdtdNtff.fresnelBenchmark.analyticalT * 100).toFixed(1)}%
+                    </span>
+                  </div>
+                </div>
+              </div>
+            )}
+
             <div className="plab-canvas-card">
               <div className="plab-canvas-head">
                 <div className="plab-card-label">
-                  2D Yee-Grid Maxwell FDTD Wavefield (Cubic Graded PML + Complex DFT Monitors)
+                  {fdtdEngine === 'webgpu-3d'
+                    ? '3D WebGPU Yee-Lattice Wavefield (12-Cell Cubic CPML · On-GPU 2D Slice)'
+                    : 'Maxwell FDTD Wavefield (Automatic CPU 2D Fallback + 3D Sellmeier Cross-Sections)'}
+                </div>
+                <div className="plab-seg-inline">
+                  {(['xy', 'xz', 'yz'] as FdtdSliceAxis[]).map((axis) => (
+                    <button
+                      key={axis}
+                      type="button"
+                      className={`plab-mini-btn${fdtdSliceAxis === axis ? ' is-active' : ''}`}
+                      onClick={() => setFdtdSliceAxis(axis)}
+                      data-testid={`fdtd-slice-${axis}`}
+                    >
+                      {axis.toUpperCase()}
+                    </button>
+                  ))}
+                  <label className="plab-slice-slider hud-mono">
+                    <span>#{activeSliceIndex}</span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={1}
+                      step={0.02}
+                      value={fdtdSliceFrac}
+                      aria-label="Slice plane depth index"
+                      onChange={(e) => setFdtdSliceFrac(parseFloat(e.target.value))}
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    className={`plab-mini-btn${fdtdDisplay === 'ez' ? ' is-active' : ''}`}
+                    onClick={() => setFdtdDisplay('ez')}
+                  >
+                    Ez
+                  </button>
+                  <button
+                    type="button"
+                    className={`plab-mini-btn${fdtdDisplay === 'intensity' ? ' is-active' : ''}`}
+                    onClick={() => setFdtdDisplay('intensity')}
+                  >
+                    |E|²
+                  </button>
                 </div>
               </div>
               <canvas
@@ -1852,17 +2799,43 @@ export function PhysicsLabWorkspace({
             <div className="plab-canvas-card">
               <div className="plab-canvas-head">
                 <div className="plab-card-label">
-                  Extracted Near-to-Far-Field (NTFF) Element Radiation Pattern E_elem(θ)
+                  Huygens Near-to-Far-Field (NTFF) Element Radiation Pattern
+                </div>
+                <div className="plab-seg-inline">
+                  <button
+                    type="button"
+                    className={`plab-mini-btn${fdtdNtffView === '1d' ? ' is-active' : ''}`}
+                    onClick={() => setFdtdNtffView('1d')}
+                  >
+                    1D Cut (−60°..+60°)
+                  </button>
+                  <button
+                    type="button"
+                    className={`plab-mini-btn${fdtdNtffView === '2d' ? ' is-active' : ''}`}
+                    onClick={() => setFdtdNtffView('2d')}
+                    data-testid="fdtd-ntff-2d-btn"
+                  >
+                    2D Pattern (AZ×EL)
+                  </button>
                 </div>
               </div>
               <canvas
                 ref={ntffCanvasRef}
                 width={680}
-                height={155}
+                height={165}
                 className="plab-canvas"
               />
             </div>
           </section>
+
+          <FdtdConfirmModal
+            open={confirmModalOpen}
+            estimate={fdtdMemoryEstimate}
+            safePresetDims={safePresetDims}
+            onProceed={handleConfirmProceed}
+            onAutoDownscale={handleConfirmAutoDownscale}
+            onCancel={() => setConfirmModalOpen(false)}
+          />
         </div>
       )}
 

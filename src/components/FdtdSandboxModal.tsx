@@ -18,12 +18,14 @@ export interface FdtdSandboxModalProps {
 export const FdtdSandboxModal: React.FC<FdtdSandboxModalProps> = ({
   isOpen,
   initialStructure = 'edge-coupler',
-  wavelengthNm: initialWl,
+  wavelengthNm: initialWl = 1550,
   onClose,
 }) => {
   const [structure, setStructure] = useState<FdtdStructureKind>(initialStructure);
   const [viewMode, setViewMode] = useState<'field' | 'intensity'>('field');
-  const [wavelengthNm, setWavelengthNm] = useState(initialWl);
+  const [wavelengthNm, setWavelengthNm] = useState(
+    Number.isFinite(initialWl) ? initialWl : 1550
+  );
   const [gapZUm, setGapZUm] = useState(2.0);
   const [dxUm, setDxUm] = useState(0);
   const [phaseStepRad, setPhaseStepRad] = useState(0.4);

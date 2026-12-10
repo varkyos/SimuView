@@ -261,8 +261,13 @@ export function TflnChipModal({
               FF {solution.fillFactor.toFixed(3)}
             </span>
             <span className="tfln-kpi-sub hud-mono">
-              {solution.apertureSizeUm.toFixed(1)}×{solution.apertureSizeUm.toFixed(1)} µm · w_e{' '}
-              {solution.emitterWidthUm.toFixed(2)} µm
+              {solution.fdtdElementLabel
+                ? `${solution.fdtdElementLabel}${
+                    typeof solution.fdtdInsertionLossDb === 'number'
+                      ? ` · -${solution.fdtdInsertionLossDb.toFixed(2)} dB`
+                      : ''
+                  }`
+                : `${solution.apertureSizeUm.toFixed(1)}×${solution.apertureSizeUm.toFixed(1)} µm · w_e ${solution.emitterWidthUm.toFixed(2)} µm`}
             </span>
           </div>
 

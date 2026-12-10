@@ -701,7 +701,11 @@ export function FarFieldMonitor({
   ) => {
     if ((e.target as HTMLElement).closest('button')) return;
     e.preventDefault();
-    (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    try {
+      (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/non-active pointer capture errors
+    }
     dragRef.current = {
       type,
       startX: e.clientX,
@@ -807,7 +811,11 @@ export function FarFieldMonitor({
     const angles = mapClientToAngles(e.clientX, e.clientY);
     if (!angles) return;
     isSteeringDragRef.current = true;
-    e.currentTarget.setPointerCapture(e.pointerId);
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic/non-active pointer capture errors
+    }
     steerToAngles(angles);
   };
 

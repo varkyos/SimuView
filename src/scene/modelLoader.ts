@@ -10,6 +10,40 @@ export interface ThorlabsModelOptions {
 
 const gltfLoader = new GLTFLoader();
 const modelCache = new Map<string, Promise<THREE.Group | null>>();
+let manifestPartsPromise: Promise<Set<string>> | null = null;
+
+function getAvailableGlbParts(): Promise<Set<string>> {
+  if (manifestPartsPromise) return manifestPartsPromise;
+  manifestPartsPromise = (async (): Promise<Set<string>> => {
+    const found = new Set<string>();
+    if (typeof fetch === 'undefined') return found;
+    try {
+      const manifestUrl = `${import.meta.env.BASE_URL}models/thorlabs/manifest.json`;
+      const res = await fetch(manifestUrl);
+      if (!res.ok) return found;
+      const data = (await res.json()) as {
+        availableParts?: unknown;
+        models?: Record<string, unknown>;
+      };
+      if (Array.isArray(data?.availableParts)) {
+        for (const p of data.availableParts) {
+          if (typeof p === 'string' && p.trim()) {
+            found.add(p.trim().toUpperCase());
+          }
+        }
+      }
+      if (data?.models && typeof data.models === 'object') {
+        for (const k of Object.keys(data.models)) {
+          if (k.trim()) found.add(k.trim().toUpperCase());
+        }
+      }
+    } catch {
+      // Manifest unavailable; fall back silently to procedural geometry
+    }
+    return found;
+  })();
+  return manifestPartsPromise;
+}
 
 function isGlbBuffer(buffer: ArrayBuffer): boolean {
   if (buffer.byteLength < 12) return false;
@@ -29,6 +63,11 @@ function fetchAndParseGlb(partNumber: string): Promise<THREE.Group | null> {
   const promise = (async (): Promise<THREE.Group | null> => {
     if (typeof fetch === 'undefined') return null;
     try {
+      const available = await getAvailableGlbParts();
+      if (!available.has(partNumber.trim().toUpperCase())) {
+        return null;
+      }
+
       const response = await fetch(url);
       if (!response.ok) return null;
 

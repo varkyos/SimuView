@@ -134,9 +134,37 @@ function sampleFdtdPattern1D(pattern121: number[], thetaRad: number): number {
 }
 
 /**
+ * Bilinearly interpolates a 3D FDTD full 2D angular NTFF normalized power pattern
+ * |E_elem(theta_AZ, theta_EL)|^2 over [-azSpan/2, +azSpan/2] × [-elSpan/2, +elSpan/2].
+ */
+function sampleFdtdPattern2D(
+  pat: NonNullable<TflnOpaConfig['fdtdElementPattern2D']>,
+  thetaZRad: number,
+  thetaYRad: number,
+): number {
+  const azDeg = (thetaZRad * 180) / Math.PI;
+  const elDeg = (thetaYRad * 180) / Math.PI;
+  const uF = clamp(((azDeg / Math.max(1, pat.azSpanDeg)) + 0.5) * (pat.azCount - 1), 0, pat.azCount - 1);
+  const vF = clamp(((elDeg / Math.max(1, pat.elSpanDeg)) + 0.5) * (pat.elCount - 1), 0, pat.elCount - 1);
+  const i0 = Math.floor(uF);
+  const j0 = Math.floor(vF);
+  const i1 = Math.min(pat.azCount - 1, i0 + 1);
+  const j1 = Math.min(pat.elCount - 1, j0 + 1);
+  const tu = uF - i0;
+  const tv = vF - j0;
+  const p00 = pat.data[j0 * pat.azCount + i0] ?? 0;
+  const p10 = pat.data[j0 * pat.azCount + i1] ?? 0;
+  const p01 = pat.data[j1 * pat.azCount + i0] ?? 0;
+  const p11 = pat.data[j1 * pat.azCount + i1] ?? 0;
+  const p0 = p00 + (p10 - p00) * tu;
+  const p1 = p01 + (p11 - p01) * tu;
+  return Math.max(0, p0 + (p1 - p0) * tv);
+}
+
+/**
  * Evaluates the element radiation amplitude pattern of a single broad-acceptance
  * square aperture emitter of width `w_e` along both axes (nominal 1.2 um × 1.2 um),
- * or uses the Maxwell FDTD-extracted NTFF angular pattern when provided.
+ * or uses the Maxwell 3D/2D FDTD-extracted NTFF angular pattern when provided.
  */
 export function evaluateEmitterElementFactor(
   emitterWidthUm: number,
@@ -144,7 +172,12 @@ export function evaluateEmitterElementFactor(
   thetaZRad: number,
   thetaYRad: number,
   fdtdPattern121?: number[],
+  fdtdPattern2D?: TflnOpaConfig['fdtdElementPattern2D'],
 ): number {
+  if (fdtdPattern2D && fdtdPattern2D.data.length >= fdtdPattern2D.azCount * fdtdPattern2D.elCount) {
+    const p2d = sampleFdtdPattern2D(fdtdPattern2D, thetaZRad, thetaYRad);
+    return Math.sqrt(Math.max(0, p2d));
+  }
   if (fdtdPattern121 && fdtdPattern121.length >= 121) {
     const pz = sampleFdtdPattern1D(fdtdPattern121, thetaZRad);
     const py = sampleFdtdPattern1D(fdtdPattern121, thetaYRad);
@@ -278,7 +311,8 @@ export function solveTflnOpa4x4(
       const mmiLossDb = Math.max(0, mmiTreeTotalLossDb + mmiArmImbalanceDb);
 
       // Routing fan-out loss: upper peripheral (~0.18 dB passive bends) vs lower buried 0.5 um corridor
-      const basePeripheralRoutingLossDb = 0.18;
+      // Plus optional FDTD-extracted emitter facet/grating radiation insertion loss
+      const basePeripheralRoutingLossDb = 0.18 + Math.max(0, cfg.fdtdInsertionLossDb ?? 0);
       const routingLossDb = isInterior
         ? basePeripheralRoutingLossDb + Math.max(0, cfg.buriedExtraLossDb)
         : basePeripheralRoutingLossDb;
@@ -388,6 +422,7 @@ export function solveTflnOpa4x4(
       steerAzRad,
       steerElRad,
       cfg.fdtdElementPattern121,
+      cfg.fdtdElementPattern2D,
     ),
   );
   let maxSidelobe = 1e-5;
@@ -408,6 +443,7 @@ export function solveTflnOpa4x4(
       deg * DEG_TO_RAD,
       steerElRad,
       cfg.fdtdElementPattern121,
+      cfg.fdtdElementPattern2D,
     );
     if (v > maxSidelobe) maxSidelobe = v;
   }
@@ -440,6 +476,8 @@ export function solveTflnOpa4x4(
     strehlRatio,
     sidelobeSuppressionDb,
     fdtdElementPattern121: cfg.fdtdElementPattern121,
+    fdtdElementPattern2D: cfg.fdtdElementPattern2D,
+    fdtdInsertionLossDb: cfg.fdtdInsertionLossDb,
     fdtdElementLabel: cfg.fdtdElementLabel,
   };
 }
@@ -451,6 +489,7 @@ function evaluateTflnFarField2DDirect(
   thetaZRad: number,
   thetaYRad: number,
   fdtdPattern121?: number[],
+  fdtdPattern2D?: TflnOpaConfig['fdtdElementPattern2D'],
 ): number {
   const k0 = TWO_PI / Math.max(wavelengthUm, 0.5);
   const sZ = Math.sin(thetaZRad);
@@ -478,6 +517,7 @@ function evaluateTflnFarField2DDirect(
     thetaZRad,
     thetaYRad,
     fdtdPattern121,
+    fdtdPattern2D,
   );
   return clamp(afPower * elem * elem, 0, 1);
 }
@@ -499,6 +539,7 @@ export function evaluateTflnFarField2D(
     thetaZRad,
     thetaYRad,
     tfln.fdtdElementPattern121,
+    tfln.fdtdElementPattern2D,
   );
 }
 
@@ -547,17 +588,25 @@ export function evaluateTflnFarFieldGrid(
   const elemZSq = new Float32Array(width);
 
   const fdtdPat = tfln.fdtdElementPattern121;
+  const fdtdPat2D = tfln.fdtdElementPattern2D;
+  const hasFdtdPat2D = Boolean(
+    fdtdPat2D && fdtdPat2D.data.length >= fdtdPat2D.azCount * fdtdPat2D.elCount,
+  );
   const hasFdtdPat = Boolean(fdtdPat && fdtdPat.length >= 121);
+  const thZArr = new Float32Array(width);
 
   for (let px = 0; px < width; px += 1) {
     const thZ = (((px + 0.5) / width - 0.5) * azSpanDeg) * DEG_TO_RAD;
+    thZArr[px] = thZ;
     const sZ = Math.sin(thZ);
-    if (hasFdtdPat && fdtdPat) {
-      elemZSq[px] = sampleFdtdPattern1D(fdtdPat, thZ);
-    } else {
-      const cZ = Math.max(0, Math.cos(thZ));
-      const ez = cZ * sincNorm(ratio * sZ);
-      elemZSq[px] = ez * ez;
+    if (!hasFdtdPat2D) {
+      if (hasFdtdPat && fdtdPat) {
+        elemZSq[px] = sampleFdtdPattern1D(fdtdPat, thZ);
+      } else {
+        const cZ = Math.max(0, Math.cos(thZ));
+        const ez = cZ * sincNorm(ratio * sZ);
+        elemZSq[px] = ez * ez;
+      }
     }
     const base = px * 4;
     for (let iz = 0; iz < 4; iz += 1) {
@@ -576,13 +625,15 @@ export function evaluateTflnFarFieldGrid(
   for (let py = 0; py < height; py += 1) {
     const thY = ((0.5 - (py + 0.5) / height) * elSpanDeg) * DEG_TO_RAD;
     const sY = Math.sin(thY);
-    let elemYSq: number;
-    if (hasFdtdPat && fdtdPat) {
-      elemYSq = sampleFdtdPattern1D(fdtdPat, thY);
-    } else {
-      const cY = Math.max(0, Math.cos(thY));
-      const ey = cY * sincNorm(ratio * sY);
-      elemYSq = ey * ey;
+    let elemYSq = 1.0;
+    if (!hasFdtdPat2D) {
+      if (hasFdtdPat && fdtdPat) {
+        elemYSq = sampleFdtdPattern1D(fdtdPat, thY);
+      } else {
+        const cY = Math.max(0, Math.cos(thY));
+        const ey = cY * sincNorm(ratio * sY);
+        elemYSq = ey * ey;
+      }
     }
 
     // Contract the 4 rows iy=0..3 for each column iz=0..3 at this thetaY
@@ -596,7 +647,6 @@ export function evaluateTflnFarFieldGrid(
         const sy = Math.sin(angY);
         const wr = wRe[k];
         const wi = wIm[k];
-        // (wr + j wi) * (cy + j sy)
         cr += wr * cy - wi * sy;
         ci += wr * sy + wi * cy;
       }
@@ -617,7 +667,11 @@ export function evaluateTflnFarFieldGrid(
         re += cr * cz - ci * sz;
         im += cr * sz + ci * cz;
       }
-      const val = (re * re + im * im) * invNormSq * elemZSq[px] * elemYSq;
+      const elemPower =
+        hasFdtdPat2D && fdtdPat2D
+          ? sampleFdtdPattern2D(fdtdPat2D, thZArr[px], thY)
+          : elemZSq[px] * elemYSq;
+      const val = (re * re + im * im) * invNormSq * elemPower;
       grid[rowOffset + px] = val > 1 ? 1 : val;
     }
   }

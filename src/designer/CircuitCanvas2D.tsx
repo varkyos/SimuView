@@ -250,6 +250,7 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
   const [cursorMm, setCursorMm] = useState<{ x: number; z: number } | null>(null);
   const [wiringFrom, setWiringFrom] = useState<WiringSource | null>(null);
   const [hoveredPortKey, setHoveredPortKey] = useState<string | null>(null);
+  const [hoveredLabelNodeId, setHoveredLabelNodeId] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
 
   const dragNodeRef = useRef<DragNodeState | null>(null);
@@ -428,7 +429,11 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
         onSelectConnection(null);
       }
 
-      e.currentTarget.setPointerCapture(e.pointerId);
+      try {
+        e.currentTarget.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic/non-active pointer capture errors
+      }
       panRef.current = {
         pointerId: e.pointerId,
         startClientX: e.clientX,
@@ -472,8 +477,12 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
     if (panRef.current && panRef.current.pointerId === e.pointerId) {
       panRef.current = null;
       setIsPanning(false);
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore release errors
       }
     }
 
@@ -481,8 +490,12 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
       const moved = dragNodeRef.current.didMove;
       dragNodeRef.current = null;
       onEndNodeDrag(moved);
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
+      try {
+        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+          e.currentTarget.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // Ignore release errors
       }
     }
   };
@@ -505,7 +518,11 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
     onBeginNodeDrag();
 
     if (svgRef.current) {
-      svgRef.current.setPointerCapture(e.pointerId);
+      try {
+        svgRef.current.setPointerCapture(e.pointerId);
+      } catch {
+        // Ignore synthetic/non-active pointer capture errors
+      }
     }
 
     dragNodeRef.current = {
@@ -1274,9 +1291,7 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
                         onMouseEnter={() => setHoveredPortKey(portKey)}
                         onMouseLeave={() => setHoveredPortKey(null)}
                       >
-                        <title>
-                          {item.partNumber}.{port.id} ({port.label}) — Click to wire
-                        </title>
+                        <title>{`${item.partNumber}.${port.id} (${port.label}) — Click to wire`}</title>
                         {/* Generous invisible hit target */}
                         <circle cx={0} cy={0} r={8} fill="transparent" />
                         {/* Outer target pulse / hover ring */}
@@ -1305,18 +1320,39 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
                   })}
                 </g>
 
-                {/* Unrotated crisp schematic label below component */}
+                {/* Unrotated crisp schematic label below component (hoverable for live Input/Output Loss) */}
                 <g
                   transform={`translate(0, ${halfDepth + 12})`}
-                  pointerEvents="none"
+                  pointerEvents="auto"
+                  style={{ cursor: 'default' }}
+                  onMouseEnter={() => setHoveredLabelNodeId(node.id)}
+                  onMouseLeave={() =>
+                    setHoveredLabelNodeId((prev) => (prev === node.id ? null : prev))
+                  }
                 >
+                  <rect
+                    x={-Math.max(36, displayLabel.length * 2.6 + 8)}
+                    y={-9}
+                    width={Math.max(72, displayLabel.length * 5.2 + 16)}
+                    height={21}
+                    rx={3}
+                    fill={hoveredLabelNodeId === node.id ? 'rgba(15, 23, 42, 0.72)' : 'transparent'}
+                    stroke={hoveredLabelNodeId === node.id ? 'rgba(56, 189, 248, 0.45)' : 'none'}
+                    strokeWidth={0.75}
+                  />
                   <text
                     x={0}
                     y={0}
                     textAnchor="middle"
-                    fill={isSelected ? '#ffffff' : '#cbd5e1'}
+                    fill={
+                      hoveredLabelNodeId === node.id
+                        ? '#38bdf8'
+                        : isSelected
+                          ? '#ffffff'
+                          : '#cbd5e1'
+                    }
                     fontSize={8.2}
-                    fontWeight={isSelected ? 700 : 600}
+                    fontWeight={isSelected || hoveredLabelNodeId === node.id ? 700 : 600}
                     fontFamily="IBM Plex Sans, -apple-system, sans-serif"
                   >
                     {displayLabel}
@@ -1337,6 +1373,98 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
           })}
         </g>
       </svg>
+
+      {/* Floating Input/Output Loss popover when hovering any 2D component label */}
+      {(() => {
+        if (!hoveredLabelNodeId) return null;
+        const hoveredNode = circuit.nodes.find((n) => n.id === hoveredLabelNodeId);
+        if (!hoveredNode) return null;
+        const hoveredItem = getCatalogItem(hoveredNode.partNumber);
+        const halfD = (hoveredItem?.footprintMm.depth ?? 32) * 0.5;
+        const metrics = compiled.solverResult?.nodeLossMetrics?.[hoveredNode.id];
+        const screenX = hoveredNode.positionMm.x * view.scale + view.tx;
+        const screenY = (hoveredNode.positionMm.z + halfD + 12) * view.scale + view.ty;
+        const flipBelow = screenY < 130;
+
+        const fmtDbm = (dbm: number) =>
+          !Number.isFinite(dbm) || dbm <= -115
+            ? '—'
+            : `${dbm >= 0 ? '+' : ''}${dbm.toFixed(2)} dBm`;
+
+        const severityCls = (lossDb: number, unpowered: boolean) => {
+          if (unpowered) return 'optical-label__loss-val is-muted';
+          if (lossDb < 0.05) return 'optical-label__loss-val is-good';
+          if (lossDb < 1.5) return 'optical-label__loss-val is-mid';
+          if (lossDb < 6.0) return 'optical-label__loss-val is-warn';
+          return 'optical-label__loss-val is-high';
+        };
+
+        return (
+          <div
+            className={
+              flipBelow
+                ? 'optical-label__loss-card is-flip-below'
+                : 'optical-label__loss-card'
+            }
+            role="tooltip"
+            style={{
+              left: `${screenX}px`,
+              top: flipBelow ? `${screenY + 18}px` : `${screenY - 14}px`,
+              bottom: 'auto',
+              opacity: 1,
+              visibility: 'visible',
+              transform: flipBelow ? 'translate(-50%, 0)' : 'translate(-50%, -100%)',
+              zIndex: 50,
+            }}
+          >
+            <div className="optical-label__loss-head">
+              <span className="optical-label__loss-title">
+                {hoveredNode.label?.trim() || hoveredItem?.shortName || hoveredNode.partNumber}
+              </span>
+              <span className="optical-label__loss-cum">
+                {!metrics || metrics.unpowered
+                  ? 'No Signal'
+                  : `Σ ${metrics.cumulativeLossDb.toFixed(2)} dB`}
+              </span>
+            </div>
+            <div className="optical-label__loss-row">
+              <span className="optical-label__loss-key">Input Loss</span>
+              <span className={severityCls(metrics?.inputLossDb ?? 0, !metrics || metrics.unpowered)}>
+                {!metrics || metrics.unpowered ? '—' : `${metrics.inputLossDb.toFixed(2)} dB`}
+              </span>
+              <span className="optical-label__loss-pwr">
+                {!metrics
+                  ? '—'
+                  : metrics.role === 'source'
+                    ? 'Source'
+                    : metrics.unpowered
+                      ? 'Unpowered'
+                      : fmtDbm(metrics.inputPowerDbm)}
+              </span>
+            </div>
+            <div className="optical-label__loss-row">
+              <span className="optical-label__loss-key">Output Loss</span>
+              <span className={severityCls(metrics?.outputLossDb ?? 0, !metrics || metrics.unpowered)}>
+                {!metrics || metrics.unpowered ? '—' : `${metrics.outputLossDb.toFixed(2)} dB`}
+              </span>
+              <span className="optical-label__loss-pwr">
+                {!metrics
+                  ? '—'
+                  : metrics.role === 'sink'
+                    ? 'Terminated'
+                    : metrics.unpowered
+                      ? 'Unpowered'
+                      : fmtDbm(metrics.outputPowerDbm)}
+              </span>
+            </div>
+            <div className="optical-label__loss-foot">
+              {metrics
+                ? `${metrics.inputMechanism} → ${metrics.outputMechanism}`
+                : 'Not in active optical path'}
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Bottom-Left Canvas Zoom / Fit View / Cursor Coordinate HUD */}
       <div className="designer-canvas-hud">

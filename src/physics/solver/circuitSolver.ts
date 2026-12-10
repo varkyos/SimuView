@@ -119,11 +119,39 @@ export interface LinkMathSnapshot {
   fpMaxLossDb?: number;
 }
 
+export interface NodeLossMetrics {
+  nodeId: string;
+  role: 'source' | 'inline' | 'sink';
+  /** Total optical power arriving at the component's input port(s) (mW). */
+  inputPowerMw: number;
+  inputPowerDbm: number;
+  /** Loss incurred entering this component (incoming link attenuation + input facet/coupling loss, dB). */
+  inputLossDb: number;
+  /** Effective optical power exiting this component after internal insertion & exit coupling losses (mW). */
+  outputPowerMw: number;
+  outputPowerDbm: number;
+  /** Total output-side loss (internal insertion/polarization/propagation loss + exit coupling loss, dB). */
+  outputLossDb: number;
+  /** Pure internal component insertion loss (dB). */
+  insertionLossDb: number;
+  /** Outgoing interface / exit coupling loss (dB). */
+  exitCouplingLossDb: number;
+  /** Cumulative optical loss from source to this component's output (or input for sinks) (dB). */
+  cumulativeLossDb: number;
+  /** True when the component is unpowered (disconnected or upstream extinguished). */
+  unpowered: boolean;
+  /** Short physical mechanism tag for input loss. */
+  inputMechanism: string;
+  /** Short physical mechanism tag for output loss. */
+  outputMechanism: string;
+}
+
 export interface CircuitSolverResult {
   physicsMode: PhysicsMode;
   wavelengthNm: number;
   spatialMode: SpatialModeType;
   nodePowerMw: Record<string, number>;
+  nodeLossMetrics: Record<string, NodeLossMetrics>;
   nodeStokes: Record<string, StokesParameters>;
   connectionPowerMw: Record<string, number>;
   connectionPhaseRad: Record<string, number>;
@@ -852,6 +880,10 @@ export function solveOpticalCircuit(
       conn: CircuitConnection;
       amp: Complex;
       lossDb: number;
+      startLossDb: number;
+      endLossDb: number;
+      startTag: string;
+      endTag: string;
       phaseRad: number;
       lengthMm: number;
       te1Pct?: number;
@@ -910,6 +942,10 @@ export function solveOpticalCircuit(
       conn,
       amp,
       lossDb: totalLossDb,
+      startLossDb: tStart.lossDb,
+      endLossDb: tEnd.lossDb,
+      startTag: tStart.tag,
+      endTag: tEnd.tag,
       phaseRad,
       lengthMm: physLengthMm,
       te1Pct: tEnd.te1Pct ?? tStart.te1Pct,
@@ -1035,6 +1071,196 @@ export function solveOpticalCircuit(
       te1Pct: info.te1Pct,
       fpMinLossDb: info.fpMinLossDb,
       fpMaxLossDb: info.fpMaxLossDb,
+    };
+  }
+
+  // Per-component Input & Output Loss breakdown for every node
+  const nodeLossMetrics: Record<string, NodeLossMetrics> = {};
+  const sourceRefMw =
+    sourceNodes.length > 0
+      ? sourceNodes.reduce((acc, sid) => acc + (nodePowerMw[sid] ?? 0), 0)
+      : globalOverrides?.laserPowerMw ?? 10;
+
+  const inConnsByNode = new Map<string, CircuitConnection[]>();
+  const outConnsByNode = new Map<string, CircuitConnection[]>();
+  for (const conn of circuit.connections) {
+    const inList = inConnsByNode.get(conn.toNodeId) ?? [];
+    inList.push(conn);
+    inConnsByNode.set(conn.toNodeId, inList);
+    const outList = outConnsByNode.get(conn.fromNodeId) ?? [];
+    outList.push(conn);
+    outConnsByNode.set(conn.fromNodeId, outList);
+  }
+
+  for (const node of circuit.nodes) {
+    const meta = nodeMeta.get(node.id);
+    const pType = meta?.primitiveType ?? 'waveguide';
+    const inConns = inConnsByNode.get(node.id) ?? [];
+    const outConns = outConnsByNode.get(node.id) ?? [];
+    const role: NodeLossMetrics['role'] =
+      pType === 'laser-source'
+        ? 'source'
+        : pType === 'detector'
+          ? 'sink'
+          : 'inline';
+
+    // 1. Incoming optical power & input loss (incoming link attenuation + input facet/coupling loss)
+    let inputPowerMw = 0;
+    let preInputLinkMw = 0;
+    const inMechs: string[] = [];
+
+    for (const conn of inConns) {
+      const info = connAmpMap.get(conn.id);
+      const fromIdx = portIndexMap.get(`${conn.fromNodeId}::${conn.fromPortId}`);
+      if (!info || fromIdx === undefined) continue;
+      const wFrom = portOutWaves[fromIdx];
+      const pFrom = cAbs2(wFrom[0]) + cAbs2(wFrom[1]);
+      // Exclude upstream component's own exit coupling (startLossDb) to avoid double-counting
+      const pAfterUpstreamExit = pFrom * Math.pow(10, -info.startLossDb / 10);
+      const pArrived = connectionPowerMw[conn.id] ?? 0;
+      preInputLinkMw += pAfterUpstreamExit;
+      inputPowerMw += pArrived;
+      if (info.endTag && info.endTag !== 'Direct') {
+        inMechs.push(info.endTag);
+      } else if (conn.medium !== 'free-space') {
+        inMechs.push(conn.medium === 'fiber-uhna3' ? 'UHNA3 Fiber' : 'SMF-28 Fiber');
+      }
+    }
+
+    // 2. Outgoing optical power & internal/exit losses
+    const inPortIds = new Set(inConns.map((c) => c.toPortId));
+    const outPortIds = new Set<string>();
+    if (outConns.length > 0) {
+      for (const c of outConns) outPortIds.add(c.fromPortId);
+    } else if (role === 'source' && meta && meta.ports.length > 0) {
+      outPortIds.add(meta.ports[0]);
+    } else if (role === 'inline' && meta) {
+      for (const p of meta.ports) {
+        if (!inPortIds.has(p)) outPortIds.add(p);
+      }
+    }
+
+    let outputPowerMw = 0;
+    for (const pId of outPortIds) {
+      const outIdx = portIndexMap.get(`${node.id}::${pId}`);
+      if (outIdx !== undefined) {
+        const wOut = portOutWaves[outIdx];
+        outputPowerMw += cAbs2(wOut[0]) + cAbs2(wOut[1]);
+      }
+    }
+
+    if (role === 'source') {
+      inputPowerMw = outputPowerMw;
+      preInputLinkMw = outputPowerMw;
+    } else if (role === 'sink') {
+      outputPowerMw = inputPowerMw;
+    }
+
+    // Outgoing exit coupling loss (transitionStart on connections departing this node)
+    let outBeforeExitMw = 0;
+    let outAfterExitMw = 0;
+    const outMechs: string[] = [];
+    for (const conn of outConns) {
+      const info = connAmpMap.get(conn.id);
+      const fromIdx = portIndexMap.get(`${conn.fromNodeId}::${conn.fromPortId}`);
+      if (!info || fromIdx === undefined) continue;
+      const wFrom = portOutWaves[fromIdx];
+      const pFrom = cAbs2(wFrom[0]) + cAbs2(wFrom[1]);
+      outBeforeExitMw += pFrom;
+      outAfterExitMw += pFrom * Math.pow(10, -info.startLossDb / 10);
+      if (info.startLossDb > 1e-4 && info.startTag && info.startTag !== 'Direct') {
+        outMechs.push(info.startTag);
+      }
+    }
+
+    const exitCouplingLossDb =
+      outBeforeExitMw > POWER_FLOOR_MW
+        ? Math.max(0, 10 * Math.log10(outBeforeExitMw / Math.max(outAfterExitMw, POWER_FLOOR_MW)))
+        : 0;
+
+    const effectiveOutputPowerMw =
+      role === 'sink'
+        ? inputPowerMw
+        : exitCouplingLossDb > 1e-5
+          ? outputPowerMw * Math.pow(10, -exitCouplingLossDb / 10)
+          : outputPowerMw;
+
+    const unpowered =
+      role !== 'source' &&
+      preInputLinkMw <= POWER_FLOOR_MW * 10 &&
+      inputPowerMw <= POWER_FLOOR_MW * 10;
+
+    const inputLossDb =
+      role === 'source' || unpowered
+        ? 0
+        : Math.max(0, 10 * Math.log10(preInputLinkMw / Math.max(inputPowerMw, POWER_FLOOR_MW)));
+
+    const insertionLossDb =
+      role !== 'inline' || unpowered || inputPowerMw <= POWER_FLOOR_MW
+        ? 0
+        : Math.max(0, 10 * Math.log10(inputPowerMw / Math.max(outputPowerMw, POWER_FLOOR_MW)));
+
+    const outputLossDb =
+      role === 'sink' || unpowered
+        ? 0
+        : insertionLossDb + exitCouplingLossDb;
+
+    const refEndPowerMw = role === 'sink' ? inputPowerMw : effectiveOutputPowerMw;
+    const cumulativeLossDb =
+      unpowered || sourceRefMw <= POWER_FLOOR_MW
+        ? 0
+        : Math.max(0, 10 * Math.log10(sourceRefMw / Math.max(refEndPowerMw, POWER_FLOOR_MW)));
+
+    let outputMechanism = 'Direct';
+    if (role === 'sink') {
+      outputMechanism = 'Terminated';
+    } else if (role === 'source') {
+      outputMechanism = outMechs[0] ?? 'Emitted';
+    } else if (outMechs.length > 0 && insertionLossDb > 0.005) {
+      outputMechanism = `IL + ${outMechs[0]}`;
+    } else if (outMechs.length > 0) {
+      outputMechanism = outMechs[0];
+    } else if (pType === 'polarizer') {
+      outputMechanism = 'Malus + IL';
+    } else if (pType === 'thin-lens' || pType === 'fiber-port') {
+      outputMechanism = isIdeal ? 'Ideal AR' : 'AR Coating';
+    } else if (pType === 'opa-array') {
+      outputMechanism = isIdeal ? 'Ideal OPA' : 'On-Chip OPA';
+    } else if (pType === 'waveguide' || pType === 'eo-phase-shifter' || pType === 'phase-shifter') {
+      outputMechanism = isIdeal ? 'Ideal WG' : 'Propagation';
+    } else if (
+      pType === 'beamsplitter' ||
+      pType === 'fiber-coupler' ||
+      pType === 'mmi-splitter' ||
+      pType === 'y-junction'
+    ) {
+      outputMechanism = isIdeal ? 'Ideal Split' : 'Excess Loss';
+    } else if (pType === 'isolator') {
+      outputMechanism = isIdeal ? 'Ideal Iso' : 'Insertion';
+    } else if (insertionLossDb <= 0.005) {
+      outputMechanism = 'Pass-Thru';
+    }
+
+    const inputMechanism =
+      role === 'source'
+        ? 'Source'
+        : inMechs[0] ?? (inConns.length > 0 ? 'Free-Space' : 'Unconnected');
+
+    nodeLossMetrics[node.id] = {
+      nodeId: node.id,
+      role,
+      inputPowerMw,
+      inputPowerDbm: mwToDbmSafe(inputPowerMw),
+      inputLossDb,
+      outputPowerMw: effectiveOutputPowerMw,
+      outputPowerDbm: mwToDbmSafe(effectiveOutputPowerMw),
+      outputLossDb,
+      insertionLossDb,
+      exitCouplingLossDb,
+      cumulativeLossDb,
+      unpowered,
+      inputMechanism,
+      outputMechanism,
     };
   }
 
@@ -1174,6 +1400,7 @@ export function solveOpticalCircuit(
     wavelengthNm,
     spatialMode,
     nodePowerMw,
+    nodeLossMetrics,
     nodeStokes,
     connectionPowerMw,
     connectionPhaseRad,

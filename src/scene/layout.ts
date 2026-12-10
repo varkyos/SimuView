@@ -95,48 +95,56 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   // Shared input path & stage labels (always visible)
   {
     id: 'label-laser',
+    nodeId: 'laser',
     text: '1550 nm Laser',
     partNumber: 'S1FC1550',
     position: [POSITIONS.laser, 11.6, 0],
   },
   {
     id: 'label-collimator',
+    nodeId: 'collimator',
     text: 'Collimator Lens',
     partNumber: 'LA1131-C / LMR1',
     position: [POSITIONS.collimator, 11.2, 0],
   },
   {
     id: 'label-polarizer',
+    nodeId: 'polarizer',
     text: 'Polarizer',
     partNumber: 'LPNIR050 / LCRM1',
     position: [POSITIONS.polarizer, 11.2, 0],
   },
   {
     id: 'label-input-fiberport',
+    nodeId: 'input-fiberport',
     text: 'Thorlabs FiberPort',
     partNumber: 'PAF2-7C',
     position: [POSITIONS.inputFiberPort, 11.1, 0],
   },
   {
     id: 'label-input-fiber',
+    nodeId: 'input-clamp',
     text: 'Thorlabs UHNA3 Fiber',
     partNumber: 'UHNA3',
     position: [-7.5, 9.5, 1.0],
   },
   {
     id: 'label-input-fiber-clamp',
+    nodeId: 'input-clamp',
     text: 'Fiber Clamp',
     partNumber: 'T711-250',
     position: [POSITIONS.inputFiberClamp.x, 9.9, POSITIONS.inputFiberClamp.z + 1.0],
   },
   {
     id: 'label-chip-clamp',
+    nodeId: 'opa-chip',
     text: 'Chip Clamp',
     partNumber: 'AMA010',
     position: [POSITIONS.chipCenter, 8.8, -2.0],
   },
   {
     id: 'label-chip-stage',
+    nodeId: 'opa-chip',
     text: 'Chip Translation Stage',
     partNumber: 'PT3',
     position: [POSITIONS.chipCenter, 4.3, 3.8],
@@ -145,24 +153,28 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   // PIC-OPA mode labels
   {
     id: 'label-opa-array',
+    nodeId: 'opa-chip',
     text: 'PIC-OPA Waveguide Array',
     position: [POSITIONS.chipCenter, 10.3, 0],
     modes: ['opa'],
   },
   {
     id: 'label-opa-shifters',
+    nodeId: 'opa-chip',
     text: 'TiN Phase Shifters',
     position: [0.3, 9.1, 1.5],
     modes: ['opa'],
   },
   {
     id: 'label-opa-facet',
+    nodeId: 'opa-chip',
     text: 'Parallel Emitting Facet',
     position: [2.1, 8.9, -1.6],
     modes: ['opa'],
   },
   {
     id: 'label-opa-screen',
+    nodeId: 'opa-screen',
     text: 'Far-Field Projection Screen',
     partNumber: 'VRC4 / CF125',
     position: [POSITIONS.opaScreenX, 13.8, 0],
@@ -172,12 +184,14 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   // Tabletop Photodetector mode labels
   {
     id: 'label-waveguide',
+    nodeId: 'wg-chip',
     text: 'Waveguide Chip',
     position: [POSITIONS.chipCenter, 10.3, 0],
     modes: ['photodetector'],
   },
   {
     id: 'label-output-fiber-clamp',
+    nodeId: 'output-clamp',
     text: 'Fiber Clamp',
     partNumber: 'T711-250',
     position: [POSITIONS.outputFiberClamp.x, 9.9, POSITIONS.outputFiberClamp.z + 1.0],
@@ -185,6 +199,7 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   },
   {
     id: 'label-output-fiber',
+    nodeId: 'output-clamp',
     text: 'Thorlabs UHNA3 Fiber',
     partNumber: 'UHNA3',
     position: [7.5, 9.5, 1.0],
@@ -192,6 +207,7 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   },
   {
     id: 'label-output-fiberport',
+    nodeId: 'output-fiberport',
     text: 'Thorlabs FiberPort',
     partNumber: 'PAF2-7C',
     position: [POSITIONS.outputFiberPort, 11.1, 0],
@@ -199,6 +215,7 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   },
   {
     id: 'label-detector-fiber',
+    nodeId: 'photodetector',
     text: 'Detector Patch Fiber',
     partNumber: 'SMF-28 / FC',
     position: [13.8, 6.4, 1.2],
@@ -206,6 +223,7 @@ export const COMPONENT_LABELS: ComponentLabelInfo[] = [
   },
   {
     id: 'label-photodetector',
+    nodeId: 'photodetector',
     text: 'Tabletop Photodetector',
     partNumber: 'PM400 / InGaAs',
     position: [20.5, 7.2, 1.4],

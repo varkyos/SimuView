@@ -155,8 +155,11 @@ function createFarFieldTextureSurface(): FarFieldTextureSurface {
       );
 
       const tfln = opa.tfln;
+      const pat2dSig = tfln?.fdtdElementPattern2D
+        ? `${tfln.fdtdElementPattern2D.azCount}x${tfln.fdtdElementPattern2D.elCount}:${(tfln.fdtdElementPattern2D.data[0] ?? 0).toFixed(3)}:${(tfln.fdtdElementPattern2D.data[Math.floor(tfln.fdtdElementPattern2D.data.length / 2)] ?? 0).toFixed(3)}`
+        : 'none';
       const tflnKey = tfln
-        ? `|TFLN|${tfln.emitterWidthUm.toFixed(2)}|${tfln.fdtdElementLabel ?? 'analytic'}|${tfln.rmsPhaseErrorRad.toFixed(4)}|${tfln.strehlRatio.toFixed(4)}|${tfln.totalChipInsertionLossDb.toFixed(3)}|${tfln.channels.map((c) => `${c.enabled ? 1 : 0}:${c.actualPhaseRad.toFixed(3)}:${c.amplitude.toFixed(3)}`).join(',')}`
+        ? `|TFLN|${tfln.emitterWidthUm.toFixed(2)}|${tfln.fdtdElementLabel ?? 'analytic'}|${pat2dSig}|${(tfln.fdtdInsertionLossDb ?? 0).toFixed(2)}|${tfln.rmsPhaseErrorRad.toFixed(4)}|${tfln.strehlRatio.toFixed(4)}|${tfln.totalChipInsertionLossDb.toFixed(3)}|${tfln.channels.map((c) => `${c.enabled ? 1 : 0}:${c.actualPhaseRad.toFixed(3)}:${c.amplitude.toFixed(3)}`).join(',')}`
         : '';
 
       const key = `${countZ}|${countY}|${pitchUm.toFixed(3)}|${wavelengthUm.toFixed(4)}|${phaseStepZ.toFixed(4)}|${phaseStepY.toFixed(4)}|${is2D ? 1 : 0}|${powerNorm.toFixed(3)}|${wavelengthShift.toFixed(3)}${tflnKey}`;

@@ -67,7 +67,17 @@ export interface TflnOpaConfig {
   fdeNEffHybridEoOverride?: number;
   /** Optional FDTD-extracted NTFF normalized power pattern |E_elem(theta)|^2 over -60..+60 deg (121 pts). */
   fdtdElementPattern121?: number[];
-  /** Descriptive label of which Maxwell FDTD structure generated fdtdElementPattern121. */
+  /** Optional 3D FDTD full 2D angular NTFF element pattern |E_elem(theta_AZ, theta_EL)|^2 over [-50,+50] x [-40,+40] deg. */
+  fdtdElementPattern2D?: {
+    azCount: number;
+    elCount: number;
+    azSpanDeg: number;
+    elSpanDeg: number;
+    data: number[];
+  };
+  /** Optional FDTD-extracted emitter facet / coupler insertion loss (dB). */
+  fdtdInsertionLossDb?: number;
+  /** Descriptive label of which Maxwell FDTD structure generated fdtdElementPattern121 / 2D. */
   fdtdElementLabel?: string;
 }
 
@@ -119,6 +129,15 @@ export interface TflnOpaSolution {
   sidelobeSuppressionDb: number;
   /** Active FDTD NTFF element power table (-60..+60 deg, 121 samples) if pushed from Physics Lab */
   fdtdElementPattern121?: number[];
+  /** Active 3D FDTD full 2D angular NTFF element pattern if pushed from Physics Lab */
+  fdtdElementPattern2D?: {
+    azCount: number;
+    elCount: number;
+    azSpanDeg: number;
+    elSpanDeg: number;
+    data: number[];
+  };
+  fdtdInsertionLossDb?: number;
   fdtdElementLabel?: string;
 }
 
@@ -207,6 +226,8 @@ export interface SimuViewState {
 
 export interface ComponentLabelInfo {
   id: string;
+  /** Associated circuit node ID used to bind live input/output loss telemetry on hover. */
+  nodeId?: string;
   text: string;
   partNumber?: string;
   position: [number, number, number];

@@ -817,6 +817,7 @@ export function compileCircuitToScene(
   // -------------------------------------------------------------------------
   const labels: ComponentLabelInfo[] = compiledNodes.map((compiled) => ({
     id: `label-${compiled.node.id}`,
+    nodeId: compiled.node.id,
     text: compiled.node.label?.trim() || compiled.item.shortName,
     partNumber: compiled.item.partNumber,
     position: computeLabelPosition(compiled, opticalAxisY),
