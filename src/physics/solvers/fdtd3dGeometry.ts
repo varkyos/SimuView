@@ -276,8 +276,7 @@ function sampleStructureIndex3D(
       return nSiO2;
     }
 
-    case 'surface-grating-emitter':
-    case 'grating-coupler': {
+    case 'surface-grating-emitter': {
       // Upward (+Y) surface grating: Si handle -> BOX SiO2 -> etched Si3N4 grating -> top SiO2 -> Air (+Y)
       if (yUm < -1.05) return nSi;
       if (yUm > 0.58) return nAir; // Overhead free space toward imaging canopy
@@ -349,38 +348,6 @@ function sampleStructureIndex3D(
       return nSiO2;
     }
 
-    case 'mmi-1x2-fdtd': {
-      const mmiStart = xLenUm * 0.30;
-      const mmiEnd = xLenUm * 0.68;
-      if (Math.abs(yUm) <= hCore * 0.5) {
-        if (xUm < mmiStart && Math.abs(zUm) <= 0.45) return nSi3N4;
-        if (xUm >= mmiStart && xUm <= mmiEnd && Math.abs(zUm) <= 1.65) return nSi3N4;
-        if (xUm > mmiEnd && (Math.abs(zUm - 0.85) <= 0.45 || Math.abs(zUm + 0.85) <= 0.45)) {
-          return nSi3N4;
-        }
-      }
-      return nSiO2;
-    }
-
-    case 'tin-heater-phase-shifter': {
-      // Straight LPCVD Si3N4 strip waveguide under SiO2 cladding with overhead TiN thermo-optic heater
-      if (yUm < -1.15) return nSi;
-      if (yUm > 1.35) return nAir;
-      const hw = Math.max(0.35, config.emitterWidthUm * 0.5);
-      if (Math.abs(yUm) <= hCore * 0.5 && Math.abs(zUm) <= hw) return nSi3N4;
-      return nSiO2;
-    }
-
-    case 'au-gsg-eo-modulator': {
-      // Heterogeneous TFLN slab + Si3N4 strip flanked by dispersive Gold (Au) coplanar GSG electrodes
-      if (yUm < -1.15) return nSi;
-      if (yUm > 1.25) return nAir;
-      const hw = Math.max(0.35, config.emitterWidthUm * 0.5);
-      if (yUm >= -0.45 && yUm <= -0.15) return nTflnE;
-      if (yUm >= -0.15 && yUm <= 0.15 && Math.abs(zUm) <= hw) return nSi3N4;
-      return nSiO2;
-    }
-
     case 'nano-antenna-emitter':
     default: {
       // Heterogeneous TFLN slab + Si3N4 strip tapering to broad-acceptance emitter at cleaved facet
@@ -424,7 +391,7 @@ function sampleMetalId3D(
   const wgTopY =
     config.structure === 'bilevel-endfire-facet'
       ? 0.45
-      : config.structure === 'surface-grating-emitter' || config.structure === 'grating-coupler'
+      : config.structure === 'surface-grating-emitter'
         ? 0.07
         : 0.15;
 
@@ -712,8 +679,7 @@ export function buildFdtd3dGeometry(
   const refMonX = pml + 3;
   const inMonX = Math.min(nx - pml - 10, srcX + 5);
   const facetX = Math.floor(nx * 0.56);
-  const isUpwardRadiator =
-    config.structure === 'surface-grating-emitter' || config.structure === 'grating-coupler';
+  const isUpwardRadiator = config.structure === 'surface-grating-emitter';
   const outMonX =
     config.structure === 'nano-antenna-emitter' ||
     config.structure === 'bilevel-endfire-facet' ||
@@ -751,7 +717,7 @@ export function buildFdtd3dGeometry(
     const fdeKind =
       config.structure === 'vertical-interlayer-coupler'
         ? 'sin-buried-strip'
-        : config.structure === 'nano-antenna-emitter' || config.structure === 'au-gsg-eo-modulator'
+        : config.structure === 'nano-antenna-emitter'
           ? 'tfln-hybrid-eo'
           : 'sin-upper-strip';
     const fdeCfg = {
@@ -773,7 +739,7 @@ export function buildFdtd3dGeometry(
           ? 0.30 // drive upper exposed waveguide
           : config.structure === 'vertical-interlayer-coupler'
             ? -0.33 // drive buried lower waveguide
-            : config.structure === 'surface-grating-emitter' || config.structure === 'grating-coupler'
+            : config.structure === 'surface-grating-emitter'
               ? -0.09
               : 0.0;
       const coreCenterZUm = config.structure === 'edge-coupler' ? config.offsetYUm : 0.0;

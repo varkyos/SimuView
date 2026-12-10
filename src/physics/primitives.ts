@@ -6,7 +6,7 @@ export type SpatialModeType = 'TEM00' | 'HG10' | 'HG01' | 'HG11' | 'LG01';
 
 export type OpticalGlassType = 'N-BK7' | 'FusedSilica' | 'Si' | 'SiN' | 'Air';
 
-export type FiberPresetType = 'uhna3' | 'smf28' | 'pm1550' | 'custom';
+export type FiberPresetType = 'uhna3' | 'smf28' | 'pm1550';
 
 export type FiberConnectorType = 'fc-apc' | 'fc-pc' | 'bare-cleaved';
 

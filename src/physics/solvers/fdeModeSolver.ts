@@ -25,7 +25,6 @@ export type CrossSectionKind =
   | 'sin-upper-strip'
   | 'sin-buried-strip'
   | 'bilevel-crosstalk'
-  | 'soi-strip'
   | 'custom-fiber'
   | 'custom-waveguide';
 
@@ -211,23 +210,6 @@ export function createDefaultFdeConfig(
         crosstalkSepUm: 0.95,
         crosstalkLengthUm: 220,
         fiberPreset: 'uhna3',
-        fiberDxUm: 0,
-        fiberDyUm: 0,
-        fiberGapZUm: 0,
-        indexMatchGel: false,
-      };
-    case 'soi-strip':
-      return {
-        kind,
-        wavelengthNm: 1550,
-        coreWidthUm: 0.45,
-        coreHeightUm: 0.22,
-        tflnThicknessUm: 0.3,
-        electrodeGapUm: 6.5,
-        eoLengthMm: 3.6,
-        crosstalkSepUm: 0.8,
-        crosstalkLengthUm: 220,
-        fiberPreset: 'lensed',
         fiberDxUm: 0,
         fiberDyUm: 0,
         fiberGapZUm: 0,
@@ -597,7 +579,7 @@ function buildCrossSectionGrid(
       color: '#38bdf8',
     });
   } else {
-    const nCore = config.kind === 'soi-strip' ? nSi : nSi3N4;
+    const nCore = nSi3N4;
     for (let j = 0; j < ny; j += 1) {
       const y = yMinUm + j * dyUm;
       for (let i = 0; i < nx; i += 1) {
@@ -611,7 +593,7 @@ function buildCrossSectionGrid(
     }
     nMax = nCore;
     regions.push({
-      label: config.kind === 'soi-strip' ? 'Si Strip Core' : 'Si₃N₄ Core',
+      label: 'Si₃N₄ Core',
       x0Um: -w * 0.5,
       x1Um: w * 0.5,
       y0Um: -h * 0.5,

@@ -18,10 +18,6 @@ const PART_OVERRIDES: Record<string, Partial<CatalogPhysicsPreset>> = {
     primitiveType: 'laser-source',
     defaults: { ...DEFAULT_LASER_PHYSICS, powerMw: 15, wavelengthNm: 1550, linewidthMhz: 0.05 },
   },
-  HNL050L: {
-    primitiveType: 'laser-source',
-    defaults: { ...DEFAULT_LASER_PHYSICS, powerMw: 5, wavelengthNm: 632.8 },
-  },
   // Lenses
   'LA1131-C': {
     primitiveType: 'thin-lens',
@@ -30,10 +26,6 @@ const PART_OVERRIDES: Record<string, Partial<CatalogPhysicsPreset>> = {
   'LA1509-C': {
     primitiveType: 'thin-lens',
     defaults: { focalLengthMm: 100, glass: 'N-BK7', apertureMm: 22.8, arCoatingReflectivity: 0.0025 },
-  },
-  'LA1951-C': {
-    primitiveType: 'thin-lens',
-    defaults: { focalLengthMm: 25.4, glass: 'N-BK7', apertureMm: 22.8, arCoatingReflectivity: 0.0025 },
   },
   'AC254-050-C': {
     primitiveType: 'thin-lens',
@@ -44,23 +36,11 @@ const PART_OVERRIDES: Record<string, Partial<CatalogPhysicsPreset>> = {
     primitiveType: 'beamsplitter',
     defaults: { splitRatio: 0.5, insertionLossDb: 0.15, isPolarizing: false, portPhaseRad: Math.PI / 2 },
   },
-  BS013: {
-    primitiveType: 'beamsplitter',
-    defaults: { splitRatio: 0.5, insertionLossDb: 0.15, isPolarizing: false, portPhaseRad: Math.PI / 2 },
-  },
   PBS254: {
     primitiveType: 'beamsplitter',
     defaults: { splitRatio: 0.5, insertionLossDb: 0.25, isPolarizing: true, portPhaseRad: Math.PI / 2 },
   },
-  // Waveplates & Isolators
-  'WPH05M-1550': {
-    primitiveType: 'waveplate',
-    defaults: { retardanceDeg: 180, fastAxisDeg: 0, insertionLossDb: 0.1 },
-  },
-  'WPQ05M-1550': {
-    primitiveType: 'waveplate',
-    defaults: { retardanceDeg: 90, fastAxisDeg: 0, insertionLossDb: 0.1 },
-  },
+  // Isolators
   'IO-4-1550-VLP': {
     primitiveType: 'isolator',
     defaults: { isolationDb: 38, insertionLossDb: 0.6 },
@@ -78,14 +58,6 @@ const PART_OVERRIDES: Record<string, Partial<CatalogPhysicsPreset>> = {
   'PIC-WG-STRAIGHT': {
     primitiveType: 'waveguide',
     defaults: { lengthMm: 10, nEff: 1.62, nGroup: 1.95, lossDbPerCm: 0.3, widthUm: 3.5, phaseShiftRad: 0, pathDiffUm: 0 },
-  },
-  'PIC-MZI-2X2': {
-    primitiveType: 'waveguide',
-    defaults: { lengthMm: 12, nEff: 1.62, nGroup: 1.95, lossDbPerCm: 0.35, widthUm: 3.5, phaseShiftRad: 0, pathDiffUm: 120 },
-  },
-  'PIC-MRR-ADD-DROP': {
-    primitiveType: 'waveguide',
-    defaults: { lengthMm: 10, nEff: 2.4, nGroup: 4.1, lossDbPerCm: 1.2, widthUm: 3.5, phaseShiftRad: 0, pathDiffUm: 180, couplingKappa: 0.25 },
   },
   'PIC-OPA-1D': {
     primitiveType: 'opa-array',

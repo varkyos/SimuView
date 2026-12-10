@@ -227,7 +227,7 @@ function pickDefaultTargetId(
   tab: PhysicsLabTab,
   fdtdStruct: FdtdLabStructure,
 ): string {
-  if (tab === 'fdtd' && (fdtdStruct === 'edge-coupler' || fdtdStruct === 'grating-coupler')) {
+  if (tab === 'fdtd' && fdtdStruct === 'edge-coupler') {
     const fiberTarget = pickBestFiberConnectionTargetId(circuit);
     if (fiberTarget) return fiberTarget;
   }
@@ -291,14 +291,10 @@ const FDTD_STRUCTURE_OPTIONS: Array<{ value: FdtdLabStructure; label: string; gr
   { value: 'bilevel-endfire-facet', label: 'End-Fire (+X) Bi-Level Cleaved Facet', group: '3D Photonic Structures' },
   { value: 'surface-grating-emitter', label: 'Upward Surface-Grating (+Y) Emitter', group: '3D Photonic Structures' },
   { value: 'vertical-interlayer-coupler', label: '3D Vertical Interlayer Coupler / Taper', group: '3D Photonic Structures' },
-  { value: 'tin-heater-phase-shifter', label: 'TiN Thermo-Optic Phase Shifter (ADE)', group: 'Dispersive Metal & EO' },
-  { value: 'au-gsg-eo-modulator', label: 'TFLN Au GSG Coplanar Modulator (ADE)', group: 'Dispersive Metal & EO' },
   { value: 'fresnel-slab-benchmark', label: 'Fresnel Slab Benchmark (Analytical Validation)', group: 'Benchmarks' },
   { value: 'nano-antenna-emitter', label: '1.2 µm Nano-Antenna Emitter', group: 'Standard Emitters & PICs' },
   { value: 'emitter-unit-cell-3x', label: '3× Unit Cell Mutual Coupling (2.0 µm)', group: 'Standard Emitters & PICs' },
-  { value: 'grating-coupler', label: 'Short Etched Grating Coupler', group: 'Standard Emitters & PICs' },
   { value: 'edge-coupler', label: 'Fiber-to-Chip Edge Coupler', group: 'Standard Emitters & PICs' },
-  { value: 'mmi-1x2-fdtd', label: '1×2 MMI Splitter (FDTD)', group: 'Standard Emitters & PICs' },
 ];
 
 function mapNodeToLabConfig(
@@ -650,7 +646,7 @@ export function PhysicsLabWorkspace({
   const activeFreqCount = isBroadbandPulse ? (fdtdConfig.broadbandFreqCount ?? 13) : 1;
   const clampedFreqBin = Math.max(0, Math.min(Math.max(0, activeFreqCount - 1), selectedFreqBin));
   const dftMonitorCount =
-    fdtdConfig.structure === 'surface-grating-emitter' || fdtdConfig.structure === 'grating-coupler'
+    fdtdConfig.structure === 'surface-grating-emitter'
       ? 4
       : 3;
 
@@ -835,7 +831,7 @@ export function PhysicsLabWorkspace({
     if (userPinnedTargetRef.current) return;
     if (
       activeTab === 'fdtd' &&
-      (fdtdConfig.structure === 'edge-coupler' || fdtdConfig.structure === 'grating-coupler')
+      fdtdConfig.structure === 'edge-coupler'
     ) {
       const fiberTarget = pickBestFiberConnectionTargetId(activeCircuit);
       if (fiberTarget) {
@@ -1954,7 +1950,6 @@ export function PhysicsLabWorkspace({
           ctx.stroke();
 
           const isUpward =
-            solver.getConfig().structure === 'grating-coupler' ||
             solver.getConfig().structure === 'surface-grating-emitter';
           ctx.strokeStyle = 'rgba(56,189,248,0.85)';
           ctx.lineWidth = 1.8;
@@ -2619,22 +2614,16 @@ export function PhysicsLabWorkspace({
       'bilevel-endfire-facet': `${engineTag} Bi-Level Facet (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
       'surface-grating-emitter': `${engineTag} Surface Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
       'vertical-interlayer-coupler': `${engineTag} 3D Vertical Coupler`,
-      'tin-heater-phase-shifter': `${engineTag} TiN Heater Shifter`,
-      'au-gsg-eo-modulator': `${engineTag} TFLN Au GSG Modulator`,
       'fresnel-slab-benchmark': `${engineTag} Fresnel Slab`,
       'nano-antenna-emitter': `${engineTag} Nano-Antenna (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
       'emitter-unit-cell-3x': `${engineTag} 3× Unit Cell (${fdtdConfig.pitchUm.toFixed(2)} µm pitch)`,
-      'grating-coupler': `${engineTag} Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
       'edge-coupler': `${engineTag} Edge Coupler (gap=${fdtdConfig.gapZUm.toFixed(1)} µm)`,
-      'mmi-1x2-fdtd': `${engineTag} 1×2 MMI`,
     };
 
     const solvedIlDb = Number(
       Math.max(0.05, Math.min(8.0, -10 * Math.log10(Math.max(0.05, fdtdNtff.transmissionFrac)))).toFixed(2),
     );
-    const isUpwardGrating =
-      fdtdConfig.structure === 'surface-grating-emitter' ||
-      fdtdConfig.structure === 'grating-coupler';
+    const isUpwardGrating = fdtdConfig.structure === 'surface-grating-emitter';
 
     const fdtdElementPattern2D = fdtdNtff.ntff2D
       ? {
@@ -3280,7 +3269,6 @@ export function PhysicsLabWorkspace({
                     ['sin-upper-strip', 'Upper 1.0µm Si₃N₄'],
                     ['sin-buried-strip', 'Buried 0.5µm Si₃N₄'],
                     ['bilevel-crosstalk', 'Bi-Level Crosstalk'],
-                    ['soi-strip', 'SOI 220×450nm'],
                     ['custom-fiber', 'Custom Fiber'],
                     ['custom-waveguide', 'Custom Waveguide'],
                   ] as Array<[CrossSectionKind, string]>
@@ -4301,15 +4289,9 @@ export function PhysicsLabWorkspace({
                     setFdtdConfig((prev) => ({
                       ...next,
                       wavelengthNm: prev.wavelengthNm,
-                      sourceMode:
-                        st === 'tin-heater-phase-shifter' || st === 'au-gsg-eo-modulator'
-                          ? 'broadband-pulse'
-                          : prev.sourceMode ?? 'cw',
+                      sourceMode: prev.sourceMode ?? 'cw',
                       broadbandFreqCount: prev.broadbandFreqCount ?? 13,
                     }));
-                    if (st === 'tin-heater-phase-shifter' || st === 'au-gsg-eo-modulator') {
-                      setFdtdNtffView('spectrum');
-                    }
                   }}
                 >
                   {FDTD_STRUCTURE_OPTIONS.map((opt) => (
@@ -4319,26 +4301,6 @@ export function PhysicsLabWorkspace({
                   ))}
                 </select>
               </label>
-
-              <button
-                type="button"
-                className={`plab-chip-btn${
-                  fdtdConfig.structure === 'fresnel-slab-benchmark' ? ' is-active' : ''
-                }`}
-                data-testid="fdtd-fresnel-preset-btn"
-                onClick={() => {
-                  setFdtdConfig({
-                    ...createDefaultFdtdLabConfig('fresnel-slab-benchmark'),
-                    wavelengthNm: fdtdConfig.wavelengthNm,
-                    sourceMode: fdtdConfig.sourceMode ?? 'cw',
-                    broadbandFreqCount: fdtdConfig.broadbandFreqCount ?? 13,
-                  });
-                  flashNotice('Loaded Fresnel Slab Benchmark (Air → Sellmeier Si₃N₄)');
-                }}
-              >
-                <FlaskConical size={12} />
-                <span>Fresnel Slab Benchmark</span>
-              </button>
 
               <div className="plab-sellmeier-strip hud-mono">
                 <span>Si₃N₄ {sellmeierAtLambda.nSi3N4.toFixed(4)}</span>
@@ -4762,8 +4724,7 @@ export function PhysicsLabWorkspace({
                   />
                 </label>
               )}
-              {(fdtdConfig.structure === 'grating-coupler' ||
-                fdtdConfig.structure === 'surface-grating-emitter') && (
+              {fdtdConfig.structure === 'surface-grating-emitter' && (
                 <label className="plab-slider-row">
                   <span>Grating Period Λ</span>
                   <span className="hud-mono">{fdtdConfig.gratingPeriodUm.toFixed(2)} µm</span>

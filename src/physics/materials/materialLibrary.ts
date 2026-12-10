@@ -80,9 +80,6 @@ export interface ChipMaterialStack {
 
 export type ChipStackPresetId =
   | 'sin-tfln-hybrid'
-  | 'soi-220'
-  | 'sin-passive'
-  | 'tfln-monolithic'
   | 'custom';
 
 /**
@@ -334,48 +331,6 @@ export const CHIP_STACK_PRESETS: Record<
       core: { materialId: 'sin-lpcvd', thicknessUm: 0.3 },
       eoFilm: { materialId: 'tfln-congruent', crystalCut: 'x-cut', opticAxisDeg: 90, thicknessUm: 0.3 },
       topCladding: { materialId: 'sio2-thermal', thicknessUm: 1.0 },
-      electrode: 'au',
-      polarization: 'TE',
-    },
-  },
-  'soi-220': {
-    label: 'SOI 220 nm Silicon Photonics',
-    description: '220 nm crystalline Si core on 2 µm SiO₂ BOX with TiN thermo-optic phase shifters',
-    stack: {
-      presetId: 'soi-220',
-      substrate: { materialId: 'si-crystalline', thicknessUm: 500 },
-      box: { materialId: 'sio2-thermal', thicknessUm: 2.0 },
-      core: { materialId: 'si-crystalline', thicknessUm: 0.22 },
-      eoFilm: { materialId: 'sio2-thermal', thicknessUm: 0.0 },
-      topCladding: { materialId: 'sio2-thermal', thicknessUm: 1.0 },
-      electrode: 'tin',
-      polarization: 'TE',
-    },
-  },
-  'sin-passive': {
-    label: 'Si₃N₄ Passive Low-Loss (300 nm)',
-    description: 'Ultra-low-loss 300 nm LPCVD Si₃N₄ in SiO₂ cladding with TiN heaters',
-    stack: {
-      presetId: 'sin-passive',
-      substrate: { materialId: 'si-crystalline', thicknessUm: 500 },
-      box: { materialId: 'sio2-thermal', thicknessUm: 3.0 },
-      core: { materialId: 'sin-lpcvd', thicknessUm: 0.3 },
-      eoFilm: { materialId: 'sio2-thermal', thicknessUm: 0.0 },
-      topCladding: { materialId: 'sio2-thermal', thicknessUm: 1.5 },
-      electrode: 'tin',
-      polarization: 'TE',
-    },
-  },
-  'tfln-monolithic': {
-    label: 'Monolithic Etched TFLN (X-cut)',
-    description: 'Direct-etched X-cut LiNbO₃ ridge waveguide on SiO₂ BOX with Au electrodes',
-    stack: {
-      presetId: 'tfln-monolithic',
-      substrate: { materialId: 'si-crystalline', thicknessUm: 500 },
-      box: { materialId: 'sio2-thermal', thicknessUm: 2.0 },
-      core: { materialId: 'tfln-congruent', crystalCut: 'x-cut', opticAxisDeg: 90, thicknessUm: 0.4 },
-      eoFilm: { materialId: 'tfln-congruent', crystalCut: 'x-cut', opticAxisDeg: 90, thicknessUm: 0.2 },
-      topCladding: { materialId: 'air', thicknessUm: 0 },
       electrode: 'au',
       polarization: 'TE',
     },

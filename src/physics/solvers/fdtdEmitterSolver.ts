@@ -34,15 +34,11 @@ import { sellmeierMaterials, type CrossSectionRoiUm } from './fdeModeSolver';
 export type FdtdLabStructure =
   | 'nano-antenna-emitter'
   | 'emitter-unit-cell-3x'
-  | 'grating-coupler'
   | 'edge-coupler'
-  | 'mmi-1x2-fdtd'
   | 'bilevel-endfire-facet'
   | 'surface-grating-emitter'
   | 'vertical-interlayer-coupler'
-  | 'fresnel-slab-benchmark'
-  | 'tin-heater-phase-shifter'
-  | 'au-gsg-eo-modulator';
+  | 'fresnel-slab-benchmark';
 
 export type FdtdSourceMode = 'cw' | 'broadband-pulse';
 
@@ -186,31 +182,17 @@ export interface FdtdNtffResult {
 }
 
 export function resolveEffectiveMetalMode(config: FdtdLabConfig): DispersiveMetalKind {
-  if (config.metalMode) return config.metalMode;
-  if (config.structure === 'tin-heater-phase-shifter') return 'tin-heater';
-  if (config.structure === 'au-gsg-eo-modulator') return 'au-electrodes';
-  return 'none';
+  return config.metalMode ?? 'none';
 }
 
 export function createDefaultFdtdLabConfig(
   structure: FdtdLabStructure = 'nano-antenna-emitter',
 ): FdtdLabConfig {
   const sell = sellmeierMaterials(1550);
-  const defaultMetal: DispersiveMetalKind =
-    structure === 'tin-heater-phase-shifter'
-      ? 'tin-heater'
-      : structure === 'au-gsg-eo-modulator'
-        ? 'au-electrodes'
-        : 'none';
   return {
     structure,
     wavelengthNm: 1550,
-    emitterWidthUm:
-      structure === 'bilevel-endfire-facet' ||
-      structure === 'tin-heater-phase-shifter' ||
-      structure === 'au-gsg-eo-modulator'
-        ? 1.0
-        : 1.2,
+    emitterWidthUm: structure === 'bilevel-endfire-facet' ? 1.0 : 1.2,
     pitchUm: 2.0,
     gratingPeriodUm: 0.92,
     gapZUm: 1.5,
@@ -221,13 +203,8 @@ export function createDefaultFdtdLabConfig(
     broadbandMinNm: 1520,
     broadbandMaxNm: 1580,
     broadbandFreqCount: 13,
-    metalMode: defaultMetal,
-    metalCladGapUm:
-      structure === 'tin-heater-phase-shifter'
-        ? 0.35
-        : structure === 'au-gsg-eo-modulator'
-          ? 0.65
-          : 0.45,
+    metalMode: 'none',
+    metalCladGapUm: 0.45,
   };
 }
 
@@ -460,31 +437,6 @@ export class CalibratedFdtdSolver {
           }
         }
       }
-    } else if (config.structure === 'tin-heater-phase-shifter') {
-      // Side cross-section: Si3N4 waveguide (300 nm) with overhead sputtered TiN heater strip
-      const hCore = Math.max(2, Math.round(0.30 / dxUm));
-      const yWgTop = cy - Math.floor(hCore / 2);
-      const yWgBot = yWgTop + hCore;
-      // Si substrate far below
-      const siTopY = Math.min(ny - 1, cy + Math.round(2.1 / dxUm));
-      for (let y = siTopY; y < ny; y += 1) {
-        for (let x = 0; x < nx; x += 1) this.nMap[y * nx + x] = sell.nSi;
-      }
-      // Continuous Si3N4 waveguide core
-      for (let x = 0; x < nx; x += 1) {
-        for (let y = yWgTop; y <= yWgBot; y += 1) {
-          if (y >= 0 && y < ny) this.nMap[y * nx + x] = nCore;
-        }
-      }
-    } else if (config.structure === 'au-gsg-eo-modulator') {
-      // Top-down planar cross-section: Si3N4-loaded TFLN waveguide flanked by coplanar Au GSG electrodes
-      const halfWg = Math.max(2, Math.round((config.emitterWidthUm * 0.5) / dxUm));
-      const nHybrid = 0.5 * (sell.nSi3N4 + sell.nTflnE);
-      for (let x = 0; x < nx; x += 1) {
-        for (let y = cy - halfWg; y <= cy + halfWg; y += 1) {
-          if (y >= 0 && y < ny) this.nMap[y * nx + x] = nHybrid;
-        }
-      }
     } else if (config.structure === 'bilevel-endfire-facet') {
       const facetX = Math.floor(nx * 0.52);
       const yUpper = cy - Math.round(0.35 / dxUm);
@@ -567,7 +519,7 @@ export class CalibratedFdtdSolver {
           }
         }
       }
-    } else if (config.structure === 'grating-coupler' || config.structure === 'surface-grating-emitter') {
+    } else if (config.structure === 'surface-grating-emitter') {
       const wgY = Math.floor(ny * 0.62);
       const wgH = Math.max(3, Math.round(0.32 / dxUm));
       for (let y = 0; y < wgY - wgH - 4; y += 1) {
@@ -611,28 +563,6 @@ export class CalibratedFdtdSolver {
           if (y >= 0 && y < ny) this.nMap[y * nx + x] = nCore;
         }
       }
-    } else if (config.structure === 'mmi-1x2-fdtd') {
-      const mmiStart = Math.floor(nx * 0.3);
-      const mmiEnd = Math.floor(nx * 0.68);
-      const mmiHalf = Math.max(12, Math.round(1.8 / dxUm));
-      const portOff = Math.round(mmiHalf * 0.52);
-      for (let x = 0; x < mmiStart; x += 1) {
-        for (let y = cy - halfFeed; y <= cy + halfFeed; y += 1) {
-          this.nMap[y * nx + x] = nCore;
-        }
-      }
-      for (let x = mmiStart; x < mmiEnd; x += 1) {
-        for (let y = cy - mmiHalf; y <= cy + mmiHalf; y += 1) {
-          this.nMap[y * nx + x] = nCore;
-        }
-      }
-      for (const off of [-portOff, portOff]) {
-        for (let x = mmiEnd; x < nx; x += 1) {
-          for (let y = cy + off - halfFeed; y <= cy + off + halfFeed; y += 1) {
-            if (y >= 0 && y < ny) this.nMap[y * nx + x] = nCore;
-          }
-        }
-      }
     }
 
     // Apply dispersive Drude-Lorentz ADE TiN Heater and/or Gold (Au) Coplanar Electrodes
@@ -643,13 +573,13 @@ export class CalibratedFdtdSolver {
           ? Math.floor(nx * 0.50)
           : Math.min(this.monX - 6, Math.floor(nx * 0.78));
       const wgHalfRef =
-        config.structure === 'tin-heater-phase-shifter' || config.structure === 'bilevel-endfire-facet'
+        config.structure === 'bilevel-endfire-facet'
           ? Math.max(2, Math.round(0.15 / dxUm))
           : halfEmit;
       const wgCenterY =
         config.structure === 'bilevel-endfire-facet'
           ? cy - Math.round(0.35 / dxUm)
-          : config.structure === 'grating-coupler' || config.structure === 'surface-grating-emitter'
+          : config.structure === 'surface-grating-emitter'
             ? Math.floor(ny * 0.62) - 3
             : cy;
 
@@ -748,9 +678,7 @@ export class CalibratedFdtdSolver {
     const tinC = this.adeCoeffsTin;
     const auC = this.adeCoeffsAu;
 
-    const isGrating =
-      this.config.structure === 'grating-coupler' ||
-      this.config.structure === 'surface-grating-emitter';
+    const isGrating = this.config.structure === 'surface-grating-emitter';
     const isFresnel = this.config.structure === 'fresnel-slab-benchmark';
 
     const cy = isGrating
@@ -765,8 +693,7 @@ export class CalibratedFdtdSolver {
       this.config.structure === 'edge-coupler'
         ? Math.max(4, Math.round(1.0 / this.dxUm))
         : this.config.structure === 'bilevel-endfire-facet' ||
-            this.config.structure === 'vertical-interlayer-coupler' ||
-            this.config.structure === 'tin-heater-phase-shifter'
+            this.config.structure === 'vertical-interlayer-coupler'
           ? Math.max(2, Math.round(0.22 / this.dxUm))
           : Math.max(3, Math.round(0.45 / this.dxUm));
     const srcYCenter =
@@ -954,9 +881,7 @@ export class CalibratedFdtdSolver {
     const cosHalf = Math.cos(0.5 * omega) * invCosHalfSpatial;
     const sinHalf = Math.sin(0.5 * omega) * invCosHalfSpatial;
 
-    const isGrating =
-      this.config.structure === 'grating-coupler' ||
-      this.config.structure === 'surface-grating-emitter';
+    const isGrating = this.config.structure === 'surface-grating-emitter';
     const isFresnel = this.config.structure === 'fresnel-slab-benchmark';
     const metalMode = resolveEffectiveMetalMode(this.config);
 
@@ -1216,9 +1141,7 @@ export class CalibratedFdtdSolver {
         : Math.floor(freqCount / 2);
 
     const primary = this.evaluateFrequencyBin(centerIdx);
-    const isGrating =
-      this.config.structure === 'grating-coupler' ||
-      this.config.structure === 'surface-grating-emitter';
+    const isGrating = this.config.structure === 'surface-grating-emitter';
 
     // Assemble complete single-run broadband C-band spectrum when in broadband-pulse mode
     let broadbandSpectrum: FdtdBroadbandSpectrum | undefined;

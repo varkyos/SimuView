@@ -347,13 +347,15 @@ test('Dispersive ADE TiN and Au metallic interfaces remain stable and match meta
 
 test('TiN heater cladding buffer gap controls evanescent optical absorption loss', () => {
   const closeCfg = {
-    ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+    ...createDefaultFdtdLabConfig('edge-coupler'),
+    metalMode: 'tin-heater' as const,
     sourceMode: 'broadband-pulse' as const,
     broadbandFreqCount: 9,
     metalCladGapUm: 0.18,
   };
   const farCfg = {
-    ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+    ...createDefaultFdtdLabConfig('edge-coupler'),
+    metalMode: 'tin-heater' as const,
     sourceMode: 'broadband-pulse' as const,
     broadbandFreqCount: 9,
     metalCladGapUm: 1.15,
@@ -379,7 +381,8 @@ test('3D voxelizer builds sparse TiN/Au ADE structures and VRAM estimator scales
 
   const tinGeom = buildFdtd3dGeometry(
     {
-      ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+      ...createDefaultFdtdLabConfig('edge-coupler'),
+      metalMode: 'tin-heater' as const,
       sourceMode: 'broadband-pulse',
       broadbandFreqCount: 13,
       metalCladGapUm: 0.35,
@@ -394,7 +397,8 @@ test('3D voxelizer builds sparse TiN/Au ADE structures and VRAM estimator scales
 
   const auGeom = buildFdtd3dGeometry(
     {
-      ...createDefaultFdtdLabConfig('au-gsg-eo-modulator'),
+      ...createDefaultFdtdLabConfig('edge-coupler'),
+      metalMode: 'au-electrodes' as const,
       sourceMode: 'broadband-pulse',
       broadbandFreqCount: 13,
       metalCladGapUm: 0.35,

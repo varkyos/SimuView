@@ -42,7 +42,7 @@ export const GUIDED_LABS: GuidedLab[] = [
   {
     id: 'lab-malus-law',
     title: "Lab 3: Polarization Control & Malus's Law",
-    presetId: 'beamsplitter-interferometer',
+    presetId: 'photodetector-bench',
     summary:
       "Rotate the LPNIR050 polarizer to 90° to verify polarization extinction (< 1% transmission).",
     steps: [

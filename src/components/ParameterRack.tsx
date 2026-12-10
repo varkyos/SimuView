@@ -327,23 +327,6 @@ export function ParameterRack({
     }
   };
 
-  const FDTD_FIT_OPTIONS: Array<{ value: FdtdFitPreset; label: string }> = [
-    { value: 'core', label: 'Auto-Fit to Core' },
-    { value: 'core-cladding', label: 'Core + Cladding' },
-    { value: 'full-chip', label: 'Whole Cross-Section / Full Chip' },
-    { value: 'mmi-cavity', label: 'MMI Splitter Cavity' },
-    { value: 'input-facet', label: 'Input Fiber→Chip Facet' },
-    { value: 'emitter-facet', label: 'Emitting Aperture / Facet' },
-    { value: 'eo-electrodes', label: 'EO Phase-Shifter & Electrodes' },
-  ];
-
-  const FDTD_AXIS_VIEWS: Array<{ id: CameraPresetId; label: string }> = [
-    { id: 'chip-closeup', label: '3D Iso' },
-    { id: 'chip-xy', label: 'XY' },
-    { id: 'chip-xz', label: 'XZ' },
-    { id: 'chip-yz', label: 'YZ' },
-  ];
-
   const handleOutputMode = (outputMode: OutputMode) => {
     onUpdateParams({ outputMode });
   };
@@ -1162,44 +1145,6 @@ export function ParameterRack({
                     {activeFdtdBox.sizeXUm.toFixed(1)}×{activeFdtdBox.sizeYUm.toFixed(1)}×{activeFdtdBox.sizeZUm.toFixed(1)} µm
                   </span>
                 </div>
-                <div className="rack-axis-pills" role="group" aria-label="Chip viewport axis" data-testid="fdtd3d-axis-switcher">
-                  {FDTD_AXIS_VIEWS.map((v) => {
-                    const isAct = state.activePreset === v.id;
-                    return (
-                      <button
-                        key={v.id}
-                        type="button"
-                        className={`rack-axis-btn hud-mono${isAct ? ' is-active' : ''}`}
-                        onClick={() => onSelectCameraPreset?.(v.id)}
-                        aria-pressed={isAct}
-                      >
-                        {v.label}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <label className="rack-mat-row-head" htmlFor="fdtd3d-fit-select" style={{ marginTop: 2 }}>
-                  <span>Fit to Geometry</span>
-                </label>
-                <select
-                  id="fdtd3d-fit-select"
-                  className="rack-fit-select"
-                  data-testid="fdtd3d-fit-select"
-                  value={activeFdtdBox.fitPreset}
-                  onChange={(e) => {
-                    const preset = e.target.value as FdtdFitPreset;
-                    const fitted = computeFdtdBoxFitPreset(preset, params);
-                    onUpdateParams({ fdtdBox3D: { ...fitted, enabled: true } });
-                  }}
-                >
-                  {FDTD_FIT_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-
                 <div className="rack-box-slider-grid">
                   {(
                     [
