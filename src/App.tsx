@@ -5,7 +5,7 @@ import { LumericalDataModal } from './components/LumericalDataModal';
 import { ManualModal } from './components/ManualModal';
 import { MathInspectorModal } from './components/MathInspectorModal';
 import { NodeQuickInspector3D } from './components/NodeQuickInspector3D';
-import { PhysicsLabWorkspace } from './components/PhysicsLabWorkspace';
+import { PhysicsLabWorkspace, type PhysicsLabTab } from './components/PhysicsLabWorkspace';
 import { TaskManagerPanel } from './components/TaskManagerPanel';
 import { TflnChipModal } from './components/TflnChipModal';
 import { WorkspaceSwitcher, type WorkspaceMode } from './components/WorkspaceSwitcher';
@@ -39,6 +39,7 @@ import {
   type CoSimRunReport,
 } from './physics/cosim/coSimulationEngine';
 import { SceneController } from './scene/SceneController';
+import { computeFdtdBoxFitPreset } from './scene/hardware/fibersAndChip';
 import type {
   CameraPresetId,
   GpuPerfStats,
@@ -99,6 +100,7 @@ export function App() {
   const [tflnConsoleOpen, setTflnConsoleOpen] = useState(false);
   const [labFocusNode, setLabFocusNode] = useState<CircuitNode | null>(null);
   const [labFocusConnectionId, setLabFocusConnectionId] = useState<string | null>(null);
+  const [labInitialTab, setLabInitialTab] = useState<PhysicsLabTab>('fde');
   const [compactRegVersion, setCompactRegVersion] = useState<number>(() =>
     getCompactRegistryVersion(),
   );
@@ -592,9 +594,34 @@ export function App() {
     [],
   );
 
+  const handlePlaceFdtdBoxIn3D = useCallback(() => {
+    setState((prev) => {
+      const existing = prev.params.fdtdBox3D;
+      const nextBox = existing
+        ? { ...existing, enabled: true }
+        : computeFdtdBoxFitPreset('emitter-facet', prev.params);
+      return {
+        ...prev,
+        activePreset: 'chip-xz',
+        params: {
+          ...prev.params,
+          fdtdBox3D: nextBox,
+        },
+      };
+    });
+    setWorkspaceMode('3d');
+    controllerRef.current?.setCameraPreset('chip-xz');
+  }, []);
+
+  const handleSimulateFdtdBox = useCallback(() => {
+    setLabInitialTab('fdtd');
+    setWorkspaceMode('physics-lab');
+  }, []);
+
   const handleOpenPhysicsLabForNode = useCallback((node: CircuitNode) => {
     setLabFocusConnectionId(null);
     setLabFocusNode({ ...node });
+    setLabInitialTab('fde');
     setWorkspaceMode('physics-lab');
   }, []);
 
@@ -880,6 +907,7 @@ export function App() {
             }}
             onOpenTflnConsole={handleOpenTflnConsole}
             onCapturePng={handleCapturePng}
+            onSimulateFdtdBox={handleSimulateFdtdBox}
           />
           {floatingFarFieldOpen && !presentationMode && (
             <FarFieldMonitor
@@ -923,6 +951,7 @@ export function App() {
         />
       ) : workspaceMode === 'physics-lab' ? (
         <PhysicsLabWorkspace
+          initialTab={labInitialTab}
           focusNode={labFocusNode}
           focusConnectionId={labFocusConnectionId}
           params={state.params}
@@ -942,6 +971,7 @@ export function App() {
           }}
           onOpenDesigner={() => setWorkspaceMode('designer')}
           onOpenFarField={() => setWorkspaceMode('farfield')}
+          onPlaceFdtdBoxIn3D={handlePlaceFdtdBoxIn3D}
         />
       ) : (
         <div

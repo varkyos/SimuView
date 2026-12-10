@@ -57,6 +57,24 @@ export function CameraPresets({
     },
   ];
 
+  const chipAxisOptions: Array<{ id: CameraPresetId; label: string; title: string }> = [
+    {
+      id: 'chip-xy',
+      label: 'XY',
+      title: 'Chip XY Side Cross-Section (Wafer Stack)',
+    },
+    {
+      id: 'chip-xz',
+      label: 'XZ',
+      title: 'Chip XZ Top-Down Plan View (MMI & Waveguides)',
+    },
+    {
+      id: 'chip-yz',
+      label: 'YZ',
+      title: 'Chip YZ Cleaved Facet Cross-Section (+X Emitters)',
+    },
+  ];
+
   return (
     <nav
       className="hud-glass hud-camera-bar"
@@ -75,6 +93,23 @@ export function CameraPresets({
           >
             {preset.icon}
             <span>{preset.label}</span>
+          </button>
+        );
+      })}
+      <span className="hud-preset-sep" aria-hidden="true" />
+      {chipAxisOptions.map((axis) => {
+        const isActive = activePreset === axis.id;
+        return (
+          <button
+            key={axis.id}
+            type="button"
+            className={`hud-preset-btn hud-mono${isActive ? ' is-active' : ''}`}
+            onClick={() => onSelectPreset(axis.id)}
+            title={axis.title}
+            aria-pressed={isActive}
+            data-testid={`cam-preset-${axis.id}`}
+          >
+            <span>{axis.label}</span>
           </button>
         );
       })}

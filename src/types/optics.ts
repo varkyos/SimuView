@@ -6,7 +6,30 @@ export type CameraPresetId =
   | 'overview'
   | 'chip-closeup'
   | 'target-closeup'
-  | 'top-down';
+  | 'top-down'
+  | 'chip-xy'
+  | 'chip-xz'
+  | 'chip-yz';
+
+export type FdtdFitPreset =
+  | 'full-chip'
+  | 'core'
+  | 'core-cladding'
+  | 'mmi-cavity'
+  | 'input-facet'
+  | 'emitter-facet'
+  | 'eo-electrodes';
+
+export interface FdtdBox3DUm {
+  enabled: boolean;
+  centerXUm: number;
+  centerYUm: number;
+  centerZUm: number;
+  sizeXUm: number;
+  sizeYUm: number;
+  sizeZUm: number;
+  fitPreset: FdtdFitPreset;
+}
 
 export type LightSegmentId =
   | 'laserToPort'
@@ -174,6 +197,8 @@ export interface OpticalParams {
   showChipFields?: boolean;
   /** Show birefringent crystal optic-axis indicator on the 3D chip die. */
   showOpticAxis?: boolean;
+  /** Live 3D FDTD solid geometric simulation box positioned directly on the 3D chip die. */
+  fdtdBox3D?: FdtdBox3DUm;
 }
 
 export interface GratingLobeInfo {

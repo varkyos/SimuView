@@ -27,6 +27,7 @@ import {
   COMPONENT_LABELS,
   DETECTOR_CLOSEUP_CAMERA,
   OVERHEAD_SCREEN_CLOSEUP_CAMERA,
+  POSITIONS,
 } from './layout';
 import { createOpticalBenchRig, type OpticalBenchRig } from './hardware/benchAssembly';
 import { createCircuitBenchRig } from './hardware/circuitBenchBuilder';
@@ -379,9 +380,9 @@ export class SceneController {
     controls.rotateSpeed = 0.75;
     controls.panSpeed = 0.85;
     controls.zoomSpeed = 0.9;
-    controls.minDistance = 4;
+    controls.minDistance = 2.2;
     controls.maxDistance = 115;
-    controls.maxPolarAngle = Math.PI * 0.49;
+    controls.maxPolarAngle = Math.PI * 0.52;
     controls.target.copy(target);
     controls.update();
     controls.addEventListener('start', this.onControlsStart);
@@ -726,6 +727,33 @@ export class SceneController {
   }
 
   private resolveCameraPreset(preset: CameraPresetId) {
+    if (preset === 'chip-xy' || preset === 'chip-xz' || preset === 'chip-yz') {
+      const cx = POSITIONS.chipCenter;
+      const cy = 7.45;
+      const cz = 0;
+      if (preset === 'chip-xy') {
+        return {
+          id: 'chip-xy' as const,
+          label: 'Chip XY (Side)',
+          position: [cx, cy, cz + 5.8] as [number, number, number],
+          target: [cx, cy, cz] as [number, number, number],
+        };
+      }
+      if (preset === 'chip-xz') {
+        return {
+          id: 'chip-xz' as const,
+          label: 'Chip XZ (Top)',
+          position: [cx, cy + 5.8, cz + 0.01] as [number, number, number],
+          target: [cx, cy, cz] as [number, number, number],
+        };
+      }
+      return {
+        id: 'chip-yz' as const,
+        label: 'Chip YZ (Facet)',
+        position: [cx + 5.6, cy, cz] as [number, number, number],
+        target: [cx, cy, cz] as [number, number, number],
+      };
+    }
     if (preset === 'target-closeup' && this.currentOutputMode === 'photodetector') {
       return DETECTOR_CLOSEUP_CAMERA;
     }

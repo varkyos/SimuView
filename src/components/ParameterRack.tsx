@@ -1,5 +1,6 @@
 import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  Box,
   ChevronDown,
   ChevronRight,
   Compass,
@@ -32,7 +33,11 @@ import {
   mdfMaterialsToMaterialSpecs,
   parseLumericalMdf,
 } from '../physics/materials/lumericalMdfParser';
+import { computeFdtdBoxFitPreset } from '../scene/hardware/fibersAndChip';
 import type {
+  CameraPresetId,
+  FdtdBox3DUm,
+  FdtdFitPreset,
   OpaArchitectureMode,
   OpaEmissionMode,
   OpaScanMode,
@@ -55,6 +60,8 @@ export interface ParameterRackProps {
   onToggleLabels: () => void;
   onUpdateParams: (patch: Partial<OpticalParams>) => void;
   onResetParams: () => void;
+  onSelectCameraPreset?: (preset: CameraPresetId) => void;
+  onSimulateFdtdBox?: () => void;
 }
 
 interface SliderControlProps {
@@ -160,6 +167,8 @@ export function ParameterRack({
   onToggleLabels,
   onUpdateParams,
   onResetParams,
+  onSelectCameraPreset,
+  onSimulateFdtdBox,
 }: ParameterRackProps) {
   const [isOpen, setIsOpen] = useState(true);
   const [matStackOpen, setMatStackOpen] = useState(false);
@@ -291,6 +300,49 @@ export function ParameterRack({
   const showChipWaves = params.showChipWaves ?? true;
   const showChipFields = params.showChipFields ?? true;
   const showOpticAxis = params.showOpticAxis ?? true;
+
+  const activeFdtdBox: FdtdBox3DUm =
+    params.fdtdBox3D ?? {
+      ...computeFdtdBoxFitPreset('emitter-facet', params),
+      enabled: false,
+    };
+
+  const updateFdtdBox = (patch: Partial<FdtdBox3DUm>) => {
+    onUpdateParams({
+      fdtdBox3D: {
+        ...activeFdtdBox,
+        ...patch,
+      },
+    });
+  };
+
+  const handleToggleFdtdBox = () => {
+    if (activeFdtdBox.enabled) {
+      updateFdtdBox({ enabled: false });
+    } else {
+      const next = params.fdtdBox3D
+        ? { ...params.fdtdBox3D, enabled: true }
+        : { ...computeFdtdBoxFitPreset('emitter-facet', params), enabled: true };
+      onUpdateParams({ fdtdBox3D: next });
+    }
+  };
+
+  const FDTD_FIT_OPTIONS: Array<{ value: FdtdFitPreset; label: string }> = [
+    { value: 'core', label: 'Auto-Fit to Core' },
+    { value: 'core-cladding', label: 'Core + Cladding' },
+    { value: 'full-chip', label: 'Whole Cross-Section / Full Chip' },
+    { value: 'mmi-cavity', label: 'MMI Splitter Cavity' },
+    { value: 'input-facet', label: 'Input Fiber→Chip Facet' },
+    { value: 'emitter-facet', label: 'Emitting Aperture / Facet' },
+    { value: 'eo-electrodes', label: 'EO Phase-Shifter & Electrodes' },
+  ];
+
+  const FDTD_AXIS_VIEWS: Array<{ id: CameraPresetId; label: string }> = [
+    { id: 'chip-closeup', label: '3D Iso' },
+    { id: 'chip-xy', label: 'XY' },
+    { id: 'chip-xz', label: 'XZ' },
+    { id: 'chip-yz', label: 'YZ' },
+  ];
 
   const handleOutputMode = (outputMode: OutputMode) => {
     onUpdateParams({ outputMode });
@@ -1086,6 +1138,114 @@ export function ParameterRack({
             >
               Optic Axis
             </button>
+          </div>
+
+          {/* 3D FDTD Solid Geometric Region Box Controls */}
+          <div style={{ marginTop: 7 }}>
+            <button
+              type="button"
+              className={`rack-overlay-chip${activeFdtdBox.enabled ? ' is-active' : ''}`}
+              style={{ width: '100%', display: 'inline-flex', alignItems: 'center', justifyContent: 'center', gap: 6, padding: '5px 8px' }}
+              onClick={handleToggleFdtdBox}
+              aria-pressed={activeFdtdBox.enabled}
+              data-testid="fdtd3d-box-toggle"
+            >
+              <Box size={12} />
+              <span>{activeFdtdBox.enabled ? '3D FDTD Solid Box: ON' : 'Show 3D FDTD Solid Box'}</span>
+            </button>
+
+            {activeFdtdBox.enabled && (
+              <div className="rack-fdtd-box-panel">
+                <div className="rack-mat-row-head">
+                  <span>Orthogonal Axis View</span>
+                  <span className="hud-mono" style={{ fontSize: 9.5, color: '#38bdf8' }}>
+                    {activeFdtdBox.sizeXUm.toFixed(1)}×{activeFdtdBox.sizeYUm.toFixed(1)}×{activeFdtdBox.sizeZUm.toFixed(1)} µm
+                  </span>
+                </div>
+                <div className="rack-axis-pills" role="group" aria-label="Chip viewport axis" data-testid="fdtd3d-axis-switcher">
+                  {FDTD_AXIS_VIEWS.map((v) => {
+                    const isAct = state.activePreset === v.id;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        className={`rack-axis-btn hud-mono${isAct ? ' is-active' : ''}`}
+                        onClick={() => onSelectCameraPreset?.(v.id)}
+                        aria-pressed={isAct}
+                      >
+                        {v.label}
+                      </button>
+                    );
+                  })}
+                </div>
+
+                <label className="rack-mat-row-head" htmlFor="fdtd3d-fit-select" style={{ marginTop: 2 }}>
+                  <span>Fit to Geometry</span>
+                </label>
+                <select
+                  id="fdtd3d-fit-select"
+                  className="rack-fit-select"
+                  data-testid="fdtd3d-fit-select"
+                  value={activeFdtdBox.fitPreset}
+                  onChange={(e) => {
+                    const preset = e.target.value as FdtdFitPreset;
+                    const fitted = computeFdtdBoxFitPreset(preset, params);
+                    onUpdateParams({ fdtdBox3D: { ...fitted, enabled: true } });
+                  }}
+                >
+                  {FDTD_FIT_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+
+                <div className="rack-box-slider-grid">
+                  {(
+                    [
+                      ['centerXUm', 'Center X', -18, 18, 0.5],
+                      ['sizeXUm', 'Size X', 1, 36, 0.5],
+                      ['centerYUm', 'Center Y', -3, 4, 0.2],
+                      ['sizeYUm', 'Size Y', 0.6, 8, 0.2],
+                      ['centerZUm', 'Center Z', -16, 16, 0.5],
+                      ['sizeZUm', 'Size Z', 1, 32, 0.5],
+                    ] as const
+                  ).map(([field, lbl, min, max, step]) => (
+                    <label key={field} className="rack-box-slider-cell">
+                      <div className="rack-box-slider-head">
+                        <span>{lbl}</span>
+                        <span className="hud-mono">{activeFdtdBox[field].toFixed(1)} µm</span>
+                      </div>
+                      <input
+                        type="range"
+                        min={min}
+                        max={max}
+                        step={step}
+                        value={Math.min(max, Math.max(min, activeFdtdBox[field]))}
+                        onChange={(e) => {
+                          const v = parseFloat(e.target.value);
+                          if (Number.isFinite(v)) {
+                            updateFdtdBox({ [field]: v });
+                          }
+                        }}
+                      />
+                    </label>
+                  ))}
+                </div>
+
+                {onSimulateFdtdBox && (
+                  <button
+                    type="button"
+                    className="rack-sim-box-btn"
+                    onClick={onSimulateFdtdBox}
+                    data-testid="fdtd3d-simulate-box-btn"
+                  >
+                    <Cpu size={12} />
+                    <span>Simulate This 3D Box in Physics Lab</span>
+                  </button>
+                )}
+              </div>
+            )}
           </div>
         </section>
       </div>

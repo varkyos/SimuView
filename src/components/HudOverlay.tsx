@@ -30,6 +30,7 @@ export interface HudOverlayProps {
   onToggleFloatingFarField?: () => void;
   onOpenStandaloneFarField?: () => void;
   onOpenTflnConsole?: () => void;
+  onSimulateFdtdBox?: () => void;
 }
 
 export function HudOverlay({
@@ -50,6 +51,7 @@ export function HudOverlay({
   onToggleFloatingFarField,
   onOpenStandaloneFarField,
   onOpenTflnConsole,
+  onSimulateFdtdBox,
 }: HudOverlayProps) {
   const { params } = state;
 
@@ -88,6 +90,8 @@ export function HudOverlay({
         onToggleLabels={onToggleLabels}
         onUpdateParams={onUpdateParams}
         onResetParams={onResetParams}
+        onSelectCameraPreset={onSelectPreset}
+        onSimulateFdtdBox={onSimulateFdtdBox}
       />
 
       {/* Bottom-Left Compact Instrument Readout */}

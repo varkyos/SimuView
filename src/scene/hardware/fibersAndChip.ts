@@ -23,7 +23,12 @@ import {
   subscribeFieldOverlays,
   type FieldOverlay2D,
 } from '../../physics/cosim/fieldOverlayStore';
-import type { OpticalParams, OpticalTelemetry } from '../../types/optics';
+import type {
+  FdtdBox3DUm,
+  FdtdFitPreset,
+  OpticalParams,
+  OpticalTelemetry,
+} from '../../types/optics';
 import { LIGHT_SEGMENTS, OPTICAL_AXIS_Y, POSITIONS } from '../layout';
 import { getHardwareMaterials } from '../materials';
 import { loadThorlabsModelOrFallback } from '../modelLoader';
@@ -39,6 +44,101 @@ export interface ChipRig {
 
 const MAX_HEATERS = 64;
 const MAX_EMITTERS = 256;
+
+// Physical µm → 3D chip local scene-unit mapping (chip die is 3.6 X × ~0.57 Y × 3.2 Z)
+const FDTD_UM_TO_SCENE_XZ = 0.1; // 36 µm ↔ 3.6 scene units
+const FDTD_UM_TO_SCENE_Y = 0.09; // 7 µm ↔ 0.63 scene units
+
+/**
+ * Computes realistic physical µm coordinates for the 3D FDTD solid geometric box
+ * anchored directly onto the 3D photonic chip die (X ∈ [-18,+18] µm, Y ∈ [-3,+4] µm, Z ∈ [-16,+16] µm).
+ */
+export function computeFdtdBoxFitPreset(
+  preset: FdtdFitPreset,
+  params?: Partial<OpticalParams>,
+): FdtdBox3DUm {
+  const isUpward = params?.opaEmissionMode === 'surface-grating';
+  switch (preset) {
+    case 'core':
+      return {
+        enabled: true,
+        centerXUm: 0,
+        centerYUm: 0.35,
+        centerZUm: 0,
+        sizeXUm: 6.0,
+        sizeYUm: 1.6,
+        sizeZUm: 2.2,
+        fitPreset: 'core',
+      };
+    case 'core-cladding':
+      return {
+        enabled: true,
+        centerXUm: 0,
+        centerYUm: 0.2,
+        centerZUm: 0,
+        sizeXUm: 10.0,
+        sizeYUm: 4.5,
+        sizeZUm: 5.0,
+        fitPreset: 'core-cladding',
+      };
+    case 'mmi-cavity':
+      return {
+        enabled: true,
+        centerXUm: -7.5,
+        centerYUm: 0.35,
+        centerZUm: 0,
+        sizeXUm: 11.0,
+        sizeYUm: 3.5,
+        sizeZUm: 12.0,
+        fitPreset: 'mmi-cavity',
+      };
+    case 'input-facet':
+      return {
+        enabled: true,
+        centerXUm: -16.5,
+        centerYUm: 0.35,
+        centerZUm: 0,
+        sizeXUm: 7.0,
+        sizeYUm: 4.5,
+        sizeZUm: 6.0,
+        fitPreset: 'input-facet',
+      };
+    case 'emitter-facet':
+      return {
+        enabled: true,
+        centerXUm: isUpward ? 10.8 : 15.0,
+        centerYUm: isUpward ? 0.9 : 0.35,
+        centerZUm: 0,
+        sizeXUm: 8.0,
+        sizeYUm: 4.5,
+        sizeZUm: 14.0,
+        fitPreset: 'emitter-facet',
+      };
+    case 'eo-electrodes':
+      return {
+        enabled: true,
+        centerXUm: 2.5,
+        centerYUm: 0.4,
+        centerZUm: 0,
+        sizeXUm: 9.0,
+        sizeYUm: 3.5,
+        sizeZUm: 8.0,
+        fitPreset: 'eo-electrodes',
+      };
+    case 'full-chip':
+    default:
+      return {
+        enabled: true,
+        centerXUm: 0,
+        centerYUm: -0.6,
+        centerZUm: 0,
+        sizeXUm: 32.0,
+        sizeYUm: 7.0,
+        sizeZUm: 28.0,
+        fitPreset: 'full-chip',
+      };
+  }
+}
 
 function getSegmentCurve(segmentId: 'inputFiber' | 'outputFiber'): THREE.CatmullRomCurve3 {
   const seg = LIGHT_SEGMENTS.find((s) => s.id === segmentId);
@@ -1664,6 +1764,139 @@ export function createChipRig(): ChipRig {
 
   root.add(opaChipGroup);
 
+  // ---------------------------------------------------------------------------
+  // 3D FDTD Solid Geometric Simulation Box (mounted directly in chip local frame)
+  // ---------------------------------------------------------------------------
+  const fdtdBoxGroup = new THREE.Group();
+  fdtdBoxGroup.name = 'fdtd-3d-solid-geometric-box';
+  fdtdBoxGroup.userData.dynamic = true;
+  fdtdBoxGroup.visible = false;
+
+  const fdtdBoxScaledGroup = new THREE.Group();
+  fdtdBoxScaledGroup.name = 'fdtd-3d-box-volume';
+
+  const fdtdUnitBoxGeo = new THREE.BoxGeometry(1, 1, 1);
+  const fdtdBoxSolidMat = new THREE.MeshBasicMaterial({
+    color: 0x06b6d4,
+    transparent: true,
+    opacity: 0.16,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  fdtdBoxSolidMat.userData.sharedCachedMaterial = false;
+  const fdtdBoxSolidMesh = new THREE.Mesh(fdtdUnitBoxGeo, fdtdBoxSolidMat);
+  fdtdBoxSolidMesh.renderOrder = 11;
+  fdtdBoxSolidMesh.frustumCulled = false;
+  fdtdBoxScaledGroup.add(fdtdBoxSolidMesh);
+
+  const fdtdBoxEdgesGeo = new THREE.EdgesGeometry(fdtdUnitBoxGeo);
+  const fdtdBoxOuterLineMat = new THREE.LineBasicMaterial({
+    color: 0x22d3ee,
+    transparent: true,
+    opacity: 0.95,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  fdtdBoxOuterLineMat.userData.sharedCachedMaterial = false;
+  const fdtdBoxOuterWire = new THREE.LineSegments(fdtdBoxEdgesGeo, fdtdBoxOuterLineMat);
+  fdtdBoxOuterWire.renderOrder = 12;
+  fdtdBoxOuterWire.frustumCulled = false;
+  fdtdBoxScaledGroup.add(fdtdBoxOuterWire);
+
+  // Subtle amber inner CPML absorbing-boundary wireframe (inset by 15%)
+  const fdtdBoxPmlLineMat = new THREE.LineBasicMaterial({
+    color: 0xf59e0b,
+    transparent: true,
+    opacity: 0.65,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  fdtdBoxPmlLineMat.userData.sharedCachedMaterial = false;
+  const fdtdBoxPmlWire = new THREE.LineSegments(fdtdBoxEdgesGeo, fdtdBoxPmlLineMat);
+  fdtdBoxPmlWire.scale.set(0.85, 0.85, 0.85);
+  fdtdBoxPmlWire.renderOrder = 12;
+  fdtdBoxPmlWire.frustumCulled = false;
+  fdtdBoxScaledGroup.add(fdtdBoxPmlWire);
+
+  fdtdBoxGroup.add(fdtdBoxScaledGroup);
+
+  // Crisp un-distorted local axis triad (+X red, +Y green, +Z blue) at box corner
+  const fdtdTriadGroup = new THREE.Group();
+  fdtdTriadGroup.name = 'fdtd-3d-box-axis-triad';
+  const triadLen = 0.28;
+  const triadShaftGeo = new THREE.CylinderGeometry(0.008, 0.008, triadLen, 8);
+  const triadConeGeo = new THREE.ConeGeometry(0.022, 0.064, 8);
+  const triadMatX = new THREE.MeshBasicMaterial({ color: 0xef4444, toneMapped: false });
+  triadMatX.userData.sharedCachedMaterial = false;
+  const triadMatY = new THREE.MeshBasicMaterial({ color: 0x22c55e, toneMapped: false });
+  triadMatY.userData.sharedCachedMaterial = false;
+  const triadMatZ = new THREE.MeshBasicMaterial({ color: 0x3b82f6, toneMapped: false });
+  triadMatZ.userData.sharedCachedMaterial = false;
+
+  // +X Red
+  const triadShaftX = new THREE.Mesh(triadShaftGeo, triadMatX);
+  triadShaftX.rotation.z = -Math.PI / 2;
+  triadShaftX.position.set(triadLen * 0.5, 0, 0);
+  triadShaftX.renderOrder = 13;
+  fdtdTriadGroup.add(triadShaftX);
+  const triadConeX = new THREE.Mesh(triadConeGeo, triadMatX);
+  triadConeX.rotation.z = -Math.PI / 2;
+  triadConeX.position.set(triadLen + 0.032, 0, 0);
+  triadConeX.renderOrder = 13;
+  fdtdTriadGroup.add(triadConeX);
+
+  // +Y Green
+  const triadShaftY = new THREE.Mesh(triadShaftGeo, triadMatY);
+  triadShaftY.position.set(0, triadLen * 0.5, 0);
+  triadShaftY.renderOrder = 13;
+  fdtdTriadGroup.add(triadShaftY);
+  const triadConeY = new THREE.Mesh(triadConeGeo, triadMatY);
+  triadConeY.position.set(0, triadLen + 0.032, 0);
+  triadConeY.renderOrder = 13;
+  fdtdTriadGroup.add(triadConeY);
+
+  // +Z Blue
+  const triadShaftZ = new THREE.Mesh(triadShaftGeo, triadMatZ);
+  triadShaftZ.rotation.x = Math.PI / 2;
+  triadShaftZ.position.set(0, 0, triadLen * 0.5);
+  triadShaftZ.renderOrder = 13;
+  fdtdTriadGroup.add(triadShaftZ);
+  const triadConeZ = new THREE.Mesh(triadConeGeo, triadMatZ);
+  triadConeZ.rotation.x = Math.PI / 2;
+  triadConeZ.position.set(0, 0, triadLen + 0.032);
+  triadConeZ.renderOrder = 13;
+  fdtdTriadGroup.add(triadConeZ);
+
+  fdtdBoxGroup.add(fdtdTriadGroup);
+  root.add(fdtdBoxGroup);
+
+  let lastFdtdBoxSignature = '';
+  const syncFdtdBox3D = (box: FdtdBox3DUm | undefined): void => {
+    const sig = box
+      ? `${box.enabled}|${box.centerXUm.toFixed(2)}|${box.centerYUm.toFixed(2)}|${box.centerZUm.toFixed(2)}|${box.sizeXUm.toFixed(2)}|${box.sizeYUm.toFixed(2)}|${box.sizeZUm.toFixed(2)}`
+      : 'off';
+    if (sig === lastFdtdBoxSignature) return;
+    lastFdtdBoxSignature = sig;
+
+    if (!box || !box.enabled) {
+      fdtdBoxGroup.visible = false;
+      return;
+    }
+
+    const sx = Math.max(0.08, box.sizeXUm * FDTD_UM_TO_SCENE_XZ);
+    const sy = Math.max(0.05, box.sizeYUm * FDTD_UM_TO_SCENE_Y);
+    const sz = Math.max(0.08, box.sizeZUm * FDTD_UM_TO_SCENE_XZ);
+    const cx = box.centerXUm * FDTD_UM_TO_SCENE_XZ;
+    const cy = wgBaseY + box.centerYUm * FDTD_UM_TO_SCENE_Y;
+    const cz = box.centerZUm * FDTD_UM_TO_SCENE_XZ;
+
+    fdtdBoxGroup.visible = true;
+    fdtdBoxGroup.position.set(cx, cy, cz);
+    fdtdBoxScaledGroup.scale.set(sx, sy, sz);
+    fdtdTriadGroup.position.set(-sx * 0.5, -sy * 0.5, sz * 0.5);
+  };
+
   // Scratch objects (zero per-frame GC allocations)
   const dummy = new THREE.Object3D();
   const zeroMatrix = new THREE.Matrix4().makeScale(0, 0, 0);
@@ -1964,6 +2197,9 @@ export function createChipRig(): ChipRig {
       pdChipGroup.visible = !isOpa;
 
       const overheadChanged = overheadScreenRig.update(params, telemetry, dt);
+
+      // Update live 3D FDTD solid geometric simulation box on the chip die
+      syncFdtdBox3D(params.fdtdBox3D);
 
       // Update per-layer PBR chip materials, EO film, top cladding, and optic-axis gizmo
       const stack = params.chipMaterialStack;
@@ -2323,6 +2559,17 @@ export function createChipRig(): ChipRig {
       opticShaft.geometry.dispose();
       opticHead.geometry.dispose();
       opticHalo.geometry.dispose();
+
+      fdtdUnitBoxGeo.dispose();
+      fdtdBoxEdgesGeo.dispose();
+      fdtdBoxSolidMat.dispose();
+      fdtdBoxOuterLineMat.dispose();
+      fdtdBoxPmlLineMat.dispose();
+      triadShaftGeo.dispose();
+      triadConeGeo.dispose();
+      triadMatX.dispose();
+      triadMatY.dispose();
+      triadMatZ.dispose();
 
       overheadScreenRig.dispose();
     },

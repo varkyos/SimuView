@@ -129,7 +129,8 @@ import {
   WebGpuFdtd3dSolver,
   type Fdtd3dSliceFrame,
 } from '../physics/solvers/webgpuFdtdSolver';
-import type { OpticalParams, OpticalTelemetry } from '../types/optics';
+import { computeFdtdBoxFitPreset } from '../scene/hardware/fibersAndChip';
+import type { FdtdFitPreset, OpticalParams, OpticalTelemetry } from '../types/optics';
 import { sampleColormapRgb } from '../utils/farFieldRenderer';
 import { formatEta, taskManager } from '../utils/taskManager';
 import { FdtdConfirmModal } from './FdtdConfirmModal';
@@ -151,6 +152,7 @@ export interface PhysicsLabWorkspaceProps {
   onLoadPreset: (presetId: string) => void;
   onOpenDesigner: () => void;
   onOpenFarField: () => void;
+  onPlaceFdtdBoxIn3D?: () => void;
 }
 
 type LabLinkTarget =
@@ -363,8 +365,16 @@ export function PhysicsLabWorkspace({
   onUpdateCircuitNode,
   onLoadPreset,
   onOpenDesigner,
+  onPlaceFdtdBoxIn3D,
 }: PhysicsLabWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<PhysicsLabTab>(initialTab);
+  useEffect(() => {
+    setActiveTab(initialTab);
+  }, [initialTab]);
+  const [fdeFitPreset, setFdeFitPreset] = useState<string>('whole');
+  const [fdtdFitPreset, setFdtdFitPreset] = useState<FdtdFitPreset>(
+    () => params.fdtdBox3D?.fitPreset ?? 'full-chip',
+  );
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
   const [regVersion, setRegVersion] = useState<number>(() => getCompactRegistryVersion());
   const [matLibVersion, setMatLibVersion] = useState<number>(() => getMaterialLibraryVersion());
@@ -1020,16 +1030,43 @@ export function PhysicsLabWorkspace({
           const srcMode = fdeView === 'te1' && mode1 ? mode1 : mode0;
           const val = srcMode ? Math.pow(Math.max(0, srcMode.intensity[idx]), 0.5) : 0;
           sampleColormapRgb(val, 'ir-phosphor', 0, rgb);
-          data[p] = Math.round(rgb[0] * 255);
-          data[p + 1] = Math.round(rgb[1] * 255);
-          data[p + 2] = Math.round(rgb[2] * 255);
+          // Blend subtle 3D-matched physical chip material backdrop underneath low-field regions
+          const nHere = nMap[idx];
+          let bgR = 7;
+          let bgG = 11;
+          let bgB = 20;
+          if (nHere > 3.0) {
+            // Silicon handle (terracotta)
+            bgR = 96;
+            bgG = 52;
+            bgB = 38;
+          } else if (nHere > 2.08) {
+            // TFLN EO film (pale gold)
+            bgR = 118;
+            bgG = 98;
+            bgB = 56;
+          } else if (nHere > 1.72) {
+            // Waveguide core (lavender-violet)
+            bgR = 82;
+            bgG = 72;
+            bgB = 132;
+          } else if (nHere > 1.25) {
+            // BOX / SiO2 cladding (dark slate)
+            bgR = 28;
+            bgG = 38;
+            bgB = 56;
+          }
+          const mix = Math.min(1, val * 1.15);
+          data[p] = Math.round(bgR * (1 - mix) + rgb[0] * 255 * mix);
+          data[p + 1] = Math.round(bgG * (1 - mix) + rgb[1] * 255 * mix);
+          data[p + 2] = Math.round(bgB * (1 - mix) + rgb[2] * 255 * mix);
           data[p + 3] = 255;
         }
       }
     }
     ctx.putImageData(img, padL, padT);
 
-    // Draw dielectric region overlays
+    // Draw 3D-matched multi-layer physical chip regions & outlines
     const toX = (xUm: number) => padL + ((xUm - xMinUm) / (xMaxUm - xMinUm)) * plotW;
     const toY = (yUm: number) => padT + (1 - (yUm - yMinUm) / (yMaxUm - yMinUm)) * plotH;
 
@@ -1043,8 +1080,15 @@ export function PhysicsLabWorkspace({
       const rx1 = toX(reg.x1Um);
       const ry0 = toY(reg.y1Um);
       const ry1 = toY(reg.y0Um);
+      const isMetal = /au|tin|gsg|electrode|metal/i.test(reg.label);
+      ctx.save();
+      ctx.globalAlpha = isMetal ? 0.32 : 0.12;
+      ctx.fillStyle = reg.color;
+      ctx.fillRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
+      ctx.restore();
+
       ctx.strokeStyle = reg.color;
-      ctx.lineWidth = 1.5;
+      ctx.lineWidth = isMetal ? 1.8 : 1.4;
       ctx.strokeRect(rx0, ry0, rx1 - rx0, ry1 - ry0);
       ctx.fillStyle = reg.color;
       ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
@@ -1579,10 +1623,30 @@ export function PhysicsLabWorkspace({
                   data[p + 2] = Math.min(255, Math.round(b * 0.4 + 24));
                   data[p + 3] = 255;
                 } else {
-                  const tint = nHere > 1.7 ? 16 : nHere > 1.25 ? 6 : 0;
-                  data[p] = Math.min(255, r + tint);
-                  data[p + 1] = Math.min(255, g + tint);
-                  data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 12 : 0));
+                  // 3D-matched chip material tints: Si terracotta, TFLN gold, core lavender, BOX slate
+                  let tr = 0;
+                  let tg = 0;
+                  let tb = 0;
+                  if (nHere > 3.0) {
+                    tr = 44;
+                    tg = 22;
+                    tb = 14;
+                  } else if (nHere > 2.08) {
+                    tr = 38;
+                    tg = 30;
+                    tb = 14;
+                  } else if (nHere > 1.72) {
+                    tr = 24;
+                    tg = 20;
+                    tb = 44;
+                  } else if (nHere > 1.25) {
+                    tr = 10;
+                    tg = 14;
+                    tb = 22;
+                  }
+                  data[p] = Math.min(255, r + tr);
+                  data[p + 1] = Math.min(255, g + tg);
+                  data[p + 2] = Math.min(255, b + tb);
                   data[p + 3] = 255;
                 }
               } else {
@@ -3740,6 +3804,39 @@ export function PhysicsLabWorkspace({
                   <Crop size={11} />
                   <span>{fdeRoiEnabled ? 'Hide ROI Square' : 'Select ROI Square'}</span>
                 </button>
+                <select
+                  className="plab-fit-select"
+                  aria-label="Fit FDE ROI to chip geometry"
+                  data-testid="fde-fit-geometry-select"
+                  value={fdeFitPreset}
+                  onChange={(e) => {
+                    const val = e.target.value;
+                    setFdeFitPreset(val);
+                    if (val === 'whole') {
+                      setFdeConfig((c) => ({ ...c, roi: undefined }));
+                      setFdeRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
+                      flashNotice('Fit FDE to Whole Cross-Section');
+                      return;
+                    }
+                    const roiMap: Record<string, CrossSectionRoiUm> = {
+                      core: { centerXUm: 0, centerYUm: 0.15, widthUm: 1.8, heightUm: 1.4 },
+                      'core-cladding': { centerXUm: 0, centerYUm: 0.15, widthUm: 3.4, heightUm: 2.8 },
+                      'eo-electrodes': { centerXUm: 0, centerYUm: 0.1, widthUm: 6.0, heightUm: 3.2 },
+                    };
+                    const nextRoi = roiMap[val] ?? roiMap.core;
+                    setFdeRoiEnabled(true);
+                    setFdeRoiDraft({ cx: 0.5, cy: 0.5, w: 0.62, h: 0.62 });
+                    setFdeConfig((c) => ({ ...c, roi: nextRoi }));
+                    flashNotice(
+                      `Fit FDE ROI to ${val} (${nextRoi.widthUm.toFixed(1)} × ${nextRoi.heightUm.toFixed(1)} µm)`,
+                    );
+                  }}
+                >
+                  <option value="whole">Fit: Whole Cross-Section</option>
+                  <option value="core">Fit: Auto-Fit to Core</option>
+                  <option value="core-cladding">Fit: Core + Cladding</option>
+                  <option value="eo-electrodes">Fit: EO Electrodes &amp; Core</option>
+                </select>
                 {fdeRoiEnabled && (
                   <>
                     <span className="plab-roi-readout hud-mono" data-testid="fde-roi-readout">
@@ -3767,6 +3864,7 @@ export function PhysicsLabWorkspace({
                     type="button"
                     className="plab-mini-btn"
                     onClick={() => {
+                      setFdeFitPreset('whole');
                       setFdeConfig((c) => ({ ...c, roi: undefined }));
                       setFdeRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
                       flashNotice('Reset 2D FDE to full cross-section domain');
@@ -4939,6 +5037,69 @@ export function PhysicsLabWorkspace({
                   <Crop size={11} />
                   <span>{fdtdRoiEnabled ? 'Hide ROI Square' : 'Select ROI Square'}</span>
                 </button>
+                <div className="plab-axis-pills" data-testid="plab-fdtd-axis-pills">
+                  {(['xy', 'xz', 'yz'] as FdtdSliceAxis[]).map((axis) => (
+                    <button
+                      key={axis}
+                      type="button"
+                      className={`plab-mini-btn${fdtdSliceAxis === axis ? ' is-active' : ''}`}
+                      onClick={() => setFdtdSliceAxis(axis)}
+                    >
+                      {axis.toUpperCase()}
+                    </button>
+                  ))}
+                </div>
+                <select
+                  className="plab-fit-select"
+                  aria-label="Fit FDTD ROI to chip geometry"
+                  data-testid="fdtd-fit-geometry-select"
+                  value={fdtdFitPreset}
+                  onChange={(e) => {
+                    const preset = e.target.value as FdtdFitPreset;
+                    setFdtdFitPreset(preset);
+                    const box = computeFdtdBoxFitPreset(preset, params);
+                    onUpdateParams({ fdtdBox3D: box });
+                    if (preset === 'full-chip') {
+                      setFdtdConfig((c) => ({ ...c, roi: undefined }));
+                      setFdtdRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
+                      flashNotice('Fit FDTD Box to Whole Chip Cross-Section');
+                    } else {
+                      setFdtdRoiEnabled(true);
+                      setFdtdRoiDraft({ cx: 0.5, cy: 0.5, w: 0.58, h: 0.58 });
+                      setFdtdConfig((c) => ({
+                        ...c,
+                        roi: {
+                          centerXUm: box.centerXUm,
+                          centerYUm: box.centerYUm,
+                          widthUm: box.sizeXUm,
+                          heightUm: box.sizeYUm,
+                        },
+                      }));
+                      flashNotice(
+                        `Fit FDTD 3D Box to ${preset} (${box.sizeXUm.toFixed(1)}×${box.sizeYUm.toFixed(1)}×${box.sizeZUm.toFixed(1)} µm)`,
+                      );
+                    }
+                  }}
+                >
+                  <option value="full-chip">Fit: Whole Cross-Section</option>
+                  <option value="core">Fit: Auto-Fit to Core</option>
+                  <option value="core-cladding">Fit: Core + Cladding</option>
+                  <option value="mmi-cavity">Fit: MMI Splitter Cavity</option>
+                  <option value="input-facet">Fit: Input Fiber→Chip Facet</option>
+                  <option value="emitter-facet">Fit: Emitting Facet</option>
+                  <option value="eo-electrodes">Fit: EO Electrodes</option>
+                </select>
+                {onPlaceFdtdBoxIn3D && (
+                  <button
+                    type="button"
+                    className="plab-mini-btn is-active"
+                    onClick={onPlaceFdtdBoxIn3D}
+                    data-testid="plab-place-3d-box-btn"
+                    title="Enable the 3D FDTD solid region box on the 3D optical bench and snap to chip view"
+                  >
+                    Place 3D Box on 3D Chip
+                  </button>
+                )}
                 {fdtdRoiEnabled && (
                   <>
                     <span className="plab-roi-readout hud-mono" data-testid="fdtd-roi-readout">
@@ -4966,6 +5127,7 @@ export function PhysicsLabWorkspace({
                     type="button"
                     className="plab-mini-btn"
                     onClick={() => {
+                      setFdtdFitPreset('full-chip');
                       setFdtdConfig((c) => ({ ...c, roi: undefined }));
                       setFdtdRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
                       flashNotice('Reset FDTD to full cross-section domain');

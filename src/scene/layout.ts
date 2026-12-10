@@ -89,6 +89,24 @@ export const CAMERA_PRESETS: Record<CameraPresetId, CameraPresetConfig> = {
     position: [-2.0, 46.0, 0.01],
     target: [-2.0, 5.0, 0.0],
   },
+  'chip-xy': {
+    id: 'chip-xy',
+    label: 'Chip XY (Side)',
+    position: [POSITIONS.chipCenter, 7.45, 5.8],
+    target: [POSITIONS.chipCenter, 7.45, 0.0],
+  },
+  'chip-xz': {
+    id: 'chip-xz',
+    label: 'Chip XZ (Top)',
+    position: [POSITIONS.chipCenter, 7.45 + 5.8, 0.01],
+    target: [POSITIONS.chipCenter, 7.45, 0.0],
+  },
+  'chip-yz': {
+    id: 'chip-yz',
+    label: 'Chip YZ (Facet)',
+    position: [POSITIONS.chipCenter + 5.6, 7.45, 0.0],
+    target: [POSITIONS.chipCenter, 7.45, 0.0],
+  },
 };
 
 export const COMPONENT_LABELS: ComponentLabelInfo[] = [

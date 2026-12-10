@@ -5151,6 +5151,138 @@
   color: #bae6fd;
 }
 
+/* ── 3D FDTD Solid Box, Axis Switcher & Fit-to-Geometry Controls ───────────── */
+
+.hud-preset-sep {
+  width: 1px;
+  height: 16px;
+  background: rgba(148, 163, 184, 0.25);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.rack-fdtd-box-panel {
+  margin-top: 6px;
+  padding: 8px;
+  border-radius: 6px;
+  background: rgba(11, 18, 32, 0.85);
+  border: 1px solid rgba(56, 189, 248, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.rack-axis-pills,
+.plab-axis-pills {
+  display: inline-grid;
+  grid-template-columns: repeat(4, 1fr);
+  gap: 4px;
+}
+
+.plab-axis-pills {
+  grid-template-columns: repeat(3, auto);
+}
+
+.rack-axis-btn,
+.plab-axis-btn {
+  padding: 3px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.25);
+  background: rgba(15, 23, 42, 0.8);
+  color: #94a3b8;
+  font-size: 10px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.rack-axis-btn:hover,
+.plab-axis-btn:hover {
+  background: rgba(30, 41, 59, 0.95);
+  color: #e2e8f0;
+}
+
+.rack-axis-btn.is-active,
+.plab-axis-btn.is-active {
+  border-color: rgba(56, 189, 248, 0.65);
+  background: rgba(56, 189, 248, 0.18);
+  color: #bae6fd;
+}
+
+.rack-fit-select,
+.plab-fit-select {
+  width: 100%;
+  padding: 4px 7px;
+  border-radius: 4px;
+  border: 1px solid rgba(148, 163, 184, 0.28);
+  background: rgba(10, 15, 26, 0.92);
+  color: #e2e8f0;
+  font-size: 11px;
+  outline: none;
+  cursor: pointer;
+}
+
+.plab-fit-select {
+  width: auto;
+  min-width: 150px;
+  max-width: 220px;
+}
+
+.rack-fit-select:focus,
+.plab-fit-select:focus {
+  border-color: rgba(56, 189, 248, 0.65);
+}
+
+.rack-box-slider-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 8px;
+  margin-top: 2px;
+}
+
+.rack-box-slider-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.rack-box-slider-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 9.5px;
+  color: #94a3b8;
+}
+
+.rack-box-slider-cell input[type='range'] {
+  width: 100%;
+  accent-color: #38bdf8;
+  height: 12px;
+  margin: 0;
+  cursor: pointer;
+}
+
+.rack-sim-box-btn {
+  margin-top: 3px;
+  width: 100%;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 9px;
+  border-radius: 5px;
+  border: 1px solid rgba(56, 189, 248, 0.52);
+  background: rgba(56, 189, 248, 0.18);
+  color: #e0f2fe;
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.rack-sim-box-btn:hover {
+  background: rgba(56, 189, 248, 0.28);
+}
+
 /* ── Physics Lab: Load Setup Component & Interactive ROI Square ─────────────── */
 
 .plab-load-comp-btn {
