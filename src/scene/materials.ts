@@ -15,6 +15,12 @@ export interface HardwareMaterials {
   fiberTranslucentBuffer: THREE.MeshStandardMaterial;
   fiberFerruleCeramic: THREE.MeshStandardMaterial;
   siliconSubstrate: THREE.MeshStandardMaterial;
+  picSiliconHandle: THREE.MeshStandardMaterial;
+  picBoxOxide: THREE.MeshStandardMaterial;
+  picBoxTopDeck: THREE.MeshStandardMaterial;
+  picWaveguideCore: THREE.MeshStandardMaterial;
+  picGratingTeeth: THREE.MeshStandardMaterial;
+  picFacetStackCladding: THREE.MeshStandardMaterial;
   sio2Cladding: THREE.MeshStandardMaterial;
   waveguideCore: THREE.MeshStandardMaterial;
   goldBondPad: THREE.MeshStandardMaterial;
@@ -270,13 +276,50 @@ export function getHardwareMaterials(): HardwareMaterials {
       roughness: 0.14,
       metalness: 0.88,
     }),
+    picSiliconHandle: new THREE.MeshStandardMaterial({
+      color: 0xa23c2c,
+      roughness: 0.34,
+      metalness: 0.28,
+    }),
+    picBoxOxide: new THREE.MeshStandardMaterial({
+      color: 0x3b4048,
+      roughness: 0.38,
+      metalness: 0.16,
+    }),
+    picBoxTopDeck: new THREE.MeshStandardMaterial({
+      color: 0xa56f6b,
+      roughness: 0.42,
+      metalness: 0.14,
+    }),
+    picWaveguideCore: new THREE.MeshStandardMaterial({
+      color: 0xd09cf8,
+      roughness: 0.2,
+      metalness: 0.22,
+      emissive: 0x6a35a6,
+      emissiveIntensity: 0.48,
+    }),
+    picGratingTeeth: new THREE.MeshStandardMaterial({
+      color: 0xecd6ff,
+      roughness: 0.16,
+      metalness: 0.3,
+      emissive: 0xa466f0,
+      emissiveIntensity: 0.65,
+    }),
+    picFacetStackCladding: new THREE.MeshStandardMaterial({
+      color: 0x4b5563,
+      roughness: 0.16,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.32,
+      depthWrite: false,
+    }),
     sio2Cladding: new THREE.MeshStandardMaterial({
       color: 0xb5d8fa,
       roughness: 0.08,
       metalness: 0.1,
       envMapIntensity: 1.5,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.16,
       depthWrite: false,
     }),
     waveguideCore: new THREE.MeshStandardMaterial({

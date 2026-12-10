@@ -143,7 +143,6 @@ export function PhysicsLabWorkspace({
   onUpdateCircuitNode,
   onLoadPreset,
   onOpenDesigner,
-  onOpenFarField,
 }: PhysicsLabWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<PhysicsLabTab>(initialTab);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
@@ -942,13 +941,11 @@ export function PhysicsLabWorkspace({
     <div className="plab-shell">
       <div className="plab-topbar">
         <div className="plab-brand">
-          <Cpu size={15} className="plab-accent-icon" />
-          <div>
-            <div className="plab-title">Maxwell & Photonic Physics Lab</div>
-            <div className="plab-subtitle">
-              Fiber → Chip → Free-Space Numerical Solvers (2D FDE · 2D Electrostatic · 2.5D BPM · 2D Yee FDTD + NTFF)
-            </div>
-          </div>
+          <Cpu size={14} className="plab-accent-icon" />
+          <span className="plab-title">Maxwell &amp; Photonic Solver Suite</span>
+          <span className="plab-subtitle">
+            2D FDE · Electrostatic Laplace · 2.5D BPM · 2D Yee FDTD + NTFF
+          </span>
         </div>
 
         <div className="plab-tabs" role="tablist">
@@ -960,7 +957,7 @@ export function PhysicsLabWorkspace({
             onClick={() => setActiveTab('fde')}
           >
             <Layers size={13} />
-            <span>2D FDE & TFLN EO</span>
+            <span>2D FDE &amp; TFLN EO</span>
           </button>
           <button
             type="button"
@@ -980,7 +977,7 @@ export function PhysicsLabWorkspace({
             onClick={() => setActiveTab('fdtd')}
           >
             <Zap size={13} />
-            <span>2D FDTD & NTFF</span>
+            <span>2D FDTD &amp; NTFF</span>
           </button>
           <button
             type="button"
@@ -991,17 +988,6 @@ export function PhysicsLabWorkspace({
           >
             <Activity size={13} />
             <span>Circuit S-Matrix</span>
-          </button>
-        </div>
-
-        <div className="plab-top-actions">
-          <button type="button" className="plab-btn-ghost" onClick={onOpenDesigner}>
-            <PenTool size={12} />
-            <span>2D Catalog Designer</span>
-          </button>
-          <button type="button" className="plab-btn-ghost" onClick={onOpenFarField}>
-            <Radio size={12} />
-            <span>Far-Field Monitor</span>
           </button>
         </div>
       </div>

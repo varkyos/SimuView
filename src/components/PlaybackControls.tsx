@@ -91,7 +91,7 @@ export function PlaybackControls({
           onChange={handleSpeedChange}
           aria-valuetext={`${clampedSpeed.toFixed(1)}x speed`}
           style={{
-            background: `linear-gradient(90deg, #ff3b7f 0%, #ff5e3a ${fillPercent}%, rgba(148, 163, 184, 0.24) ${fillPercent}%)`,
+            background: `linear-gradient(90deg, #2f81f7 0%, #58a6ff ${fillPercent}%, rgba(148, 163, 184, 0.2) ${fillPercent}%)`,
           }}
         />
       </div>

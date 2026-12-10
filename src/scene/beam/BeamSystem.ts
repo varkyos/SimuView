@@ -203,7 +203,12 @@ export class BeamSystem {
         screenDist = THREE.MathUtils.clamp(screenDist, 4.0, 48.0);
       }
 
-      this.opaBeamSystem.setAnchor(this.scratchOrigin, opaNode.rotationRad, screenDist);
+      const chipCenterVec = new THREE.Vector3(
+        opaNode.position3D[0],
+        compiled.opticalAxisY,
+        opaNode.position3D[2],
+      );
+      this.opaBeamSystem.setAnchor(this.scratchOrigin, opaNode.rotationRad, screenDist, chipCenterVec);
       this.opaBeamSystem.setEnabledForCircuit(true);
     } else {
       this.opaBeamSystem.setEnabledForCircuit(false);

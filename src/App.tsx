@@ -24,6 +24,17 @@ import {
 } from './physics/opticalEngine';
 import { createDefaultTflnOpaConfig } from './physics/tflnOpa4x4';
 import { solveOpticalCircuit } from './physics/solver/circuitSolver';
+import {
+  getCompactRegistryVersion,
+  subscribeCompactModelRegistry,
+} from './physics/cosim/compactModelRegistry';
+import {
+  buildTflnConfigPatchFromModels,
+  computeCircuitCoSimStatus,
+  runFullCoSimulation,
+  type CoSimProgress,
+  type CoSimRunReport,
+} from './physics/cosim/coSimulationEngine';
 import { SceneController } from './scene/SceneController';
 import type {
   CameraPresetId,
@@ -78,6 +89,17 @@ export function App() {
   const [floatingFarFieldOpen, setFloatingFarFieldOpen] = useState(false);
   const [tflnConsoleOpen, setTflnConsoleOpen] = useState(false);
   const [labFocusNode, setLabFocusNode] = useState<CircuitNode | null>(null);
+  const [compactRegVersion, setCompactRegVersion] = useState<number>(() =>
+    getCompactRegistryVersion(),
+  );
+  const [coSimProgress, setCoSimProgress] = useState<CoSimProgress | null>(null);
+  const [lastCoSimReport, setLastCoSimReport] = useState<CoSimRunReport | null>(null);
+
+  useEffect(() => {
+    return subscribeCompactModelRegistry(() => {
+      setCompactRegVersion(getCompactRegistryVersion());
+    });
+  }, []);
 
   const latestParamsRef = useRef<OpticalParams>(state.params);
   latestParamsRef.current = state.params;
@@ -96,7 +118,14 @@ export function App() {
 
   const solverResult = useMemo(
     () => solveOpticalCircuit(activeCircuit, state.params),
-    [activeCircuit, state.params],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeCircuit, state.params, compactRegVersion],
+  );
+
+  const coSimStatus = useMemo(
+    () => computeCircuitCoSimStatus(activeCircuit, state.params),
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeCircuit, state.params, compactRegVersion],
   );
 
   const telemetry = useMemo(
@@ -432,11 +461,113 @@ export function App() {
     setWorkspaceMode('physics-lab');
   }, []);
 
-  const designerCircuitName = draftCircuit.name;
-  const designerPartCount = draftCircuit.nodes.length;
+  const handleRunFullCoSim = useCallback(
+    async (forceRecompute = false) => {
+      try {
+        const report = await runFullCoSimulation(activeCircuit, latestParamsRef.current, {
+          forceRecompute,
+          onProgress: (prog) => setCoSimProgress(prog),
+        });
+        setLastCoSimReport(report);
+        if (report.tflnConfigPatch) {
+          setState((prev) => ({
+            ...prev,
+            params: {
+              ...prev.params,
+              tflnConfig: {
+                ...(prev.params.tflnConfig ?? createDefaultTflnOpaConfig()),
+                ...report.tflnConfigPatch,
+              },
+            },
+          }));
+        }
+      } catch (err) {
+        console.error('Co-Simulation failed:', err);
+        setCoSimProgress(null);
+      }
+    },
+    [activeCircuit],
+  );
+
+  const handleApplyExternalTflnBindings = useCallback(() => {
+    const patch = buildTflnConfigPatchFromModels(latestParamsRef.current);
+    if (Object.keys(patch).length > 0) {
+      setState((prev) => ({
+        ...prev,
+        params: {
+          ...prev.params,
+          tflnConfig: {
+            ...(prev.params.tflnConfig ?? createDefaultTflnOpaConfig()),
+            ...patch,
+          },
+        },
+      }));
+    }
+  }, []);
+
+  const handleCapturePng = useCallback(() => {
+    const url = controllerRef.current?.capturePublicationPng({
+      title: activeCircuit.name,
+      subtitle: `${state.params.wavelengthNm.toFixed(1)} nm · ${state.params.physicsMode}`,
+      readout: `${telemetry.detectedPowerDbm.toFixed(2)} dBm`,
+    });
+    if (url) {
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `${activeCircuit.id}-figure.png`;
+      a.click();
+    }
+  }, [activeCircuit.id, activeCircuit.name, state.params.physicsMode, state.params.wavelengthNm, telemetry.detectedPowerDbm]);
+
+  const handleOpenTflnConsole = useCallback(() => {
+    handleUpdateParams({
+      outputMode: 'opa',
+      opaArchitecture: 'tfln-4x4',
+    });
+    setTflnConsoleOpen(true);
+  }, [handleUpdateParams]);
+
+  const topbarCircuitName = workspaceMode === 'designer' ? draftCircuit.name : activeCircuit.name;
+  const topbarPartCount =
+    workspaceMode === 'designer' ? draftCircuit.nodes.length : activeCircuit.nodes.length;
+  const isTflnActive =
+    compiled.hasOpaChip &&
+    state.params.outputMode === 'opa' &&
+    state.params.opaArchitecture === 'tfln-4x4';
+  const showTopBar = !(presentationMode && workspaceMode === '3d');
 
   return (
     <main className="simuview-root">
+      {showTopBar && (
+        <WorkspaceSwitcher
+          workspaceMode={workspaceMode}
+          onWorkspaceModeChange={handleWorkspaceModeChange}
+          circuitName={topbarCircuitName}
+          circuitPartCount={topbarPartCount}
+          wavelengthNm={state.params.wavelengthNm}
+          isTflnActive={isTflnActive}
+          coSimStatus={coSimStatus}
+          coSimProgress={coSimProgress}
+          lastCoSimReport={lastCoSimReport}
+          onRunFullCoSim={handleRunFullCoSim}
+          onOpenExternalData={() => setLumericalOpen(true)}
+          onOpenMath={() => setMathOpen(true)}
+          onOpenManual={() => setManualOpen(true)}
+          onOpenTflnConsole={handleOpenTflnConsole}
+          floatingFarFieldOpen={floatingFarFieldOpen}
+          onToggleFloatingFarField={() => setFloatingFarFieldOpen((open) => !open)}
+          onCapturePng={handleCapturePng}
+          onTogglePresentation={() => setPresentationMode((p) => !p)}
+          gpuStats={gpuStats}
+          gpuSelection={gpuSelection}
+          isSwitchingGpu={isSwitchingGpu}
+          qualityMode={qualityMode}
+          maxFps={maxFps}
+          onSelectGpu={handleSelectGpu}
+          onQualityModeChange={setQualityMode}
+          onMaxFpsChange={setMaxFps}
+        />
+      )}
       <div
         ref={containerRef}
         className="simuview-canvas-container"
@@ -449,18 +580,7 @@ export function App() {
             state={state}
             telemetry={telemetry}
             activeCircuit={activeCircuit}
-            gpuStats={gpuStats}
-            qualityMode={qualityMode}
-            onQualityModeChange={setQualityMode}
-            maxFps={maxFps}
-            onMaxFpsChange={setMaxFps}
-            gpuSelection={gpuSelection}
-            isSwitchingGpu={isSwitchingGpu}
-            onSelectGpu={handleSelectGpu}
-            workspaceMode={workspaceMode}
             onWorkspaceModeChange={handleWorkspaceModeChange}
-            circuitName={activeCircuit.name}
-            circuitPartCount={activeCircuit.nodes.length}
             hasOpaChip={compiled.hasOpaChip}
             onTogglePlay={handleTogglePlay}
             onFlowSpeedChange={handleFlowSpeedChange}
@@ -468,37 +588,15 @@ export function App() {
             onSelectPreset={handleSelectPreset}
             onUpdateParams={handleUpdateParams}
             onResetParams={handleResetParams}
-            onOpenMath={() => setMathOpen(true)}
-            onOpenLumerical={() => setLumericalOpen(true)}
-            onOpenManual={() => setManualOpen(true)}
             presentationMode={presentationMode}
             onTogglePresentation={() => setPresentationMode((p) => !p)}
-            floatingFarFieldOpen={floatingFarFieldOpen}
             onToggleFloatingFarField={() => setFloatingFarFieldOpen((open) => !open)}
             onOpenStandaloneFarField={() => {
               setFloatingFarFieldOpen(false);
               setWorkspaceMode('farfield');
             }}
-            onOpenTflnConsole={() => {
-              handleUpdateParams({
-                outputMode: 'opa',
-                opaArchitecture: 'tfln-4x4',
-              });
-              setTflnConsoleOpen(true);
-            }}
-            onCapturePng={() => {
-              const url = controllerRef.current?.capturePublicationPng({
-                title: activeCircuit.name,
-                subtitle: `${state.params.wavelengthNm.toFixed(1)} nm · ${state.params.physicsMode}`,
-                readout: `${telemetry.detectedPowerDbm.toFixed(2)} dBm`,
-              });
-              if (url) {
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `${activeCircuit.id}-figure.png`;
-                a.click();
-              }
-            }}
+            onOpenTflnConsole={handleOpenTflnConsole}
+            onCapturePng={handleCapturePng}
           />
           {floatingFarFieldOpen && !presentationMode && (
             <FarFieldMonitor
@@ -539,66 +637,49 @@ export function App() {
           onClose={() => setWorkspaceMode('3d')}
         />
       ) : workspaceMode === 'physics-lab' ? (
-        <>
-          <PhysicsLabWorkspace
-            focusNode={labFocusNode}
-            params={state.params}
-            telemetry={telemetry}
-            activeCircuit={activeCircuit}
-            solverResult={solverResult}
-            onUpdateParams={handleUpdateParams}
-            onUpdateCircuitNode={handleUpdateActiveCircuitNode}
-            onLoadPreset={(presetId) => {
-              swapToPreset(presetId);
-              if (presetId === 'tfln-4x4-bench') {
-                handleUpdateParams({
-                  outputMode: 'opa',
-                  opaArchitecture: 'tfln-4x4',
-                });
-              }
-            }}
-            onOpenDesigner={() => setWorkspaceMode('designer')}
-            onOpenFarField={() => setWorkspaceMode('farfield')}
-          />
-          <div className="hud-overlay" style={{ zIndex: 60 }}>
-            <WorkspaceSwitcher
-              workspaceMode={workspaceMode}
-              onWorkspaceModeChange={handleWorkspaceModeChange}
-              circuitName={activeCircuit.name}
-              circuitPartCount={activeCircuit.nodes.length}
-            />
-          </div>
-        </>
+        <PhysicsLabWorkspace
+          focusNode={labFocusNode}
+          params={state.params}
+          telemetry={telemetry}
+          activeCircuit={activeCircuit}
+          solverResult={solverResult}
+          onUpdateParams={handleUpdateParams}
+          onUpdateCircuitNode={handleUpdateActiveCircuitNode}
+          onLoadPreset={(presetId) => {
+            swapToPreset(presetId);
+            if (presetId === 'tfln-4x4-bench') {
+              handleUpdateParams({
+                outputMode: 'opa',
+                opaArchitecture: 'tfln-4x4',
+              });
+            }
+          }}
+          onOpenDesigner={() => setWorkspaceMode('designer')}
+          onOpenFarField={() => setWorkspaceMode('farfield')}
+        />
       ) : (
-        <>
-          <div
-            style={{
-              position: 'fixed',
-              inset: 0,
-              zIndex: 10,
-              background: '#06090f',
+        <div
+          style={{
+            position: 'fixed',
+            top: 44,
+            left: 0,
+            right: 0,
+            bottom: 0,
+            zIndex: 10,
+            background: '#090c12',
+          }}
+        >
+          <CircuitDesigner
+            circuit={draftCircuit}
+            globalParams={state.params}
+            onCircuitChange={(next) => {
+              setDraftCircuit(next);
+              setActiveCircuit(next);
             }}
-          >
-            <CircuitDesigner
-              circuit={draftCircuit}
-              globalParams={state.params}
-              onCircuitChange={(next) => {
-                setDraftCircuit(next);
-                setActiveCircuit(next);
-              }}
-              onImportTo3D={handleImportTo3D}
-              onOpenPhysicsLab={handleOpenPhysicsLabForNode}
-            />
-          </div>
-          <div className="hud-overlay" style={{ zIndex: 60 }}>
-            <WorkspaceSwitcher
-              workspaceMode={workspaceMode}
-              onWorkspaceModeChange={handleWorkspaceModeChange}
-              circuitName={designerCircuitName}
-              circuitPartCount={designerPartCount}
-            />
-          </div>
-        </>
+            onImportTo3D={handleImportTo3D}
+            onOpenPhysicsLab={handleOpenPhysicsLabForNode}
+          />
+        </div>
       )}
       {workspaceMode === '3d' && !presentationMode && (
         <NodeQuickInspector3D
@@ -621,6 +702,9 @@ export function App() {
         circuit={activeCircuit}
         params={state.params}
         solverResult={solverResult}
+        lastCoSimReport={lastCoSimReport}
+        onRunFullCoSim={handleRunFullCoSim}
+        onApplyExternalBindings={handleApplyExternalTflnBindings}
         onUpdateParams={handleUpdateParams}
         onClose={() => setLumericalOpen(false)}
       />

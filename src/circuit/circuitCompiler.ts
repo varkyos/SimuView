@@ -601,7 +601,7 @@ export function compileCircuitToScene(
       outAfterPolarizer = true;
     }
 
-    // Special case: emit internal waveguide segment inside OPA chip even if no screen is wired yet
+    // Special case: emit short input coupler launch glow into the root MMI splitter of the OPA chip
     if (behavior === 'opa-emitter' && packet.entryPortId) {
       const entryWorld = currentNode.portsWorld[packet.entryPortId];
       const opaFacetWorld = currentNode.portsWorld['opa-out'];
@@ -611,17 +611,20 @@ export function compileCircuitToScene(
         const segIntensity = outExtinguished
           ? 0
           : clamp(outPowerBaseMw / referencePowerMw, 0, 1);
+        const [ex, ey, ez] = entryWorld.position3D;
+        const [fx, , fz] = opaFacetWorld.position3D;
+        const mmiRootPt: [number, number, number] = [
+          ex + (fx - ex) * 0.14,
+          ey,
+          ez + (fz - ez) * 0.14,
+        ];
         segments.push({
           id: `internal-${currentNode.node.id}-waveguide`,
           connectionId: `internal-${currentNode.node.id}`,
           medium: 'free-space',
           isCurved: false,
-          radius: 0.075,
-          points: [
-            entryWorld.position3D,
-            [currentNode.position3D[0], opticalAxisY, currentNode.position3D[2]],
-            opaFacetWorld.position3D,
-          ],
+          radius: 0.036,
+          points: [entryWorld.position3D, mmiRootPt],
           intensity: segIntensity,
           powerMw: outPowerBaseMw,
           powerDbm: mwToDbm(outPowerBaseMw),

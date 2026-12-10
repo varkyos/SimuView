@@ -125,11 +125,12 @@ export function createOpticalBenchRig(): OpticalBenchRig {
         polarizerRig.setAngleDeg(params.polarizerAngleDeg);
       }
 
-      // Update dual-mode photonic chip (PIC-OPA TiN phase shifters + parallel emitter facet)
-      chipRig.update(params, telemetry);
+      // Update dual-mode photonic chip (PIC-OPA waveguides, phase shifters, end-fire/surface emitters & overhead canopy)
+      const chipChanged = chipRig.update(params, telemetry, dt);
 
+      let screenChanged = false;
       if (params.outputMode === 'opa') {
-        opaScreenRig.update(params, telemetry, dt);
+        screenChanged = opaScreenRig.update(params, telemetry, dt);
       } else {
         detectorRig.updateDisplay(params, telemetry);
         traceElapsed += dt;
@@ -149,10 +150,11 @@ export function createOpticalBenchRig(): OpticalBenchRig {
         laserRig.updateDisplay(params.laserPowerMw, params.wavelengthNm);
       }
 
-      return modeChanged || polarizerMoved;
+      return modeChanged || polarizerMoved || chipChanged || screenChanged;
     },
     dispose: () => {
       laserRig.dispose();
+      chipRig.dispose?.();
       detectorRig.dispose();
       opaScreenRig.dispose();
     },

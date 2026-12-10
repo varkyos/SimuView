@@ -444,13 +444,14 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
     const world = clientToWorldMm(e.clientX, e.clientY);
     setCursorMm(world);
 
-    if (panRef.current && panRef.current.pointerId === e.pointerId) {
-      const dx = e.clientX - panRef.current.startClientX;
-      const dy = e.clientY - panRef.current.startClientY;
+    const pan = panRef.current;
+    if (pan && pan.pointerId === e.pointerId) {
+      const nextTx = pan.originTx + (e.clientX - pan.startClientX);
+      const nextTy = pan.originTy + (e.clientY - pan.startClientY);
       setView((prev) => ({
         ...prev,
-        tx: panRef.current!.originTx + dx,
-        ty: panRef.current!.originTy + dy,
+        tx: nextTx,
+        ty: nextTy,
       }));
       return;
     }
@@ -1316,7 +1317,7 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
                     fill={isSelected ? '#ffffff' : '#cbd5e1'}
                     fontSize={8.2}
                     fontWeight={isSelected ? 700 : 600}
-                    fontFamily="Inter, -apple-system, sans-serif"
+                    fontFamily="IBM Plex Sans, -apple-system, sans-serif"
                   >
                     {displayLabel}
                   </text>

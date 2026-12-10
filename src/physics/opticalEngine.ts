@@ -41,6 +41,7 @@ export const DEFAULT_OPTICAL_PARAMS: OpticalParams = {
   phaseShiftRad: 0,
   opaTopology: 'linear',
   opaArchitecture: 'generic-ula',
+  opaEmissionMode: 'end-fire',
   tflnConfig: createDefaultTflnOpaConfig(),
   emitterCountZ: 16,
   emitterCountY: 8,

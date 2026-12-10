@@ -543,6 +543,10 @@ export class OpaBeamSystem {
   private readonly phaseFront: PhaseFrontHandle;
 
   private screenDistance: number;
+  private endFireOrigin: THREE.Vector3;
+  private chipCenter: THREE.Vector3;
+  private anchorRotationY = 0;
+  private lastEmissionMode: string | null = null;
   private enabledForCircuit = true;
   private maxActiveLobes = LOBE_POOL_SIZE;
 
@@ -553,8 +557,11 @@ export class OpaBeamSystem {
   constructor() {
     this.group = new THREE.Group();
     this.group.name = 'opa-beam-system';
+    this.endFireOrigin = new THREE.Vector3(POSITIONS.chipHalfLength, OPTICAL_AXIS_Y, 0);
+    this.chipCenter = new THREE.Vector3(POSITIONS.chipCenter, OPTICAL_AXIS_Y, 0);
     // Default anchor at the PIC-OPA's +X emitting facet (parallel to -X entry plane)
-    this.group.position.set(POSITIONS.chipHalfLength, OPTICAL_AXIS_Y, 0);
+    this.group.position.copy(this.endFireOrigin);
+    this.group.rotation.order = 'YXZ';
 
     this.screenDistance = POSITIONS.opaScreenX - POSITIONS.chipHalfLength;
 
@@ -577,12 +584,31 @@ export class OpaBeamSystem {
 
   /**
    * Dynamically repositions & orients the entire OPA radiation system to any
-   * imported PIC-OPA chip's emitting facet and clips cleanly at `screenDistance`.
+   * imported PIC-OPA chip's emitting facet (or upward surface grating center) and clips at screenDistance.
    */
-  public setAnchor(origin: THREE.Vector3, rotationY: number, screenDistance: number): void {
-    this.group.position.copy(origin);
-    this.group.rotation.set(0, rotationY, 0);
+  public setAnchor(
+    origin: THREE.Vector3,
+    rotationY: number,
+    screenDistance: number,
+    chipCenter?: THREE.Vector3,
+  ): void {
+    this.endFireOrigin.copy(origin);
+    this.anchorRotationY = rotationY;
     this.screenDistance = Math.max(screenDistance, 2.0);
+    if (chipCenter) {
+      this.chipCenter.copy(chipCenter);
+    } else {
+      const cosR = Math.cos(rotationY);
+      const sinR = Math.sin(rotationY);
+      this.chipCenter.set(
+        origin.x - cosR * POSITIONS.chipHalfLength,
+        origin.y,
+        origin.z + sinR * POSITIONS.chipHalfLength,
+      );
+    }
+    this.lastEmissionMode = null;
+    this.group.position.copy(origin);
+    this.group.rotation.set(0, rotationY, 0, 'YXZ');
 
     for (let i = 0; i < LOBE_POOL_SIZE; i += 1) {
       this.beamHandles[i].uClipScreenX.value = this.screenDistance;
@@ -622,6 +648,39 @@ export class OpaBeamSystem {
       return;
     }
 
+    const isUpward = params.opaEmissionMode === 'surface-grating';
+    const is2D = params.opaArchitecture === 'tfln-4x4' || params.opaTopology === '2d';
+    const activeScreenDist = isUpward
+      ? POSITIONS.opaOverheadScreenHeightY
+      : this.screenDistance;
+    const endFireYOffset = !isUpward && is2D ? -0.185 : 0;
+
+    const anchorKey = `${params.opaEmissionMode}|${is2D ? '2d' : '1d'}`;
+    if (anchorKey !== this.lastEmissionMode) {
+      this.lastEmissionMode = anchorKey;
+      if (isUpward) {
+        const cosR = Math.cos(this.anchorRotationY);
+        const sinR = Math.sin(this.anchorRotationY);
+        this.group.position.set(
+          this.chipCenter.x + cosR * POSITIONS.opaSurfaceCenterOffsetX,
+          this.chipCenter.y + 0.06,
+          this.chipCenter.z - sinR * POSITIONS.opaSurfaceCenterOffsetX,
+        );
+        // Rotate local +X boresight straight up (+Y), preserving chip yaw around world Y
+        this.group.rotation.set(0, this.anchorRotationY, Math.PI / 2, 'YXZ');
+      } else {
+        this.group.position.set(
+          this.endFireOrigin.x,
+          this.endFireOrigin.y + endFireYOffset,
+          this.endFireOrigin.z,
+        );
+        this.group.rotation.set(0, this.anchorRotationY, 0, 'YXZ');
+      }
+      for (let i = 0; i < LOBE_POOL_SIZE; i += 1) {
+        this.beamHandles[i].uClipScreenX.value = activeScreenDist;
+      }
+    }
+
     const opa = telemetry.opa;
     const wavelengthShift = THREE.MathUtils.clamp((params.wavelengthNm - 1550) / 30, -1, 1);
     const powerScale = THREE.MathUtils.clamp(
@@ -630,21 +689,26 @@ export class OpaBeamSystem {
       1.6
     );
     const polTx = THREE.MathUtils.clamp(telemetry.polarizerTransmission, 0, 1);
-    const is2D = params.opaTopology === '2d';
 
     const fwhmAzRad = Math.max(opa.fwhmAzimuthDeg, 0.4) * DEG2RAD;
     const fwhmElRad = Math.max(opa.fwhmElevationDeg, 0.4) * DEG2RAD;
     const spreadZ = THREE.MathUtils.clamp(
-      this.screenDistance * Math.tan(fwhmAzRad * 0.68),
+      activeScreenDist * Math.tan(fwhmAzRad * 0.68),
       0.16,
-      4.6
+      isUpward ? 3.8 : 4.6
     );
     const spreadY = is2D
-      ? THREE.MathUtils.clamp(this.screenDistance * Math.tan(fwhmElRad * 0.68), 0.16, 4.4)
-      : 4.75;
+      ? THREE.MathUtils.clamp(activeScreenDist * Math.tan(fwhmElRad * 0.68), 0.16, isUpward ? 3.6 : 4.4)
+      : isUpward
+        ? 3.85
+        : 4.75;
 
-    const halfW = (POSITIONS.opaScreenWidth - 0.6) * 0.5;
-    const halfH = (POSITIONS.opaScreenHeight - 0.6) * 0.5;
+    const halfW = isUpward
+      ? (POSITIONS.opaOverheadScreenWidth - 0.5) * 0.5
+      : (POSITIONS.opaScreenWidth - 0.6) * 0.5;
+    const halfH = isUpward
+      ? (POSITIONS.opaOverheadScreenDepth - 0.5) * 0.5
+      : (POSITIONS.opaScreenHeight - 0.6) * 0.5;
     const lobes = opa.gratingLobes;
 
     // 1. Update pre-allocated pool of 9 steered main + grating lobe beams
@@ -663,7 +727,7 @@ export class OpaBeamSystem {
       const hitY = THREE.MathUtils.clamp((lobe.elevationDeg / 40.0) * halfH, -halfH, halfH);
 
       h.mesh.visible = true;
-      h.uEndPoint.value.set(this.screenDistance, hitY, hitZ);
+      h.uEndPoint.value.set(activeScreenDist, hitY - endFireYOffset, hitZ);
       h.uSpreadZ.value = spreadZ;
       h.uSpreadY.value = spreadY;
       h.uRelativePower.value = isMain

@@ -92,14 +92,9 @@ export const DesignerToolbar: React.FC<DesignerToolbarProps> = ({
 
   return (
     <header className="designer-toolbar">
-      {/* Left: Brand + Preset Selector */}
+      {/* Left: Circuit Preset Selector */}
       <div className="designer-toolbar-group">
-        <div className="designer-brand">
-          <span className="designer-brand-dot" aria-hidden />
-          <span className="designer-brand-title">SimuView</span>
-          <span className="designer-brand-tag">2D Designer</span>
-        </div>
-
+        <span className="designer-toolbar-label">Template</span>
         <select
           className="designer-select designer-preset-select"
           value={matchingPresetId}
@@ -116,7 +111,7 @@ export const DesignerToolbar: React.FC<DesignerToolbarProps> = ({
           )}
           {CIRCUIT_PRESETS.map((preset) => (
             <option key={preset.id} value={preset.id}>
-              Preset: {preset.name}
+              {preset.name}
             </option>
           ))}
         </select>

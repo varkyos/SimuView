@@ -20,6 +20,8 @@ export type OpaTopology = 'linear' | '2d';
 
 export type OpaArchitectureMode = 'generic-ula' | 'tfln-4x4';
 
+export type OpaEmissionMode = 'end-fire' | 'surface-grating';
+
 export type OpaScanMode = 'manual' | 'sweep-1d' | 'raster-2d' | 'lissajous';
 
 export interface TflnOpaConfig {
@@ -134,6 +136,7 @@ export interface OpticalParams {
   phaseShiftRad: number;
   opaTopology: OpaTopology;
   opaArchitecture: OpaArchitectureMode;
+  opaEmissionMode: OpaEmissionMode;
   tflnConfig: TflnOpaConfig;
   emitterCountZ: number;
   emitterCountY: number;

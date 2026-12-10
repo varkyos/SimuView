@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Activity, Crosshair, ExternalLink, LineChart, Maximize2, Radio } from 'lucide-react';
+import { Activity, ChevronDown, ChevronUp, Crosshair, ExternalLink, LineChart, Maximize2, Radio } from 'lucide-react';
 import type { SimuViewCircuit } from '../circuit/circuitSchema';
 import {
   evaluateBeamProfilerGrid,
@@ -81,6 +81,7 @@ export function DetectorReadout({
 }: DetectorReadoutProps) {
   const isOpa = params.outputMode === 'opa';
   const [activeTab, setActiveTab] = useState<InstrumentTab>(isOpa ? 'opa' : 'power');
+  const [isCollapsed, setIsCollapsed] = useState(false);
   const is2D = params.opaTopology === '2d';
   const { opa } = telemetry;
 
@@ -476,52 +477,101 @@ export function DetectorReadout({
   }, [isOpa, params, telemetry]);
 
   const renderTabBar = () => (
-    <div
-      className="hud-mode-strip"
-      role="tablist"
-      aria-label="Virtual optical instruments"
-      style={{ marginBottom: 8 }}
-    >
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'power'}
-        className={`hud-seg-btn${activeTab === 'power' ? ' is-active' : ''}`}
-        onClick={() => setActiveTab('power')}
+    <div className="hud-inst-bar">
+      <div
+        className="hud-inst-tabs"
+        role="tablist"
+        aria-label="Virtual optical instruments"
       >
-        Power
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'osa'}
-        className={`hud-seg-btn${activeTab === 'osa' ? ' is-active is-cyan' : ''}`}
-        onClick={() => setActiveTab('osa')}
-      >
-        OSA
-      </button>
-      <button
-        type="button"
-        role="tab"
-        aria-selected={activeTab === 'profiler'}
-        className={`hud-seg-btn${activeTab === 'profiler' ? ' is-active' : ''}`}
-        onClick={() => setActiveTab('profiler')}
-      >
-        Profiler
-      </button>
-      {isOpa && (
         <button
           type="button"
           role="tab"
-          aria-selected={activeTab === 'opa'}
-          className={`hud-seg-btn${activeTab === 'opa' ? ' is-active is-cyan' : ''}`}
-          onClick={() => setActiveTab('opa')}
+          aria-selected={activeTab === 'power'}
+          className={`hud-inst-tab${activeTab === 'power' ? ' is-active' : ''}`}
+          onClick={() => {
+            setActiveTab('power');
+            setIsCollapsed(false);
+          }}
         >
-          OPA
+          Power
         </button>
-      )}
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'osa'}
+          className={`hud-inst-tab${activeTab === 'osa' ? ' is-active' : ''}`}
+          onClick={() => {
+            setActiveTab('osa');
+            setIsCollapsed(false);
+          }}
+        >
+          OSA
+        </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === 'profiler'}
+          className={`hud-inst-tab${activeTab === 'profiler' ? ' is-active' : ''}`}
+          onClick={() => {
+            setActiveTab('profiler');
+            setIsCollapsed(false);
+          }}
+        >
+          Profiler
+        </button>
+        {isOpa && (
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'opa'}
+            className={`hud-inst-tab${activeTab === 'opa' ? ' is-active' : ''}`}
+            onClick={() => {
+              setActiveTab('opa');
+              setIsCollapsed(false);
+            }}
+          >
+            OPA
+          </button>
+        )}
+      </div>
+      <button
+        type="button"
+        className="hud-inst-collapse-btn"
+        onClick={() => setIsCollapsed((c) => !c)}
+        title={isCollapsed ? 'Expand instrument readout' : 'Minimize instrument readout'}
+        aria-label={isCollapsed ? 'Expand instrument readout' : 'Minimize instrument readout'}
+      >
+        {isCollapsed ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+      </button>
     </div>
   );
+
+  if (isCollapsed) {
+    return (
+      <section className="hud-glass hud-detector-card is-collapsed" aria-label="Minimized Optical Instrument Readout">
+        {renderTabBar()}
+        <div className="hud-detector-collapsed-summary hud-mono">
+          {isOpa ? (
+            <>
+              <span>OPA θ_z {formatSignedDeg(params.steerAzimuthDeg)}</span>
+              <span className="hud-gpu-sep">·</span>
+              <span>FWHM {opa.fwhmAzimuthDeg.toFixed(2)}°</span>
+              <span className="hud-gpu-sep">·</span>
+              <span className="hud-accent-cyan">{opa.directivityDbi.toFixed(1)} dBi</span>
+            </>
+          ) : (
+            <>
+              <span>PM400</span>
+              <span className="hud-gpu-sep">·</span>
+              <span>{formatDbm(telemetry.detectedPowerDbm)} dBm</span>
+              <span className="hud-gpu-sep">·</span>
+              <span className="hud-accent-cyan">{formatLinearPower(telemetry.detectedPowerMw)}</span>
+            </>
+          )}
+        </div>
+      </section>
+    );
+  }
 
   // ── Mode A: PIC-OPA Far-Field Analyzer ──────────────────────────────────
   if (isOpa && activeTab === 'opa') {

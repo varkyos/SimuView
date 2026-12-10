@@ -38,6 +38,16 @@ import {
   registerNumericalTable,
 } from '../physics/numerical/numericalTableRegistry';
 import {
+  bindCompactModelToNode,
+  getNodeBoundModelId,
+  listExternalCompactModels,
+  resolveActiveNodeCompactModel,
+} from '../physics/cosim/compactModelRegistry';
+import {
+  computeNodeGeometryHash,
+  TIER1_CHIP_PRIMITIVES,
+} from '../physics/cosim/coSimulationEngine';
+import {
   getMediumColor,
   getMediumLabel,
   getPortColor,
@@ -407,6 +417,74 @@ export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
                     </div>
                   );
                 })}
+                {TIER1_CHIP_PRIMITIVES.has(resolved.primitiveType) && (() => {
+                  const hash = computeNodeGeometryHash(
+                    selectedNode,
+                    resolved.primitiveType,
+                    resolved.physics,
+                    { wavelengthNm: 1550 },
+                  );
+                  const active = resolveActiveNodeCompactModel(selectedNode.id, hash);
+                  const boundId = getNodeBoundModelId(selectedNode.id) ?? '';
+                  const extList = listExternalCompactModels().filter((m) => {
+                    if (resolved.primitiveType === 'mmi-splitter' || resolved.primitiveType === 'y-junction') {
+                      return m.kind === 's-matrix';
+                    }
+                    if (resolved.primitiveType === 'eo-phase-shifter' || resolved.primitiveType === 'waveguide') {
+                      return m.kind === 'mode-fde' || m.kind === 's-matrix';
+                    }
+                    if (resolved.primitiveType === 'opa-array') {
+                      return m.kind === 'far-field';
+                    }
+                    return true;
+                  });
+                  const badgeColor =
+                    active.backing === 'external-import'
+                      ? '#38bdf8'
+                      : active.backing === 'maxwell-cached'
+                        ? '#34d399'
+                        : active.backing === 'stale'
+                          ? '#fbbf24'
+                          : '#94a3b8';
+                  return (
+                    <div
+                      style={{
+                        marginTop: 8,
+                        padding: '6px 8px',
+                        borderRadius: 6,
+                        background: 'rgba(15, 23, 42, 0.7)',
+                        border: '1px solid rgba(148, 163, 184, 0.2)',
+                        fontSize: 11,
+                      }}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                        <span style={{ color: '#94a3b8' }}>Physics Backing</span>
+                        <span className="designer-mono" style={{ color: badgeColor, fontWeight: 600 }}>
+                          {active.label}
+                        </span>
+                      </div>
+                      {extList.length > 0 && (
+                        <select
+                          className="designer-select"
+                          value={boundId}
+                          onChange={(e) => {
+                            bindCompactModelToNode(
+                              selectedNode.id,
+                              e.target.value ? e.target.value : null,
+                            );
+                          }}
+                        >
+                          <option value="">Auto (Maxwell Co-Sim / Analytic)</option>
+                          {extList.map((m) => (
+                            <option key={m.id} value={m.id}>
+                              [{m.source.toUpperCase()}] {m.name}
+                            </option>
+                          ))}
+                        </select>
+                      )}
+                    </div>
+                  );
+                })()}
                 {onOpenPhysicsLab && (
                   <button
                     type="button"

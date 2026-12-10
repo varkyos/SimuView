@@ -44,6 +44,10 @@ export const POSITIONS = {
   opaScreenX: 21.5,
   opaScreenWidth: 15.0,
   opaScreenHeight: 11.0,
+  opaSurfaceCenterOffsetX: 1.08,
+  opaOverheadScreenHeightY: 11.4,
+  opaOverheadScreenWidth: 13.0,
+  opaOverheadScreenDepth: 9.6,
 } as const;
 
 export const DETECTOR_CLOSEUP_CAMERA: CameraPresetConfig = {
@@ -51,6 +55,13 @@ export const DETECTOR_CLOSEUP_CAMERA: CameraPresetConfig = {
   label: 'Tabletop Photodetector',
   position: [18.5, 11.5, 14.5],
   target: [18.8, 3.8, 1.2],
+};
+
+export const OVERHEAD_SCREEN_CLOSEUP_CAMERA: CameraPresetConfig = {
+  id: 'target-closeup',
+  label: 'Overhead Far-Field Target',
+  position: [7.8, 25.2, 18.8],
+  target: [1.1, 14.4, 0.0],
 };
 
 export const CAMERA_PRESETS: Record<CameraPresetId, CameraPresetConfig> = {
@@ -63,8 +74,8 @@ export const CAMERA_PRESETS: Record<CameraPresetId, CameraPresetConfig> = {
   'chip-closeup': {
     id: 'chip-closeup',
     label: 'PIC-OPA Chip Close-Up',
-    position: [1.8, 12.6, 10.6],
-    target: [0.8, 7.5, 0.0],
+    position: [4.5, 10.1, 5.1],
+    target: [0.45, 7.35, 0.0],
   },
   'target-closeup': {
     id: 'target-closeup',

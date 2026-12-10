@@ -125,9 +125,19 @@ export function SettingsMenu({
   return (
     <div ref={containerRef} className="hud-settings-anchor">
       <div className="hud-settings-trigger-row">
+        {showMiniFps && (
+          <div className="hud-mini-fps-readout hud-mono" aria-label="Mini FPS readout">
+            <span className={`hud-gpu-fps${fpsClass ? ` ${fpsClass}` : ''}`}>
+              {fps !== null ? `${fps} FPS` : '-- FPS'}
+            </span>
+            <span className="hud-gpu-sep" aria-hidden="true">·</span>
+            <span className="hud-gpu-stat">{frameMs}</span>
+          </div>
+        )}
+
         <button
           type="button"
-          className={`hud-glass hud-gear-btn${isOpen ? ' is-open' : ''}`}
+          className={`hud-gear-btn${isOpen ? ' is-open' : ''}`}
           onClick={() => setIsOpen((prev) => !prev)}
           aria-expanded={isOpen}
           aria-haspopup="dialog"
@@ -135,35 +145,17 @@ export function SettingsMenu({
           title="Engine & GPU Settings"
         >
           <Settings
-            size={17}
-            strokeWidth={2}
+            size={14}
+            strokeWidth={1.9}
             className="hud-gear-icon"
             aria-hidden="true"
           />
-          <span
-            className={`hud-gear-dot${fpsClass ? ` ${fpsClass}` : ''}`}
-            aria-hidden="true"
-          />
         </button>
-
-        {showMiniFps && (
-          <div className="hud-glass hud-mini-fps-pill hud-mono" aria-label="Mini FPS readout">
-            <span className={`hud-gpu-fps${fpsClass ? ` ${fpsClass}` : ''}`}>
-              {fps !== null ? `${fps} FPS` : '-- FPS'}
-            </span>
-            <span className="hud-gpu-sep" aria-hidden="true">·</span>
-            <span className="hud-gpu-stat">{frameMs}</span>
-            <span className="hud-gpu-sep" aria-hidden="true">·</span>
-            <span className="hud-gpu-stat">
-              {gpuStats?.rendererBackend.startsWith('WebGPU') ? 'WebGPU' : 'WebGL2'}
-            </span>
-          </div>
-        )}
       </div>
 
       {isOpen && (
         <div
-          className="hud-glass hud-settings-popover"
+          className="hud-settings-popover"
           role="dialog"
           aria-label="Engine and GPU Settings"
         >

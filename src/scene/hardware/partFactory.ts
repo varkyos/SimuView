@@ -749,11 +749,12 @@ export function createCatalogPart3D(
 
       return {
         group,
-        update: (params, telemetry) => {
+        update: (params, telemetry, dt) => {
           const opaParams =
             params.outputMode === 'opa' ? params : { ...params, outputMode: 'opa' as const };
-          chipRig.update(opaParams, telemetry);
+          return chipRig.update(opaParams, telemetry, dt);
         },
+        dispose: () => chipRig.dispose?.(),
       };
     }
 
@@ -816,7 +817,7 @@ export function createCatalogPart3D(
       return {
         group: rig.group,
         update: (params, telemetry, dt) => {
-          rig.update(params, telemetry, dt);
+          return rig.update(params, telemetry, dt);
         },
         dispose: rig.dispose,
       };

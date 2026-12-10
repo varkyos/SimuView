@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type {
   OpaArchitectureMode,
+  OpaEmissionMode,
   OpaScanMode,
   OpaTopology,
   OpticalParams,
@@ -69,17 +70,17 @@ function SliderControl({
   const pct = ((clamped - min) / (max - min)) * 100;
 
   const colorStart =
-    accent === 'cyan' ? '#22d3ee' : accent === 'amber' ? '#f59e0b' : '#ff3b7f';
+    accent === 'cyan' ? '#2f81f7' : accent === 'amber' ? '#d29922' : '#58a6ff';
   const colorEnd =
-    accent === 'cyan' ? '#38bdf8' : accent === 'amber' ? '#fb923c' : '#ff5e3a';
+    accent === 'cyan' ? '#58a6ff' : accent === 'amber' ? '#e3b341' : '#2f81f7';
 
   let trackBg: string;
   if (bipolar) {
     const low = Math.min(50, pct);
     const high = Math.max(50, pct);
-    trackBg = `linear-gradient(90deg, rgba(148,163,184,0.22) 0%, rgba(148,163,184,0.22) ${low}%, ${colorStart} ${low}%, ${colorEnd} ${high}%, rgba(148,163,184,0.22) ${high}%, rgba(148,163,184,0.22) 100%)`;
+    trackBg = `linear-gradient(90deg, rgba(148,163,184,0.18) 0%, rgba(148,163,184,0.18) ${low}%, ${colorStart} ${low}%, ${colorEnd} ${high}%, rgba(148,163,184,0.18) ${high}%, rgba(148,163,184,0.18) 100%)`;
   } else {
-    trackBg = `linear-gradient(90deg, ${colorStart} 0%, ${colorEnd} ${pct}%, rgba(148,163,184,0.22) ${pct}%)`;
+    trackBg = `linear-gradient(90deg, ${colorStart} 0%, ${colorEnd} ${pct}%, rgba(148,163,184,0.18) ${pct}%)`;
   }
 
   return (
@@ -142,11 +143,16 @@ export function ParameterRack({
   const { opa } = telemetry;
   const isOpa = hasOpaChip && params.outputMode === 'opa';
   const isTfln = params.opaArchitecture === 'tfln-4x4';
+  const isUpward = params.opaEmissionMode === 'surface-grating';
   const is2D = isTfln || params.opaTopology === '2d';
   const malusPct = (telemetry.polarizerTransmission * 100).toFixed(1);
 
   const handleOutputMode = (outputMode: OutputMode) => {
     onUpdateParams({ outputMode });
+  };
+
+  const handleEmissionMode = (opaEmissionMode: OpaEmissionMode) => {
+    onUpdateParams({ outputMode: 'opa', opaEmissionMode });
   };
 
   const handleArchitecture = (opaArchitecture: OpaArchitectureMode) => {
@@ -295,8 +301,12 @@ export function ParameterRack({
               </div>
               <div className="hud-section-sub">
                 {isTfln
-                  ? 'Heterogeneous Si₃N₄ / Unetched TFLN 4×4 PIC'
-                  : 'Parallel +X End-Fire Facet'}
+                  ? isUpward
+                    ? 'Si₃N₄ / TFLN 4×4 · Upward Surface Grating (+Y)'
+                    : 'Si₃N₄ / TFLN 4×4 · Longitudinal End-Fire (+X)'
+                  : isUpward
+                    ? 'Upward Surface-Emitting Grating Array (+Y)'
+                    : 'Longitudinal End-Fire Emitting Facet (+X)'}
               </div>
 
               <div className="hud-medium-toggle" role="group" aria-label="OPA photonic architecture">
@@ -315,6 +325,27 @@ export function ParameterRack({
                   aria-pressed={isTfln}
                 >
                   TFLN 4×4 PIC
+                </button>
+              </div>
+
+              <div className="hud-medium-toggle" role="group" aria-label="OPA emission orientation">
+                <button
+                  type="button"
+                  className={`hud-seg-btn${!isUpward ? ' is-active' : ''}`}
+                  onClick={() => handleEmissionMode('end-fire')}
+                  aria-pressed={!isUpward}
+                  title="Longitudinal end-fire emission out of the +X cleaved chip facet"
+                >
+                  End-Fire (+X)
+                </button>
+                <button
+                  type="button"
+                  className={`hud-seg-btn${isUpward ? ' is-active is-cyan' : ''}`}
+                  onClick={() => handleEmissionMode('surface-grating')}
+                  aria-pressed={isUpward}
+                  title="Upward surface-normal emission from planar grating emitters (+Y)"
+                >
+                  Upward (+Y)
                 </button>
               </div>
 

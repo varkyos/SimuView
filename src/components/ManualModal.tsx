@@ -60,42 +60,55 @@ export const ManualModal: React.FC<ManualModalProps> = ({
           maxHeight: '85vh',
           overflowY: 'auto',
           padding: 18,
-          borderRadius: 12,
-          color: '#e2e8f0',
+          borderRadius: 6,
+          background: '#0e131d',
+          border: '1px solid rgba(148, 163, 184, 0.2)',
+          color: '#e6edf3',
           display: 'flex',
           flexDirection: 'column',
           gap: 12,
         }}
       >
-        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <div
+          style={{
+            display: 'flex',
+            justifyContent: 'space-between',
+            alignItems: 'center',
+            paddingBottom: 10,
+            borderBottom: '1px solid rgba(148, 163, 184, 0.14)',
+          }}
+        >
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <BookOpen size={16} className="hud-accent-cyan" />
-            <strong>SimuView v2.0 · Living Manual &amp; Guided Labs</strong>
+            <BookOpen size={15} color="#58a6ff" />
+            <strong style={{ fontSize: 13.5, fontWeight: 600 }}>SimuView Reference Manual &amp; Guided Labs</strong>
           </div>
           <button type="button" className="hud-icon-btn" onClick={onClose} aria-label="Close Manual">
             <X size={15} />
           </button>
         </div>
 
-        <div className="hud-mode-strip" style={{ width: 'fit-content' }}>
+        <div className="hud-inst-bar" style={{ borderBottom: '1px solid rgba(148, 163, 184, 0.14)', gap: 4 }}>
           <button
             type="button"
-            className={`hud-seg-btn${tab === 'labs' ? ' is-active is-cyan' : ''}`}
+            className={`hud-inst-tab${tab === 'labs' ? ' is-active' : ''}`}
             onClick={() => setTab('labs')}
+            style={{ flex: '0 0 auto', padding: '7px 12px' }}
           >
             Guided Labs (4)
           </button>
           <button
             type="button"
-            className={`hud-seg-btn${tab === 'primitives' ? ' is-active' : ''}`}
+            className={`hud-inst-tab${tab === 'primitives' ? ' is-active' : ''}`}
             onClick={() => setTab('primitives')}
+            style={{ flex: '0 0 auto', padding: '7px 12px' }}
           >
             Physics Primitives
           </button>
           <button
             type="button"
-            className={`hud-seg-btn${tab === 'lumerical' ? ' is-active is-cyan' : ''}`}
+            className={`hud-inst-tab${tab === 'lumerical' ? ' is-active' : ''}`}
             onClick={() => setTab('lumerical')}
+            style={{ flex: '0 0 auto', padding: '7px 12px' }}
           >
             Lumerical &amp; FDTD
           </button>
@@ -109,9 +122,9 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                 <div
                   key={lab.id}
                   style={{
-                    background: 'rgba(15, 23, 42, 0.7)',
-                    border: `1px solid ${passed ? 'rgba(52, 211, 153, 0.5)' : 'rgba(148, 163, 184, 0.2)'}`,
-                    borderRadius: 8,
+                    background: '#111723',
+                    border: `1px solid ${passed ? 'rgba(63, 185, 80, 0.45)' : 'rgba(148, 163, 184, 0.14)'}`,
+                    borderRadius: 5,
                     padding: 12,
                   }}
                 >
@@ -119,7 +132,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                     <strong style={{ fontSize: 13 }}>{lab.title}</strong>
                     <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                       {passed && (
-                        <span className="hud-mono" style={{ color: '#34d399', fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
+                        <span className="hud-mono" style={{ color: '#3fb950', fontSize: 11, display: 'flex', alignItems: 'center', gap: 4 }}>
                           <CheckCircle2 size={13} /> PASS
                         </span>
                       )}
@@ -136,7 +149,7 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                       </button>
                     </div>
                   </div>
-                  <p style={{ fontSize: 12, color: '#94a3b8', margin: '0 0 6px' }}>{lab.summary}</p>
+                  <p style={{ fontSize: 12, color: '#8b949e', margin: '0 0 6px' }}>{lab.summary}</p>
                   <ol style={{ margin: 0, paddingLeft: 18, fontSize: 11.5, color: '#cbd5e1' }}>
                     {lab.steps.map((s, i) => (
                       <li key={i}>{s}</li>
@@ -150,14 +163,24 @@ export const ManualModal: React.FC<ManualModalProps> = ({
 
         {tab === 'primitives' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, background: 'rgba(15,23,42,0.7)', padding: '6px 10px', borderRadius: 6 }}>
-              <Search size={14} color="#94a3b8" />
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                background: '#111723',
+                border: '1px solid rgba(148, 163, 184, 0.16)',
+                padding: '6px 10px',
+                borderRadius: 5,
+              }}
+            >
+              <Search size={14} color="#8b949e" />
               <input
                 type="text"
                 placeholder="Search physics primitives (lens, beamsplitter, waveguide...)"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
-                style={{ background: 'transparent', border: 'none', color: '#e2e8f0', width: '100%', outline: 'none', fontSize: 12 }}
+                style={{ background: 'transparent', border: 'none', color: '#e6edf3', width: '100%', outline: 'none', fontSize: 12 }}
               />
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(300px, 1fr))', gap: 8 }}>
@@ -178,10 +201,10 @@ export const ManualModal: React.FC<ManualModalProps> = ({
                     }}
                     style={{
                       gridColumn: isExpanded ? '1 / -1' : undefined,
-                      background: isExpanded ? 'rgba(15, 23, 42, 0.92)' : 'rgba(15,23,42,0.65)',
-                      border: `1px solid ${isExpanded ? 'rgba(56, 189, 248, 0.6)' : 'rgba(148, 163, 184, 0.16)'}`,
-                      padding: isExpanded ? 16 : 10,
-                      borderRadius: 8,
+                      background: isExpanded ? '#141b27' : '#111723',
+                      border: `1px solid ${isExpanded ? 'rgba(88, 166, 255, 0.55)' : 'rgba(148, 163, 184, 0.14)'}`,
+                      padding: isExpanded ? 14 : 10,
+                      borderRadius: 5,
                       fontSize: isExpanded ? 13 : 11.5,
                       cursor: 'pointer',
                       transition: 'border-color 140ms ease, background 140ms ease',

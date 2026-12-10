@@ -36,13 +36,15 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
       aria-label="3D Component Quick Inspector"
       style={{
         position: 'fixed',
-        left: '50%',
-        top: 96,
+        left: 'calc(50% - 144px)',
+        top: 56,
         transform: 'translateX(-50%)',
-        width: 'min(290px, 90vw)',
+        width: 'min(300px, 90vw)',
         padding: 12,
-        borderRadius: 10,
-        color: '#e2e8f0',
+        borderRadius: 6,
+        background: 'rgba(14, 19, 29, 0.96)',
+        border: '1px solid rgba(148, 163, 184, 0.2)',
+        color: '#e6edf3',
         zIndex: 45,
         display: 'flex',
         flexDirection: 'column',
@@ -51,13 +53,13 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
       }}
     >
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-        <strong style={{ fontSize: 12.5 }}>{node.label ?? item?.shortName ?? node.partNumber}</strong>
+        <strong style={{ fontSize: 12.5, fontWeight: 600 }}>{node.label ?? item?.shortName ?? node.partNumber}</strong>
         <button type="button" className="hud-icon-btn" onClick={onClose} aria-label="Close 3D Inspector">
           <X size={13} />
         </button>
       </div>
 
-      <div className="hud-mono" style={{ fontSize: 11, color: '#38bdf8' }}>
+      <div className="hud-mono" style={{ fontSize: 11, color: '#58a6ff' }}>
         {node.partNumber} · {powerMw.toFixed(3)} mW ({powerDbm} dBm)
       </div>
 
@@ -66,7 +68,7 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
           href={item.thorlabsUrl}
           target="_blank"
           rel="noopener noreferrer"
-          style={{ color: '#94a3b8', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4 }}
+          style={{ color: '#8b949e', fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 4, textDecoration: 'none' }}
         >
           Thorlabs Datasheet <ExternalLink size={11} />
         </a>

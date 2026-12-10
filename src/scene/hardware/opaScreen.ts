@@ -9,7 +9,7 @@ import { createPostAssembly } from './mounting';
 
 export interface OpaScreenRig {
   group: THREE.Group;
-  update: (params: OpticalParams, telemetry: OpticalTelemetry, dt: number) => void;
+  update: (params: OpticalParams, telemetry: OpticalTelemetry, dt: number) => boolean;
   dispose: () => void;
 }
 
@@ -33,122 +33,18 @@ function evalAf1DJS(n: number, psi: number): number {
   return ratio * ratio;
 }
 
+interface FarFieldTextureSurface {
+  texture: THREE.CanvasTexture | null;
+  update: (params: OpticalParams, telemetry: OpticalTelemetry) => void;
+  dispose: () => void;
+}
+
 /**
- * Thorlabs Post-Mounted Far-Field Projection Screen (VRC4 / CF125 style)
- * positioned at x = POSITIONS.opaScreenX (21.5), centered at y = OPTICAL_AXIS_Y (7.5),
- * lying strictly in the YZ plane (facing -X, parallel to both entry and emitting planes).
- *
- * Calibrated 1-to-1 with the bottom-left and floating/standalone Far-Field monitors:
- * ±50° Azimuth × ±40° Elevation angular space, exact analytical |AF(theta_z, theta_y)|^2
- * with 2x sub-pixel AA, ±15°/±30°/±45° polar angular reticle, and matching IR phosphor palette.
+ * Shared dirty-checked 2x-supersampled far-field diffraction CanvasTexture generator.
+ * Calibrated 1-to-1 to [-50°, +50°] azimuth × [-40°, +40°] elevation with angular reticle.
+ * Zero CPU work when optical state is unchanged.
  */
-export function createOpaFarFieldScreenRig(): OpaScreenRig {
-  const root = new THREE.Group();
-  root.name = 'opa-farfield-screen-assembly';
-  root.position.set(POSITIONS.opaScreenX, 0, 0);
-
-  const mats = getHardwareMaterials();
-  const frameW = POSITIONS.opaScreenWidth; // 15.0 along Z
-  const frameH = POSITIONS.opaScreenHeight; // 11.0 along Y
-  const screenW = frameW - 0.6; // 14.4 along Z
-  const screenH = frameH - 0.6; // 10.4 along Y
-
-  // Two authentic Thorlabs BA1S + PH3 + TR3 post assemblies supporting the screen at z = +/-5.5
-  const frameBottomY = OPTICAL_AXIS_Y - frameH / 2; // 2.0
-  for (const zSign of [-1, 1]) {
-    const postStack = createPostAssembly(frameBottomY + 0.15, {
-      thumbscrewAngle: zSign > 0 ? Math.PI * 0.25 : -Math.PI * 0.25,
-      holderHeight: 1.5,
-      postRadius: 0.58,
-    });
-    postStack.position.set(0, 0, zSign * 5.5);
-    root.add(postStack);
-
-    // CF125-style black-anodized frame clamp block
-    const clamp = loadThorlabsModelOrFallback('CF125', () => {
-      const cg = new THREE.Group();
-      cg.name = 'CF125-screen-clamp';
-      const block = new THREE.Mesh(
-        new THREE.BoxGeometry(1.15, 0.72, 1.35),
-        mats.blackAnodizedSatin
-      );
-      block.castShadow = true;
-      block.receiveShadow = true;
-      cg.add(block);
-
-      const screw = new THREE.Mesh(
-        new THREE.CylinderGeometry(0.18, 0.18, 0.34, 12),
-        mats.knurledSteel
-      );
-      screw.rotation.z = Math.PI / 2;
-      screw.position.set(-0.68, 0, 0);
-      screw.castShadow = false;
-      cg.add(screw);
-      return cg;
-    });
-    clamp.position.set(0, frameBottomY + 0.05, zSign * 5.5);
-    root.add(clamp);
-  }
-
-  // Brushed black-anodized perimeter frame (15.0 wide Z x 11.0 tall Y)
-  const frameGroup = new THREE.Group();
-  frameGroup.name = 'opa-screen-frame';
-  frameGroup.position.set(0, OPTICAL_AXIS_Y, 0);
-
-  const barDepth = 0.42;
-  const barThickness = 0.36;
-
-  const horizBarGeo = new THREE.BoxGeometry(barDepth, barThickness, frameW);
-  const topBar = new THREE.Mesh(horizBarGeo, mats.blackAnodized);
-  topBar.position.y = frameH / 2 - barThickness / 2;
-  topBar.castShadow = true;
-  topBar.receiveShadow = true;
-  frameGroup.add(topBar);
-
-  const bottomBar = new THREE.Mesh(horizBarGeo, mats.blackAnodized);
-  bottomBar.position.y = -frameH / 2 + barThickness / 2;
-  bottomBar.castShadow = true;
-  bottomBar.receiveShadow = true;
-  frameGroup.add(bottomBar);
-
-  const vertBarGeo = new THREE.BoxGeometry(barDepth, frameH - barThickness * 2, barThickness);
-  for (const zSign of [-1, 1]) {
-    const vBar = new THREE.Mesh(vertBarGeo, mats.blackAnodized);
-    vBar.position.z = zSign * (frameW / 2 - barThickness / 2);
-    vBar.castShadow = true;
-    vBar.receiveShadow = true;
-    frameGroup.add(vBar);
-  }
-
-  const backingPlate = new THREE.Mesh(
-    new THREE.BoxGeometry(0.16, screenH, screenW),
-    mats.blackAnodizedDark
-  );
-  backingPlate.position.x = 0.1;
-  backingPlate.castShadow = true;
-  backingPlate.receiveShadow = true;
-  frameGroup.add(backingPlate);
-
-  const plaque = new THREE.Mesh(new THREE.PlaneGeometry(8.2, 0.72), mats.opaScreenBadge);
-  plaque.rotation.y = -Math.PI / 2;
-  plaque.position.set(-barDepth / 2 - 0.015, frameH / 2 + 0.38, 0);
-  plaque.castShadow = false;
-  frameGroup.add(plaque);
-
-  const plaqueBack = new THREE.Mesh(
-    new THREE.BoxGeometry(0.18, 0.78, 8.35),
-    mats.blackAnodized
-  );
-  plaqueBack.position.set(-0.12, frameH / 2 + 0.38, 0);
-  plaqueBack.castShadow = false;
-  frameGroup.add(plaqueBack);
-
-  root.add(frameGroup);
-
-  // ---------------------------------------------------------------------------
-  // Dirty-Checked Separable CanvasTexture Far-Field Projection (0 ms/frame idle)
-  // Calibrated to [-50°, +50°] azimuth × [-40°, +40°] elevation
-  // ---------------------------------------------------------------------------
+function createFarFieldTextureSurface(): FarFieldTextureSurface {
   const canvas = typeof document !== 'undefined' ? document.createElement('canvas') : null;
   if (canvas) {
     canvas.width = TEX_W;
@@ -163,7 +59,6 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
     screenTexture.magFilter = THREE.LinearFilter;
   }
 
-  // Precompute 2x supersampled angular tables & static reticle/border masks once
   const sinThetaZ = new Float32Array(TEX_W * 2);
   const cosThetaZ = new Float32Array(TEX_W * 2);
   for (let i = 0; i < TEX_W * 2; i++) {
@@ -236,23 +131,9 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
   const rgbScratch: [number, number, number] = [0, 0, 0];
   let lastRenderKey = '';
 
-  const screenMaterial = new THREE.MeshBasicMaterial({
-    map: screenTexture ?? undefined,
-    toneMapped: false,
-  });
-
-  const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(screenW, screenH), screenMaterial);
-  screenMesh.name = 'opa-farfield-projection-surface';
-  screenMesh.rotation.y = -Math.PI / 2; // Face strictly -X toward the OPA emitting facet
-  screenMesh.position.set(-0.04, OPTICAL_AXIS_Y, 0);
-  screenMesh.castShadow = false;
-  screenMesh.receiveShadow = false;
-  screenMesh.userData.dynamic = true;
-  root.add(screenMesh);
-
   return {
-    group: root,
-    update: (params: OpticalParams, telemetry: OpticalTelemetry, _dt: number) => {
+    texture: screenTexture,
+    update: (params: OpticalParams, telemetry: OpticalTelemetry) => {
       if (!ctx || !imageData || !screenTexture) return;
 
       const opa = telemetry.opa;
@@ -398,7 +279,305 @@ export function createOpaFarFieldScreenRig(): OpaScreenRig {
     },
     dispose: () => {
       screenTexture?.dispose();
+    },
+  };
+}
+
+/**
+ * Vertical Thorlabs Post-Mounted Far-Field Projection Screen (VRC4 / CF125 style)
+ * for Longitudinal End-Fire (+X) OPA emission. Automatically hides when upward
+ * surface-grating (+Y) mode is active.
+ */
+export function createOpaFarFieldScreenRig(): OpaScreenRig {
+  const root = new THREE.Group();
+  root.name = 'opa-farfield-screen-assembly';
+  root.position.set(POSITIONS.opaScreenX, 0, 0);
+  root.userData.dynamic = true;
+
+  const mats = getHardwareMaterials();
+  const frameW = POSITIONS.opaScreenWidth; // 15.0 along Z
+  const frameH = POSITIONS.opaScreenHeight; // 11.0 along Y
+  const screenW = frameW - 0.6; // 14.4 along Z
+  const screenH = frameH - 0.6; // 10.4 along Y
+
+  const frameBottomY = OPTICAL_AXIS_Y - frameH / 2;
+  for (const zSign of [-1, 1]) {
+    const postStack = createPostAssembly(frameBottomY + 0.15, {
+      thumbscrewAngle: zSign > 0 ? Math.PI * 0.25 : -Math.PI * 0.25,
+      holderHeight: 1.5,
+      postRadius: 0.58,
+    });
+    postStack.position.set(0, 0, zSign * 5.5);
+    root.add(postStack);
+
+    const clamp = loadThorlabsModelOrFallback('CF125', () => {
+      const cg = new THREE.Group();
+      cg.name = 'CF125-screen-clamp';
+      const block = new THREE.Mesh(
+        new THREE.BoxGeometry(1.15, 0.72, 1.35),
+        mats.blackAnodizedSatin
+      );
+      block.castShadow = true;
+      block.receiveShadow = true;
+      cg.add(block);
+
+      const screw = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.18, 0.18, 0.34, 12),
+        mats.knurledSteel
+      );
+      screw.rotation.z = Math.PI / 2;
+      screw.position.set(-0.68, 0, 0);
+      screw.castShadow = false;
+      cg.add(screw);
+      return cg;
+    });
+    clamp.position.set(0, frameBottomY + 0.05, zSign * 5.5);
+    root.add(clamp);
+  }
+
+  const frameGroup = new THREE.Group();
+  frameGroup.name = 'opa-screen-frame';
+  frameGroup.position.set(0, OPTICAL_AXIS_Y, 0);
+
+  const barDepth = 0.42;
+  const barThickness = 0.36;
+
+  const horizBarGeo = new THREE.BoxGeometry(barDepth, barThickness, frameW);
+  const topBar = new THREE.Mesh(horizBarGeo, mats.blackAnodized);
+  topBar.position.y = frameH / 2 - barThickness / 2;
+  topBar.castShadow = true;
+  topBar.receiveShadow = true;
+  frameGroup.add(topBar);
+
+  const bottomBar = new THREE.Mesh(horizBarGeo, mats.blackAnodized);
+  bottomBar.position.y = -frameH / 2 + barThickness / 2;
+  bottomBar.castShadow = true;
+  bottomBar.receiveShadow = true;
+  frameGroup.add(bottomBar);
+
+  const vertBarGeo = new THREE.BoxGeometry(barDepth, frameH - barThickness * 2, barThickness);
+  for (const zSign of [-1, 1]) {
+    const vBar = new THREE.Mesh(vertBarGeo, mats.blackAnodized);
+    vBar.position.z = zSign * (frameW / 2 - barThickness / 2);
+    vBar.castShadow = true;
+    vBar.receiveShadow = true;
+    frameGroup.add(vBar);
+  }
+
+  const backingPlate = new THREE.Mesh(
+    new THREE.BoxGeometry(0.16, screenH, screenW),
+    mats.blackAnodizedDark
+  );
+  backingPlate.position.x = 0.1;
+  backingPlate.castShadow = true;
+  backingPlate.receiveShadow = true;
+  frameGroup.add(backingPlate);
+
+  const plaque = new THREE.Mesh(new THREE.PlaneGeometry(8.2, 0.72), mats.opaScreenBadge);
+  plaque.rotation.y = -Math.PI / 2;
+  plaque.position.set(-barDepth / 2 - 0.015, frameH / 2 + 0.38, 0);
+  plaque.castShadow = false;
+  frameGroup.add(plaque);
+
+  const plaqueBack = new THREE.Mesh(
+    new THREE.BoxGeometry(0.18, 0.78, 8.35),
+    mats.blackAnodized
+  );
+  plaqueBack.position.set(-0.12, frameH / 2 + 0.38, 0);
+  plaqueBack.castShadow = false;
+  frameGroup.add(plaqueBack);
+
+  root.add(frameGroup);
+
+  const surface = createFarFieldTextureSurface();
+  const screenMaterial = new THREE.MeshBasicMaterial({
+    map: surface.texture ?? undefined,
+    toneMapped: false,
+  });
+
+  const screenMesh = new THREE.Mesh(new THREE.PlaneGeometry(screenW, screenH), screenMaterial);
+  screenMesh.name = 'opa-farfield-projection-surface';
+  screenMesh.rotation.y = -Math.PI / 2;
+  screenMesh.position.set(-0.04, OPTICAL_AXIS_Y, 0);
+  screenMesh.castShadow = false;
+  screenMesh.receiveShadow = false;
+  screenMesh.userData.dynamic = true;
+  root.add(screenMesh);
+
+  let lastVisible = true;
+
+  return {
+    group: root,
+    update: (params: OpticalParams, telemetry: OpticalTelemetry, _dt: number): boolean => {
+      const shouldBeVisible = params.opaEmissionMode !== 'surface-grating';
+      const visChanged = shouldBeVisible !== lastVisible;
+      if (visChanged) {
+        lastVisible = shouldBeVisible;
+        root.visible = shouldBeVisible;
+      }
+      if (!shouldBeVisible) return visChanged;
+
+      surface.update(params, telemetry);
+      return visChanged;
+    },
+    dispose: () => {
+      surface.dispose();
       screenMaterial.dispose();
+    },
+  };
+}
+
+/**
+ * Overhead Horizontal Far-Field Imaging Canopy (frosted double-sided IR viewing screen)
+ * suspended directly above the PIC-OPA surface grating emitter array on a rear Thorlabs
+ * cantilevered gantry post so it never obstructs the front optical bench view.
+ *
+ * Local coordinates align directly with the chip rig's local frame (origin at chip center, y = 0 on breadboard).
+ */
+export function createOverheadOpaScreenRig(): OpaScreenRig {
+  const root = new THREE.Group();
+  root.name = 'opa-overhead-farfield-canopy';
+  root.userData.dynamic = true;
+  root.visible = false;
+
+  const mats = getHardwareMaterials();
+  const centerX = POSITIONS.opaSurfaceCenterOffsetX;
+  const screenY = OPTICAL_AXIS_Y + 0.06 + POSITIONS.opaOverheadScreenHeightY; // 18.96
+  const frameW = POSITIONS.opaOverheadScreenWidth; // 13.0 along Z
+  const frameD = POSITIONS.opaOverheadScreenDepth; // 9.6 along X
+  const screenW = frameW - 0.5; // 12.5 along Z
+  const screenD = frameD - 0.5; // 9.1 along X
+
+  // 1. Rear Cantilever Gantry Support (grounded on breadboard behind stage at z = -8.6)
+  const gantryZ = -(frameW / 2) - 2.1; // -8.6 (clears chip stage & front view completely)
+  for (const xOff of [-3.2, 3.2]) {
+    const postX = centerX + xOff;
+    const baseFlange = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.95, 1.05, 0.42, 18),
+      mats.blackAnodized
+    );
+    baseFlange.position.set(postX, 0.21, gantryZ);
+    baseFlange.castShadow = true;
+    baseFlange.receiveShadow = true;
+    root.add(baseFlange);
+
+    const riserPost = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.36, 0.36, screenY, 16),
+      mats.stainlessSteel
+    );
+    riserPost.position.set(postX, screenY / 2, gantryZ);
+    riserPost.castShadow = true;
+    riserPost.receiveShadow = true;
+    root.add(riserPost);
+
+    // Top 90-degree right-angle clamp block (RA90 style)
+    const elbow = new THREE.Mesh(
+      new THREE.BoxGeometry(1.0, 0.95, 1.15),
+      mats.blackAnodizedSatin
+    );
+    elbow.position.set(postX, screenY, gantryZ);
+    elbow.castShadow = true;
+    root.add(elbow);
+
+    // Cantilever arm reaching forward to frame rear rail
+    const armLen = Math.abs(gantryZ) - frameW / 2 + 0.2;
+    const arm = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.24, 0.24, armLen, 14),
+      mats.stainlessSteel
+    );
+    arm.rotation.x = Math.PI / 2;
+    arm.position.set(postX, screenY, gantryZ + armLen / 2);
+    arm.castShadow = false;
+    root.add(arm);
+  }
+
+  // Horizontal rear cross-brace for gantry rigidity
+  const crossBrace = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.22, 0.22, 6.4, 12),
+    mats.blackAnodizedSatin
+  );
+  crossBrace.rotation.z = Math.PI / 2;
+  crossBrace.position.set(centerX, screenY * 0.62, gantryZ);
+  crossBrace.castShadow = false;
+  root.add(crossBrace);
+
+  // 2. Slim Horizontal Perimeter Frame centered above the surface grating aperture
+  const frameGroup = new THREE.Group();
+  frameGroup.name = 'opa-overhead-frame';
+  frameGroup.position.set(centerX, screenY, 0);
+
+  const barH = 0.28;
+  const barT = 0.28;
+
+  const railZGeo = new THREE.BoxGeometry(barT, barH, frameW);
+  for (const xSign of [-1, 1]) {
+    const rail = new THREE.Mesh(railZGeo, mats.blackAnodized);
+    rail.position.x = xSign * (frameD / 2 - barT / 2);
+    rail.castShadow = true;
+    frameGroup.add(rail);
+  }
+
+  const railXGeo = new THREE.BoxGeometry(frameD - barT * 2, barH, barT);
+  for (const zSign of [-1, 1]) {
+    const rail = new THREE.Mesh(railXGeo, mats.blackAnodized);
+    rail.position.z = zSign * (frameW / 2 - barT / 2);
+    rail.castShadow = true;
+    frameGroup.add(rail);
+  }
+
+  // Front identification plaque facing the viewer (+Z)
+  const plaque = new THREE.Mesh(new THREE.PlaneGeometry(6.8, 0.56), mats.opaScreenBadge);
+  plaque.position.set(0, 0.02, frameW / 2 + 0.02);
+  plaque.castShadow = false;
+  frameGroup.add(plaque);
+
+  root.add(frameGroup);
+
+  // 3. Double-Sided Luminous Frosted IR Viewing Surface
+  // Geometry uses exact rotateY(-pi/2) -> rotateZ(+pi/2) matching OpaBeamSystem's +Y rotation!
+  const surface = createFarFieldTextureSurface();
+  const screenMaterial = new THREE.MeshBasicMaterial({
+    map: surface.texture ?? undefined,
+    side: THREE.DoubleSide,
+    transparent: true,
+    opacity: 0.92,
+    toneMapped: false,
+  });
+
+  const screenGeo = new THREE.PlaneGeometry(screenW, screenD);
+  screenGeo.rotateY(-Math.PI / 2);
+  screenGeo.rotateZ(Math.PI / 2);
+
+  const screenMesh = new THREE.Mesh(screenGeo, screenMaterial);
+  screenMesh.name = 'opa-overhead-projection-surface';
+  screenMesh.position.set(centerX, screenY - 0.02, 0);
+  screenMesh.castShadow = false;
+  screenMesh.receiveShadow = false;
+  screenMesh.renderOrder = 6;
+  screenMesh.userData.dynamic = true;
+  root.add(screenMesh);
+
+  let lastVisible = false;
+
+  return {
+    group: root,
+    update: (params: OpticalParams, telemetry: OpticalTelemetry, _dt: number): boolean => {
+      const shouldBeVisible =
+        params.outputMode === 'opa' && params.opaEmissionMode === 'surface-grating';
+      const visChanged = shouldBeVisible !== lastVisible;
+      if (visChanged) {
+        lastVisible = shouldBeVisible;
+        root.visible = shouldBeVisible;
+      }
+      if (!shouldBeVisible) return visChanged;
+
+      surface.update(params, telemetry);
+      return visChanged;
+    },
+    dispose: () => {
+      surface.dispose();
+      screenMaterial.dispose();
+      screenGeo.dispose();
     },
   };
 }

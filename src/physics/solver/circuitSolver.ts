@@ -23,6 +23,15 @@ import {
   evaluateNumericalTableAtWavelength,
 } from '../numerical/sParamParser';
 import {
+  evaluateModeFdeAtWavelength,
+  evaluateSMatrixAtWavelength,
+  type ModeFdeCompactModel,
+  type NodePhysicsBacking,
+  type SMatrixCompactModel,
+} from '../cosim/compactModel';
+import { resolveActiveNodeCompactModel } from '../cosim/compactModelRegistry';
+import { computeNodeGeometryHash } from '../cosim/coSimulationEngine';
+import {
   C_I,
   C_ONE,
   C_ZERO,
@@ -87,6 +96,8 @@ export interface NodeMathSnapshot {
   nodeId: string;
   label: string;
   primitiveType: PhysicsPrimitiveType;
+  backing?: NodePhysicsBacking;
+  backingLabel?: string;
   jonesMatrix?: JonesMatrix;
   stokesOut?: StokesParameters;
   beamRadiusInMm?: number;
@@ -513,21 +524,65 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    // Symmetric 1x2 MMI splitter / 2x1 combiner: reciprocal 3-port S-matrix with Goos-Hanchen
-    // effective width W_e, beat-length L_pi = 4*n_r*W_e^2/(3*lambda), and quadratic detuning rolloff.
+    // Symmetric 1x2 MMI splitter / 2x1 combiner: uses compiled 2.5D BPM or imported
+    // Lumerical/Tidy3D S-matrix compact model when available, falling back to Goos-Hanchen analytic.
     if (pType === 'mmi-splitter') {
+      const pIn = ports[0] ?? 'in';
+      const pTop = ports[1] ?? 'out-top';
+      const pBot = ports[2] ?? 'out-bot';
+      const geomHash = computeNodeGeometryHash(meta.node, pType, ph, {
+        wavelengthNm,
+        emitterPitchUm: globalOverrides?.emitterPitchUm,
+        tflnConfig: globalOverrides?.tflnConfig,
+      });
+      const resolvedCm = resolveActiveNodeCompactModel(nodeId, geomHash);
+
+      if (!isIdeal && resolvedCm.model && resolvedCm.model.kind === 's-matrix') {
+        const sm = resolvedCm.model as SMatrixCompactModel;
+        const mat = evaluateSMatrixAtWavelength(sm, wavelengthNm);
+        const sTop = mat[1]?.[0] ?? { re: 0.68, im: 0 };
+        const sBot = sm.portCount >= 3 ? (mat[2]?.[0] ?? sTop) : sTop;
+        const sTopRecip = mat[0]?.[1] ?? sTop;
+        const sBotRecip = sm.portCount >= 3 ? (mat[0]?.[2] ?? sBot) : sBot;
+        const jTop = jonesScalar(sTop);
+        const jBot = jonesScalar(sBot);
+        if (ports.length >= 3) {
+          sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
+          sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
+          sBlocks.push({ fromKey: `${nodeId}::${pTop}`, toKey: `${nodeId}::${pIn}`, J: jonesScalar(sTopRecip) });
+          sBlocks.push({ fromKey: `${nodeId}::${pBot}`, toKey: `${nodeId}::${pIn}`, J: jonesScalar(sBotRecip) });
+        }
+        const pT = cAbs2(sTop);
+        const pB = cAbs2(sBot);
+        const tot = Math.max(1e-6, pT + pB);
+        const elDb = -10 * Math.log10(tot);
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: resolvedCm.backing,
+          backingLabel: resolvedCm.label,
+          jonesMatrix: jTop,
+          equations: ['\\mathbf{b}(\\lambda) = \\mathbf{S}_{\\text{Maxwell}}(\\lambda)\\,\\mathbf{a}'],
+          summaryValues: {
+            Source: resolvedCm.label,
+            ExcessLoss: `${elDb.toFixed(2)} dB`,
+            Split: `${((pT / tot) * 100).toFixed(1)}/${((pB / tot) * 100).toFixed(1)}%`,
+          },
+        };
+        continue;
+      }
+
       const wUm = Math.max(2.0, numParam(ph, 'mmiWidthUm', 6.0));
       const lUm = Math.max(5.0, numParam(ph, 'mmiLengthUm', 22.8));
       const nCore = Math.max(1.45, numParam(ph, 'nCore', 1.794));
       const baseElDb = isIdeal ? 0 : Math.max(0, numParam(ph, 'excessLossDb', 0.25));
       const imbDb = isIdeal ? 0 : numParam(ph, 'imbalanceDb', 0.0);
       const lamUm = Math.max(0.5, wavelengthNm * 1e-3);
-      // Effective MMI width (Goos-Hanchen penetration) and beat length L_pi
       const nClad = 1.444;
       const wEff = wUm + (lamUm / Math.PI) / Math.sqrt(Math.max(0.05, nCore * nCore - nClad * nClad));
       const lPiUm = (4 * nCore * wEff * wEff) / (3 * lamUm);
       const lOptUm = 0.375 * lPiUm;
-      // Wavelength/length self-imaging detuning penalty
       const detuneRatio = (lUm - lOptUm) / Math.max(2.0, lOptUm);
       const detuneLossDb = isIdeal ? 0 : Math.min(8.0, 22.0 * detuneRatio * detuneRatio);
       const totalElDb = baseElDb + detuneLossDb;
@@ -540,11 +595,7 @@ export function solveOpticalCircuit(
       const sBot = cFromPolar(Math.sqrt(totalTrans * splitBot), phiMmi);
       const jTop = jonesScalar(sTop);
       const jBot = jonesScalar(sBot);
-      const pIn = ports[0] ?? 'in';
-      const pTop = ports[1] ?? 'out-top';
-      const pBot = ports[2] ?? 'out-bot';
       if (ports.length >= 3) {
-        // Reciprocal 1x2 splitter / 2x1 combiner
         sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
         sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
         sBlocks.push({ fromKey: `${nodeId}::${pTop}`, toKey: `${nodeId}::${pIn}`, J: jTop });
@@ -554,6 +605,8 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: resolvedCm.backing,
+        backingLabel: resolvedCm.label,
         jonesMatrix: jTop,
         equations: ['L_\\pi = \\frac{4 n_r W_e^2}{3 \\lambda}, \\quad L_{\\text{opt}} = \\frac{3}{8} L_\\pi'],
         summaryValues: {
@@ -565,9 +618,51 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    // Adiabatic Y-junction splitter / combiner: models lithographic crotch bluntness radiation loss
-    // and S-bend curvature loss across reciprocal in <-> (out-top, out-bot) ports.
+    // Adiabatic Y-junction splitter / combiner: consumes compiled BPM or imported S-matrix when available.
     if (pType === 'y-junction') {
+      const pIn = ports[0] ?? 'in';
+      const pTop = ports[1] ?? 'out-top';
+      const pBot = ports[2] ?? 'out-bot';
+      const geomHash = computeNodeGeometryHash(meta.node, pType, ph, {
+        wavelengthNm,
+        emitterPitchUm: globalOverrides?.emitterPitchUm,
+        tflnConfig: globalOverrides?.tflnConfig,
+      });
+      const resolvedCm = resolveActiveNodeCompactModel(nodeId, geomHash);
+
+      if (!isIdeal && resolvedCm.model && resolvedCm.model.kind === 's-matrix') {
+        const sm = resolvedCm.model as SMatrixCompactModel;
+        const mat = evaluateSMatrixAtWavelength(sm, wavelengthNm);
+        const sTop = mat[1]?.[0] ?? { re: 0.68, im: 0 };
+        const sBot = sm.portCount >= 3 ? (mat[2]?.[0] ?? sTop) : sTop;
+        const jTop = jonesScalar(sTop);
+        const jBot = jonesScalar(sBot);
+        if (ports.length >= 3) {
+          sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
+          sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
+          sBlocks.push({ fromKey: `${nodeId}::${pTop}`, toKey: `${nodeId}::${pIn}`, J: jTop });
+          sBlocks.push({ fromKey: `${nodeId}::${pBot}`, toKey: `${nodeId}::${pIn}`, J: jBot });
+        }
+        const pT = cAbs2(sTop);
+        const pB = cAbs2(sBot);
+        const tot = Math.max(1e-6, pT + pB);
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: resolvedCm.backing,
+          backingLabel: resolvedCm.label,
+          jonesMatrix: jTop,
+          equations: ['\\mathbf{b}(\\lambda) = \\mathbf{S}_{\\text{Maxwell}}(\\lambda)\\,\\mathbf{a}'],
+          summaryValues: {
+            Source: resolvedCm.label,
+            ExcessLoss: `${(-10 * Math.log10(tot)).toFixed(2)} dB`,
+            Split: `${((pT / tot) * 100).toFixed(1)}/${((pB / tot) * 100).toFixed(1)}%`,
+          },
+        };
+        continue;
+      }
+
       const branchLenUm = Math.max(5.0, numParam(ph, 'branchLengthUm', 28.0));
       const bluntUm = Math.max(0.02, numParam(ph, 'bluntGapUm', 0.18));
       const split = Math.max(0.05, Math.min(0.95, numParam(ph, 'splitRatio', 0.5)));
@@ -580,9 +675,6 @@ export function solveOpticalCircuit(
       const phiY = (2 * Math.PI * 1.72 * branchLenUm) / lamUm;
       const jTop = jonesScalar(cFromPolar(Math.sqrt(totalTrans * split), phiY));
       const jBot = jonesScalar(cFromPolar(Math.sqrt(totalTrans * (1 - split)), phiY));
-      const pIn = ports[0] ?? 'in';
-      const pTop = ports[1] ?? 'out-top';
-      const pBot = ports[2] ?? 'out-bot';
       if (ports.length >= 3) {
         sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pTop}`, J: jTop });
         sBlocks.push({ fromKey: `${nodeId}::${pIn}`, toKey: `${nodeId}::${pBot}`, J: jBot });
@@ -593,6 +685,8 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: resolvedCm.backing,
+        backingLabel: resolvedCm.label,
         jonesMatrix: jTop,
         equations: ['L_{\\text{blunt}} \\propto (g_{\\text{blunt}}/w)^2, \\quad S_{21} = \\sqrt{\\eta\\kappa}'],
         summaryValues: {
@@ -604,18 +698,33 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    // Heterogeneous TFLN / Si3N4 electro-optic phase shifter: combines passive optical propagation
-    // phase beta*L with Pockels voltage phase shift Delta_phi = pi * V / V_pi(lambda, g, L).
+    // Heterogeneous TFLN / Si3N4 electro-optic phase shifter: uses compiled FDE+Laplace or
+    // imported Lumerical/Tidy3D ModeSolver dispersion & V_pi when available.
     if (pType === 'eo-phase-shifter') {
+      const geomHash = computeNodeGeometryHash(meta.node, pType, ph, {
+        wavelengthNm,
+        emitterPitchUm: globalOverrides?.emitterPitchUm,
+        tflnConfig: globalOverrides?.tflnConfig,
+      });
+      const resolvedCm = resolveActiveNodeCompactModel(nodeId, geomHash);
       const driveV = numParam(ph, 'driveVoltageV', 0.0);
-      const vPiRef = Math.max(1.0, numParam(ph, 'vPiVolts', 10.0));
       const lenMm = Math.max(0.2, numParam(ph, 'lengthMm', 3.6));
-      const gapUm = Math.max(2.0, numParam(ph, 'electrodeGapUm', 6.5));
-      const nEff = numParam(ph, 'nEff', 1.965);
-      const lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', 0.45);
+      const gapUm = Math.max(2.0, numParam(ph, 'electrodeGapUm', 4.5));
+
+      let nEff = numParam(ph, 'nEff', 1.897);
+      let lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', 0.45);
+      let vPiEff = Math.max(1.0, numParam(ph, 'vPiVolts', 10.0)) * (wavelengthNm / 1550.0) * (gapUm / 4.5) * (3.6 / lenMm);
+
+      if (resolvedCm.model && resolvedCm.model.kind === 'mode-fde') {
+        const ev = evaluateModeFdeAtWavelength(resolvedCm.model as ModeFdeCompactModel, wavelengthNm);
+        nEff = ev.nEff;
+        if (!isIdeal) lossCm = ev.lossDbPerCm;
+        if (ev.vPiVolts !== undefined && Number.isFinite(ev.vPiVolts)) {
+          vPiEff = ev.vPiVolts * (wavelengthNm / 1550.0);
+        }
+      }
+
       const ilDb = (lenMm / 10) * lossCm;
-      // V_pi scales linearly with wavelength, electrode gap, and inversely with length
-      const vPiEff = vPiRef * (wavelengthNm / 1550.0) * (gapUm / 6.5) * (3.6 / lenMm);
       const pockelsPhase = (Math.PI * driveV) / Math.max(0.5, vPiEff);
       const extraPhase = globalOverrides?.phaseShiftRad ?? 0;
       const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
@@ -629,10 +738,13 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: resolvedCm.backing,
+        backingLabel: resolvedCm.label,
         jonesMatrix: J,
         equations: ['\\Delta\\phi = \\pi \\frac{V}{V_\\pi(\\lambda)}, \\quad V_\\pi L = ' + (vPiEff * lenMm / 10).toFixed(2) + '\\;\\text{V}\\cdot\\text{cm}'],
         summaryValues: {
-          DriveV: `${driveV.toFixed(1)} V`,
+          Source: resolvedCm.label,
+          n_eff: nEff.toFixed(4),
           V_pi: `${vPiEff.toFixed(2)} V`,
           DeltaPhi: `${(pockelsPhase / Math.PI).toFixed(2)} pi`,
           Loss: `${ilDb.toFixed(2)} dB`,
@@ -641,11 +753,48 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    if (pType === 'waveguide' || pType === 'opa-array' || pType === 'phase-shifter') {
+    if (pType === 'waveguide' || pType === 'opa-array' || pType === 'phase-shifter' || pType === 'smatrix-blackbox') {
+      const geomHash = computeNodeGeometryHash(meta.node, pType, ph, {
+        wavelengthNm,
+        emitterPitchUm: globalOverrides?.emitterPitchUm,
+        tflnConfig: globalOverrides?.tflnConfig,
+      });
+      const resolvedCm = resolveActiveNodeCompactModel(nodeId, geomHash);
+
+      // Direct S-matrix override for any 2-port chip block or blackbox
+      if (!isIdeal && resolvedCm.model && resolvedCm.model.kind === 's-matrix') {
+        const mat = evaluateSMatrixAtWavelength(resolvedCm.model as SMatrixCompactModel, wavelengthNm);
+        const s21 = mat[1]?.[0] ?? { re: 1, im: 0 };
+        const s12 = mat[0]?.[1] ?? s21;
+        if (ports.length >= 2) {
+          sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J: jonesScalar(s21) });
+          sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J: jonesScalar(s12) });
+        }
+        const ilDb = -10 * Math.log10(Math.max(1e-6, cAbs2(s21)));
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: resolvedCm.backing,
+          backingLabel: resolvedCm.label,
+          jonesMatrix: jonesScalar(s21),
+          equations: ['S_{21}(\\lambda) = \\text{Tabulated / Maxwell}'],
+          summaryValues: { Source: resolvedCm.label, Loss: `${ilDb.toFixed(2)} dB` },
+        };
+        continue;
+      }
+
       const lenMm = numParam(ph, 'lengthMm', 10);
-      const lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3);
+      let lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3);
+      let nEff = numParam(ph, 'nEff', 1.62);
+
+      if (resolvedCm.model && resolvedCm.model.kind === 'mode-fde') {
+        const ev = evaluateModeFdeAtWavelength(resolvedCm.model as ModeFdeCompactModel, wavelengthNm);
+        nEff = ev.nEff;
+        if (!isIdeal) lossCm = ev.lossDbPerCm;
+      }
+
       const ilDb = pType === 'opa-array' ? (isIdeal ? 0 : numParam(ph, 'insertionLossDb', 1.5)) : (lenMm / 10) * lossCm;
-      const nEff = numParam(ph, 'nEff', 1.62);
       const phaseUser =
         (globalOverrides?.phaseShiftRad ?? 0) + numParam(ph, 'phaseShiftRad', 0);
       const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
@@ -659,9 +808,15 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: resolvedCm.backing,
+        backingLabel: resolvedCm.label,
         jonesMatrix: J,
         equations: ['S_{21} = 10^{-\\alpha L/20}\\,e^{i\\beta L}'],
-        summaryValues: { n_eff: nEff.toFixed(2), Loss: `${ilDb.toFixed(2)} dB` },
+        summaryValues: {
+          Source: resolvedCm.label,
+          n_eff: nEff.toFixed(4),
+          Loss: `${ilDb.toFixed(2)} dB`,
+        },
       };
       continue;
     }

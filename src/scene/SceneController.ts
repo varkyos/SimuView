@@ -18,7 +18,12 @@ import type {
   OutputMode,
   SimuViewState,
 } from '../types/optics';
-import { CAMERA_PRESETS, COMPONENT_LABELS, DETECTOR_CLOSEUP_CAMERA } from './layout';
+import {
+  CAMERA_PRESETS,
+  COMPONENT_LABELS,
+  DETECTOR_CLOSEUP_CAMERA,
+  OVERHEAD_SCREEN_CLOSEUP_CAMERA,
+} from './layout';
 import { createOpticalBenchRig, type OpticalBenchRig } from './hardware/benchAssembly';
 import { createCircuitBenchRig } from './hardware/circuitBenchBuilder';
 import { BeamSystem } from './beam/BeamSystem';
@@ -689,6 +694,13 @@ export class SceneController {
     if (preset === 'target-closeup' && this.currentOutputMode === 'photodetector') {
       return DETECTOR_CLOSEUP_CAMERA;
     }
+    if (
+      preset === 'target-closeup' &&
+      this.currentOutputMode === 'opa' &&
+      this.opticalParams?.opaEmissionMode === 'surface-grating'
+    ) {
+      return OVERHEAD_SCREEN_CLOSEUP_CAMERA;
+    }
     return CAMERA_PRESETS[preset] ?? CAMERA_PRESETS.overview;
   }
 
@@ -955,12 +967,15 @@ export class SceneController {
 
   public setOpticalState(params: OpticalParams, telemetry: OpticalTelemetry): void {
     const modeChanged = params.outputMode !== this.currentOutputMode;
+    const emissionChanged =
+      this.opticalParams !== null &&
+      params.opaEmissionMode !== this.opticalParams.opaEmissionMode;
     this.opticalParams = params;
     this.opticalTelemetry = telemetry;
     this.beamSystem.applyOpticalState(params, telemetry);
     this.markDirty(false);
 
-    if (modeChanged) {
+    if (modeChanged || emissionChanged) {
       this.currentOutputMode = params.outputMode;
       this.syncLabelVisibility();
       if (this.renderer && this.rendererReady) {

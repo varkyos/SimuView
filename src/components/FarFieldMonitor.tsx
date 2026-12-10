@@ -1112,6 +1112,22 @@ export function FarFieldMonitor({
                   TFLN 4×4 PIC
                 </button>
               </div>
+              <div className="hud-medium-toggle" role="group" aria-label="OPA emission orientation">
+                <button
+                  type="button"
+                  className={`hud-seg-btn${params.opaEmissionMode !== 'surface-grating' ? ' is-active' : ''}`}
+                  onClick={() => onUpdateParams({ outputMode: 'opa', opaEmissionMode: 'end-fire' })}
+                >
+                  End-Fire (+X)
+                </button>
+                <button
+                  type="button"
+                  className={`hud-seg-btn${params.opaEmissionMode === 'surface-grating' ? ' is-active is-cyan' : ''}`}
+                  onClick={() => onUpdateParams({ outputMode: 'opa', opaEmissionMode: 'surface-grating' })}
+                >
+                  Upward (+Y)
+                </button>
+              </div>
             </div>
 
             {isTfln ? (
