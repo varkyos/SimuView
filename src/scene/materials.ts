@@ -19,6 +19,9 @@ export interface HardwareMaterials {
   picBoxOxide: THREE.MeshStandardMaterial;
   picBoxTopDeck: THREE.MeshStandardMaterial;
   picWaveguideCore: THREE.MeshStandardMaterial;
+  picEoFilm: THREE.MeshStandardMaterial;
+  picTopCladding: THREE.MeshStandardMaterial;
+  opticAxisGizmo: THREE.MeshBasicMaterial;
   picGratingTeeth: THREE.MeshStandardMaterial;
   picFacetStackCladding: THREE.MeshStandardMaterial;
   sio2Cladding: THREE.MeshStandardMaterial;
@@ -297,6 +300,26 @@ export function getHardwareMaterials(): HardwareMaterials {
       metalness: 0.22,
       emissive: 0x6a35a6,
       emissiveIntensity: 0.48,
+    }),
+    picEoFilm: new THREE.MeshStandardMaterial({
+      color: 0x2dd4bf,
+      roughness: 0.16,
+      metalness: 0.18,
+      transparent: true,
+      opacity: 0.48,
+      depthWrite: false,
+    }),
+    picTopCladding: new THREE.MeshStandardMaterial({
+      color: 0x94b8d8,
+      roughness: 0.1,
+      metalness: 0.06,
+      transparent: true,
+      opacity: 0.16,
+      depthWrite: false,
+    }),
+    opticAxisGizmo: new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      toneMapped: false,
     }),
     picGratingTeeth: new THREE.MeshStandardMaterial({
       color: 0xecd6ff,

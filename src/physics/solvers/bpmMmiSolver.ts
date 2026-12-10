@@ -59,6 +59,8 @@ export interface BpmSolution {
   zMaxUm: number;
   /** 2D intensity map |E(x,z)|^2, row-major [iz * nx + ix], normalized to input peak = 1 */
   intensityMap: Float32Array;
+  /** 2D complex phase map arg(E(x,z)) in [-pi, pi], row-major [iz * nx + ix] */
+  phaseMap?: Float32Array;
   /** 2D refractive index map n(x,z), row-major [iz * nx + ix] */
   nMap: Float32Array;
   /** Transverse output intensity slice |E(x, z_end)|^2, length nx */
@@ -174,6 +176,7 @@ interface BpmRunCoreResult {
   xMaxUm: number;
   zMaxUm: number;
   intensityMap: Float32Array;
+  phaseMap: Float32Array;
   nMap: Float32Array;
   inputProfile: Float32Array;
   outputProfile: Float32Array;
@@ -343,6 +346,7 @@ function runBpmSingleWavelength(
   const offIm = -cStep * invDx2; // off-diagonal of (1 - i*c*L) is -i*c/dx^2
 
   const intensityMap = recordMaps ? new Float32Array(nx * nz) : new Float32Array(0);
+  const phaseMap = recordMaps ? new Float32Array(nx * nz) : new Float32Array(0);
   const nMap = recordMaps ? new Float32Array(nx * nz) : new Float32Array(0);
   const inputProfile = new Float32Array(nx);
   for (let i = 0; i < nx; i += 1) inputProfile[i] = (eRe[i] * eRe[i]) * invPeakI;
@@ -367,6 +371,7 @@ function runBpmSingleWavelength(
         const x = xMinUm + i * dxUm;
         nMap[rowOff + i] = evalIndex(x, z);
         intensityMap[rowOff + i] = (eRe[i] * eRe[i] + eIm[i] * eIm[i]) * invPeakI;
+        phaseMap[rowOff + i] = Math.atan2(eIm[i], eRe[i]);
       }
     }
 
@@ -491,6 +496,7 @@ function runBpmSingleWavelength(
     xMaxUm,
     zMaxUm,
     intensityMap,
+    phaseMap,
     nMap,
     inputProfile,
     outputProfile,
@@ -566,6 +572,7 @@ export function solveBpmDevice(config: BpmConfig): BpmSolution {
     xMaxUm: main.xMaxUm,
     zMaxUm: main.zMaxUm,
     intensityMap: main.intensityMap,
+    phaseMap: main.phaseMap,
     nMap: main.nMap,
     inputProfile: main.inputProfile,
     outputProfile: main.outputProfile,

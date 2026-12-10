@@ -12,6 +12,14 @@
  * electro-optic overlap integral Gamma_EO, V_pi * L (V*cm), and V_pi (V).
  */
 
+import {
+  evaluateLayerIndex,
+  evaluateLayerScalarForPolarization,
+  getMaterialById,
+  type ChipMaterialStack,
+  type OpticalPolarization,
+} from '../materials/materialLibrary';
+
 export type CrossSectionKind =
   | 'tfln-hybrid-eo'
   | 'sin-upper-strip'
@@ -48,6 +56,8 @@ export interface FdeCrossSectionConfig {
   fiberGapZUm: number;
   /** Use index-matching gel (n=1.45) instead of air (n=1.0) in the fiber-chip gap */
   indexMatchGel: boolean;
+  /** Optional foundry material & birefringence stack overriding built-in Sellmeier layers */
+  materialStack?: ChipMaterialStack;
 }
 
 export interface FdeSolvedMode {
@@ -129,6 +139,8 @@ export interface FdeSolution {
     couplingLengthUm: number;
     crosstalkDbAtLength: number;
   };
+  /** Modal birefringence Δn_eff = n_eff(TE) - n_eff(TM) when materialStack is active */
+  birefringenceDeltaNEff?: number;
   solveTimeMs: number;
 }
 
@@ -289,8 +301,25 @@ interface GridBuild {
   nClad: number;
 }
 
-function buildCrossSectionGrid(config: FdeCrossSectionConfig): GridBuild {
-  const { nSi3N4, nSiO2, nSi, nTflnE } = sellmeierMaterials(config.wavelengthNm);
+function buildCrossSectionGrid(
+  config: FdeCrossSectionConfig,
+  polOverride?: OpticalPolarization,
+): GridBuild {
+  const baseMats = sellmeierMaterials(config.wavelengthNm);
+  const stack = config.materialStack;
+  const activePol: OpticalPolarization = polOverride ?? stack?.polarization ?? 'TE';
+  const nSi3N4 = stack
+    ? evaluateLayerScalarForPolarization(stack.core, config.wavelengthNm, activePol)
+    : baseMats.nSi3N4;
+  const nSiO2 = stack
+    ? evaluateLayerScalarForPolarization(stack.box, config.wavelengthNm, activePol)
+    : baseMats.nSiO2;
+  const nSi = stack
+    ? evaluateLayerScalarForPolarization(stack.core, config.wavelengthNm, activePol)
+    : baseMats.nSi;
+  const nTflnE = stack
+    ? evaluateLayerScalarForPolarization(stack.eoFilm, config.wavelengthNm, activePol)
+    : baseMats.nTflnE;
 
   const isHybrid = config.kind === 'tfln-hybrid-eo';
   const nx = isHybrid ? 76 : 64;
@@ -736,12 +765,20 @@ function solveElectrostaticTfln(
   const avgExWeightedVPerUm = denOpt > 1e-12 ? numOverlap / denOpt : 0.05;
   const eoOverlapGamma = Math.min(0.98, Math.max(0.05, avgExWeightedVPerUm * gapUm));
 
-  // Pockels effect in x-cut TFLN: delta_n = 0.5 * n_e^3 * r33 * E_RF
-  // r33 = 30.8 pm/V = 30.8e-6 um/V
-  // V_pi * L = lambda * g / (n_e^3 * r33 * Gamma_EO)  (in V * um -> * 1e-4 for V * cm)
-  const r33UmPerV = 30.8e-6;
+  // Pockels effect: delta_n = 0.5 * n_eo^3 * r_eff * E_RF
+  // For horizontal RF field E_x: x-cut/y-cut aligns E_x || c-axis -> r33; z-cut has E_x perp c-axis -> r13
+  const stack = config.materialStack;
+  const eoSpec = stack ? getMaterialById(stack.eoFilm.materialId) : undefined;
+  const eoCut = stack?.eoFilm.crystalCut ?? 'x-cut';
+  const r33Pm = eoSpec?.pockelsPmPerV?.r33 ?? 30.8;
+  const r13Pm = eoSpec?.pockelsPmPerV?.r13 ?? 9.6;
+  const rEffPm = eoCut === 'z-cut' ? r13Pm : r33Pm;
+  const r33UmPerV = Math.max(0.1, rEffPm) * 1e-6;
+  const nEoActive = stack
+    ? evaluateLayerScalarForPolarization(stack.eoFilm, config.wavelengthNm, stack.polarization)
+    : nTflnE;
   const lamUm = config.wavelengthNm * 0.001;
-  const ne3 = nTflnE * nTflnE * nTflnE;
+  const ne3 = nEoActive * nEoActive * nEoActive;
   const vPiLUm = (lamUm * gapUm) / Math.max(1e-12, ne3 * r33UmPerV * eoOverlapGamma);
   const vPiLCm = vPiLUm * 1e-4;
   const vPiVolts = vPiLCm / Math.max(0.05, config.eoLengthMm * 0.1);
@@ -948,6 +985,24 @@ export function solveFdeCrossSection(config: FdeCrossSectionConfig): FdeSolution
     };
   }
 
+  let birefringenceDeltaNEff: number | undefined;
+  if (config.materialStack) {
+    const coreIdx = evaluateLayerIndex(config.materialStack.core, config.wavelengthNm);
+    const eoIdx = evaluateLayerIndex(config.materialStack.eoFilm, config.wavelengthNm);
+    if (coreIdx.isBirefringent || eoIdx.isBirefringent) {
+      const activePol = config.materialStack.polarization;
+      if (activePol === 'TM') {
+        const gTe = buildCrossSectionGrid(config, 'TE');
+        const nTe = solveShiftedHelmholtzMode(gTe, config.wavelengthNm, [], 'symmetric', 7, 24).nEff;
+        birefringenceDeltaNEff = nTe - m0.nEff;
+      } else {
+        const gTm = buildCrossSectionGrid(config, 'TM');
+        const nTm = solveShiftedHelmholtzMode(gTm, config.wavelengthNm, [], 'symmetric', 7, 24).nEff;
+        birefringenceDeltaNEff = m0.nEff - nTm;
+      }
+    }
+  }
+
   const solveTimeMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0;
 
   return {
@@ -968,6 +1023,7 @@ export function solveFdeCrossSection(config: FdeCrossSectionConfig): FdeSolution
     fiberOverlap,
     electrostatic,
     crosstalk,
+    birefringenceDeltaNEff,
     solveTimeMs,
   };
 }

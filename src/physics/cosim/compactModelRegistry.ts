@@ -20,8 +20,11 @@ import type {
 const STORAGE_KEY_MODELS = 'simuview.externalCompactModels.v1';
 const STORAGE_KEY_NODE_BINDINGS = 'simuview.nodeModelBindings.v1';
 const STORAGE_KEY_TFLN_BINDINGS = 'simuview.tflnRoleBindings.v1';
+const STORAGE_KEY_TRANSITION_BINDINGS = 'simuview.transitionModelBindings.v1';
 
-/** User-imported external models (Lumerical, Tidy3D, Touchstone, CSV). */
+export type TransitionEnd = 'start' | 'end';
+
+/** User-imported external models (Lumerical, Tidy3D, Touchstone, CSV, Physics Lab). */
 const externalModels = new Map<string, CanonicalCompactModel>();
 /** Tier-1 Maxwell compiled models keyed by deterministic geometryHash. */
 const compiledByHash = new Map<string, CanonicalCompactModel>();
@@ -31,6 +34,8 @@ const lastCompiledByNode = new Map<string, { geometryHash: string; modelId: stri
 const nodeBindings = new Map<string, string>();
 /** Explicit global TFLN 4x4 OPA role binding: role -> modelId. */
 const tflnRoleBindings = new Map<Exclude<TflnBindingRole, 'none'>, string>();
+/** Explicit user binding: connection endpoint `${connectionId}:${end}` -> modelId. */
+const transitionBindings = new Map<string, string>();
 
 const listeners = new Set<() => void>();
 let registryVersion = 0;
@@ -52,6 +57,10 @@ function persistExternalState(): void {
     window.localStorage.setItem(
       STORAGE_KEY_TFLN_BINDINGS,
       JSON.stringify(Object.fromEntries(tflnRoleBindings.entries())),
+    );
+    window.localStorage.setItem(
+      STORAGE_KEY_TRANSITION_BINDINGS,
+      JSON.stringify(Object.fromEntries(transitionBindings.entries())),
     );
   } catch {
     // Ignore storage quota errors cleanly
@@ -85,6 +94,15 @@ function hydrateExternalState(): void {
       for (const [k, v] of Object.entries(obj)) {
         if (externalModels.has(v)) {
           tflnRoleBindings.set(k as Exclude<TflnBindingRole, 'none'>, v);
+        }
+      }
+    }
+    const rawTransBind = window.localStorage.getItem(STORAGE_KEY_TRANSITION_BINDINGS);
+    if (rawTransBind) {
+      const obj = JSON.parse(rawTransBind) as Record<string, string>;
+      for (const [k, v] of Object.entries(obj)) {
+        if (externalModels.has(v)) {
+          transitionBindings.set(k, v);
         }
       }
     }
@@ -122,12 +140,30 @@ export function deleteExternalCompactModel(modelId: string): void {
   for (const [role, boundId] of tflnRoleBindings.entries()) {
     if (boundId === modelId) tflnRoleBindings.delete(role);
   }
+  for (const [key, boundId] of transitionBindings.entries()) {
+    if (boundId === modelId) transitionBindings.delete(key);
+  }
   persistExternalState();
   notify();
 }
 
 export function listExternalCompactModels(): CanonicalCompactModel[] {
   return Array.from(externalModels.values()).sort((a, b) => b.createdAt - a.createdAt);
+}
+
+/**
+ * Unified list of all available compact models: registered external/lab-saved models
+ * plus deduplicated Tier-1 Maxwell compiled models, newest first.
+ */
+export function listAllCompactModels(): CanonicalCompactModel[] {
+  const byId = new Map<string, CanonicalCompactModel>();
+  for (const m of compiledByHash.values()) {
+    byId.set(m.id, m);
+  }
+  for (const m of externalModels.values()) {
+    byId.set(m.id, m);
+  }
+  return Array.from(byId.values()).sort((a, b) => b.createdAt - a.createdAt);
 }
 
 export function getCompactModelById(id: string): CanonicalCompactModel | undefined {
@@ -207,6 +243,54 @@ export function getTflnRoleBoundModel(
 
 export function getAllTflnRoleBindings(): Record<string, string> {
   return Object.fromEntries(tflnRoleBindings.entries());
+}
+
+// ── Connection / Interface Transition Bindings (e.g. Fiber -> Chip Coupling) ──
+
+function transitionBindingKey(connectionId: string, end: TransitionEnd): string {
+  return `${connectionId}:${end}`;
+}
+
+export function bindCompactModelToTransition(
+  connectionId: string,
+  end: TransitionEnd,
+  modelId: string,
+): void {
+  const key = transitionBindingKey(connectionId, end);
+  if (!modelId) {
+    transitionBindings.delete(key);
+  } else {
+    transitionBindings.set(key, modelId);
+  }
+  persistExternalState();
+  notify();
+}
+
+export function unbindCompactModelFromTransition(
+  connectionId: string,
+  end: TransitionEnd,
+): void {
+  const key = transitionBindingKey(connectionId, end);
+  if (transitionBindings.delete(key)) {
+    persistExternalState();
+    notify();
+  }
+}
+
+export function getTransitionBoundModelId(
+  connectionId: string,
+  end: TransitionEnd,
+): string | null {
+  return transitionBindings.get(transitionBindingKey(connectionId, end)) ?? null;
+}
+
+export function resolveTransitionCompactModel(
+  connectionId: string,
+  end: TransitionEnd,
+): CanonicalCompactModel | null {
+  const id = getTransitionBoundModelId(connectionId, end);
+  if (!id) return null;
+  return getCompactModelById(id) ?? null;
 }
 
 /**

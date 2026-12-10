@@ -24,6 +24,7 @@ import {
   computeOpticalTelemetry,
   DEFAULT_OPTICAL_PARAMS,
 } from './physics/opticalEngine';
+import { createDefaultChipMaterialStack } from './physics/materials/materialLibrary';
 import { createDefaultTflnOpaConfig } from './physics/tflnOpa4x4';
 import { solveOpticalCircuit } from './physics/solver/circuitSolver';
 import {
@@ -53,7 +54,13 @@ const INITIAL_STATE: SimuViewState = {
   flowSpeed: 1.0,
   showLabels: true,
   activePreset: 'overview',
-  params: { ...DEFAULT_OPTICAL_PARAMS },
+  params: {
+    ...DEFAULT_OPTICAL_PARAMS,
+    chipMaterialStack: createDefaultChipMaterialStack('sin-tfln-hybrid'),
+    showChipWaves: true,
+    showChipFields: true,
+    showOpticAxis: true,
+  },
 };
 
 const HUD_SCAN_SYNC_MS = 100; // ~10 Hz React HUD sync while 3D steers at full rate
@@ -91,6 +98,7 @@ export function App() {
   const [floatingFarFieldOpen, setFloatingFarFieldOpen] = useState(false);
   const [tflnConsoleOpen, setTflnConsoleOpen] = useState(false);
   const [labFocusNode, setLabFocusNode] = useState<CircuitNode | null>(null);
+  const [labFocusConnectionId, setLabFocusConnectionId] = useState<string | null>(null);
   const [compactRegVersion, setCompactRegVersion] = useState<number>(() =>
     getCompactRegistryVersion(),
   );
@@ -530,6 +538,10 @@ export function App() {
       ...prev,
       params: {
         ...DEFAULT_OPTICAL_PARAMS,
+        chipMaterialStack: createDefaultChipMaterialStack('sin-tfln-hybrid'),
+        showChipWaves: true,
+        showChipFields: true,
+        showOpticAxis: true,
         tflnConfig: createDefaultTflnOpaConfig(),
         outputMode: prev.params.outputMode,
       },
@@ -581,6 +593,7 @@ export function App() {
   );
 
   const handleOpenPhysicsLabForNode = useCallback((node: CircuitNode) => {
+    setLabFocusConnectionId(null);
     setLabFocusNode({ ...node });
     setWorkspaceMode('physics-lab');
   }, []);
@@ -911,6 +924,7 @@ export function App() {
       ) : workspaceMode === 'physics-lab' ? (
         <PhysicsLabWorkspace
           focusNode={labFocusNode}
+          focusConnectionId={labFocusConnectionId}
           params={state.params}
           telemetry={telemetry}
           activeCircuit={activeCircuit}
@@ -962,6 +976,7 @@ export function App() {
           onOpenLumerical={() => setLumericalOpen(true)}
           onOpenMath={() => setMathOpen(true)}
           onOpenDesigner={() => setWorkspaceMode('designer')}
+          onOpenPhysicsLab={handleOpenPhysicsLabForNode}
         />
       )}
       <MathInspectorModal

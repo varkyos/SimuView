@@ -31,6 +31,7 @@ import {
 import { createOpticalBenchRig, type OpticalBenchRig } from './hardware/benchAssembly';
 import { createCircuitBenchRig } from './hardware/circuitBenchBuilder';
 import { BeamSystem } from './beam/BeamSystem';
+import { subscribeFieldOverlays } from '../physics/cosim/fieldOverlayStore';
 import { GpuPerformanceManager, type RendererLike } from './gpu/gpuProfiler';
 import {
   discoverAvailableGpus,
@@ -98,6 +99,10 @@ export class SceneController {
 
   // On-demand & idle-throttled rendering state
   private isPlaying = true;
+  private flowSpeed = 1.0;
+  private chipWaveElapsedSec = 0;
+  private chipAnimationHooks: Array<(timeSec: number) => void> = [];
+  private unsubscribeFieldOverlays: (() => void) | null = null;
   private isAutoScanning = false;
   private needsRender = true;
   private lastInteractionMs = performance.now();
@@ -203,6 +208,14 @@ export class SceneController {
     // 6. Batched & animated optical bench hardware rig
     this.benchRig = createOpticalBenchRig();
     this.scene.add(this.benchRig.group);
+    this.refreshChipAnimationHooks();
+
+    // Wake on-demand rendering whenever Physics Lab publishes a live BPM/FDE/FDTD field overlay
+    this.unsubscribeFieldOverlays = subscribeFieldOverlays(() => {
+      if (!this.disposed) {
+        this.markDirty(false);
+      }
+    });
 
     // 7. Merged 2-draw-call TSL Uber-Beam + pure GPU PIC-OPA radiation system
     this.beamSystem = new BeamSystem();
@@ -639,6 +652,7 @@ export class SceneController {
     // 2. Build & mount the new dynamic catalog-driven optical benchtop
     this.benchRig = createCircuitBenchRig(compiled);
     this.scene.add(this.benchRig.group);
+    this.refreshChipAnimationHooks();
 
     this.compiledNodeBoxes = compiled.nodes.map((cn) => {
       const halfW = Math.max(1.2, (cn.item.footprintMm.width * 0.1) * 0.55);
@@ -1111,6 +1125,13 @@ export class SceneController {
 
     this.beamSystem.update(deltaSeconds);
 
+    if (this.isPlaying) {
+      this.chipWaveElapsedSec += deltaSeconds * this.flowSpeed;
+    }
+    for (let i = 0; i < this.chipAnimationHooks.length; i += 1) {
+      this.chipAnimationHooks[i](this.chipWaveElapsedSec);
+    }
+
     const rendererLike = this.renderer as unknown as RendererLike;
     this.perfManager.beginGpuTimer(rendererLike);
     try {
@@ -1146,7 +1167,18 @@ export class SceneController {
     }
   }
 
+  private refreshChipAnimationHooks(): void {
+    this.chipAnimationHooks = [];
+    this.benchRig.group.traverse((obj) => {
+      const fn = obj.userData?.updateChipAnimation;
+      if (typeof fn === 'function') {
+        this.chipAnimationHooks.push(fn as (timeSec: number) => void);
+      }
+    });
+  }
+
   public setFlowSpeed(speed: number): void {
+    this.flowSpeed = speed;
     this.beamSystem.setFlowSpeed(speed);
     this.markDirty(true);
   }
@@ -1279,6 +1311,9 @@ export class SceneController {
     }
 
     this.perfStatsCallback = null;
+    this.unsubscribeFieldOverlays?.();
+    this.unsubscribeFieldOverlays = null;
+    this.chipAnimationHooks = [];
     this.perfManager.dispose();
 
     this.resizeObserver.disconnect();

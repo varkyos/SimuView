@@ -25,6 +25,7 @@ import {
 } from '../circuit/labExports';
 import type {
   CanonicalCompactModel,
+  CouplingSweepCompactModel,
   FarFieldCompactModel,
   ModeFdeCompactModel,
   SMatrixCompactModel,
@@ -33,20 +34,21 @@ import type {
 import {
   bindCompactModelToNode,
   bindCompactModelToTflnRole,
+  bindCompactModelToTransition,
   clearCompiledCompactCache,
   deleteExternalCompactModel,
   getAllTflnRoleBindings,
   getCompactRegistryVersion,
   getNodeBoundModelId,
+  getTransitionBoundModelId,
+  listAllCompactModels,
   listCompiledCompactModels,
   listExternalCompactModels,
   registerExternalCompactModel,
   subscribeCompactModelRegistry,
+  unbindCompactModelFromTransition,
 } from '../physics/cosim/compactModelRegistry';
-import {
-  TIER1_CHIP_PRIMITIVES,
-  type CoSimRunReport,
-} from '../physics/cosim/coSimulationEngine';
+import type { CoSimRunReport } from '../physics/cosim/coSimulationEngine';
 import {
   createSampleLumerical3dMmiDat,
   createSampleTidy3dEmitterJson,
@@ -121,6 +123,10 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
   // Built-in UHNA3 state
   const [widthUm, setWidthUm] = useState(3.5);
   const [indexMedium, setIndexMedium] = useState<'air' | 'gel'>('air');
+  const [uhna3TargetConnId, setUhna3TargetConnId] = useState<string>('');
+  const [uhna3ApplyMsg, setUhna3ApplyMsg] = useState<string | null>(null);
+  const [selectedBindNodeId, setSelectedBindNodeId] = useState<string>('');
+  const [selectedBindConnId, setSelectedBindConnId] = useState<string>('');
   const gapCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const alignCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const previewCanvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -137,15 +143,20 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
     return listExternalCompactModels();
   }, [regVer]);
 
+  const externalModelIds = useMemo(
+    () => new Set(externalModels.map((m) => m.id)),
+    [externalModels],
+  );
+
   const compiledModels = useMemo(() => {
     void regVer;
     return listCompiledCompactModels();
   }, [regVer]);
 
-  const allModels = useMemo(
-    () => [...externalModels, ...compiledModels],
-    [externalModels, compiledModels],
-  );
+  const allModels = useMemo(() => {
+    void regVer;
+    return listAllCompactModels();
+  }, [regVer]);
 
   const selectedModel = useMemo(
     () => allModels.find((m) => m.id === selectedModelId) ?? allModels[0] ?? null,
@@ -157,19 +168,56 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
     return getAllTflnRoleBindings();
   }, [regVer]);
 
-  const chipNodes = useMemo(() => {
+  const opticalNodes = useMemo(() => {
     return circuit.nodes
       .map((node) => {
         const item = getCatalogItem(node.partNumber);
-        if (!item) return null;
+        if (!item || item.opticalBehavior === 'passive-mount') return null;
         const resolved = resolveNodePhysics(node, item);
-        if (!TIER1_CHIP_PRIMITIVES.has(resolved.primitiveType) && resolved.primitiveType !== 'smatrix-blackbox') {
-          return null;
-        }
-        return { node, primitiveType: resolved.primitiveType };
+        return { node, item, primitiveType: resolved.primitiveType };
       })
       .filter((x): x is NonNullable<typeof x> => x !== null);
   }, [circuit.nodes]);
+
+  const connectionOptions = useMemo(() => {
+    const nodeLabelById = new Map<string, string>();
+    for (const n of circuit.nodes) {
+      nodeLabelById.set(n.id, n.label?.trim() || n.partNumber);
+    }
+    return circuit.connections.map((conn) => {
+      const fromLabel = nodeLabelById.get(conn.fromNodeId) ?? conn.fromNodeId;
+      const toLabel = nodeLabelById.get(conn.toNodeId) ?? conn.toNodeId;
+      const isFiberChip =
+        conn.medium === 'fiber-uhna3' ||
+        conn.fromPortId.includes('fiber') ||
+        conn.toPortId.includes('edge');
+      return {
+        conn,
+        isFiberChip,
+        label: `${fromLabel} → ${toLabel} (${conn.medium})`,
+      };
+    });
+  }, [circuit.nodes, circuit.connections]);
+
+  const defaultUhna3ConnId = useMemo(() => {
+    const preferred = connectionOptions.find((c) => c.isFiberChip);
+    return preferred?.conn.id ?? connectionOptions[0]?.conn.id ?? '';
+  }, [connectionOptions]);
+
+  const activeUhna3ConnId =
+    uhna3TargetConnId && connectionOptions.some((c) => c.conn.id === uhna3TargetConnId)
+      ? uhna3TargetConnId
+      : defaultUhna3ConnId;
+
+  const activeBindNodeId =
+    selectedBindNodeId && opticalNodes.some((o) => o.node.id === selectedBindNodeId)
+      ? selectedBindNodeId
+      : opticalNodes[0]?.node.id ?? '';
+
+  const activeBindConnId =
+    selectedBindConnId && connectionOptions.some((c) => c.conn.id === selectedBindConnId)
+      ? selectedBindConnId
+      : defaultUhna3ConnId;
 
   const gapCurve = useMemo(() => sampleUhna3GapCurve(widthUm), [widthUm]);
   const alignCurve = useMemo(() => sampleUhna3AlignCurve(widthUm), [widthUm]);
@@ -679,6 +727,7 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                   <div className="ext-model-list">
                     {allModels.map((m) => {
                       const isExt = !m.source.startsWith('simuview-');
+                      const isRemovable = externalModelIds.has(m.id);
                       const isSel = selectedModel?.id === m.id;
                       return (
                         <div
@@ -703,11 +752,11 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                               </span>
                             </div>
                           </div>
-                          {isExt && (
+                          {isRemovable && (
                             <button
                               type="button"
                               className="ext-del-btn"
-                              title="Remove imported model"
+                              title="Remove saved model"
                               onClick={(e) => {
                                 e.stopPropagation();
                                 deleteExternalCompactModel(m.id);
@@ -851,42 +900,136 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                       })}
                     </div>
 
-                    {/* Bind to Specific Circuit Nodes */}
-                    {chipNodes.length > 0 && (
+                    {/* Bind to Any Optical Circuit Node */}
+                    {opticalNodes.length > 0 && (
                       <div className="ext-bind-section">
-                        <div className="ext-panel-title">Bind to Active Circuit Node</div>
-                        {chipNodes.map(({ node, primitiveType }) => {
-                          const compatible =
-                            (selectedModel.kind === 's-matrix' &&
-                              (primitiveType === 'mmi-splitter' ||
-                                primitiveType === 'y-junction' ||
-                                primitiveType === 'waveguide' ||
-                                primitiveType === 'smatrix-blackbox')) ||
-                            (selectedModel.kind === 'mode-fde' &&
-                              (primitiveType === 'eo-phase-shifter' ||
-                                primitiveType === 'waveguide')) ||
-                            (selectedModel.kind === 'far-field' && primitiveType === 'opa-array');
-                          if (!compatible) return null;
-                          const boundId = getNodeBoundModelId(node.id);
-                          const isBound = boundId === selectedModel.id;
-                          return (
+                        <div className="ext-panel-title">Bind to Any Optical Node</div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
+                          <select
+                            className="designer-select"
+                            style={{ flex: 1, minWidth: 0 }}
+                            value={activeBindNodeId}
+                            onChange={(e) => setSelectedBindNodeId(e.target.value)}
+                          >
+                            {opticalNodes.map(({ node, primitiveType }) => {
+                              const boundId = getNodeBoundModelId(node.id);
+                              const mark = boundId === selectedModel.id ? ' ✓' : '';
+                              return (
+                                <option key={node.id} value={node.id}>
+                                  {node.label?.trim() || node.partNumber} ({primitiveType}){mark}
+                                </option>
+                              );
+                            })}
+                          </select>
+                          {(() => {
+                            const isBound = activeBindNodeId
+                              ? getNodeBoundModelId(activeBindNodeId) === selectedModel.id
+                              : false;
+                            return (
+                              <button
+                                type="button"
+                                className={`ext-mini-btn${isBound ? ' is-bound' : ''}`}
+                                disabled={!activeBindNodeId}
+                                onClick={() => {
+                                  if (!activeBindNodeId) return;
+                                  bindCompactModelToNode(
+                                    activeBindNodeId,
+                                    isBound ? null : selectedModel.id,
+                                  );
+                                  onApplyExternalBindings?.();
+                                }}
+                              >
+                                {isBound ? '✓ Bound (Unbind)' : 'Bind Node'}
+                              </button>
+                            );
+                          })()}
+                        </div>
+                        {opticalNodes
+                          .filter(({ node }) => getNodeBoundModelId(node.id) === selectedModel.id)
+                          .map(({ node, primitiveType }) => (
                             <div key={node.id} className="ext-bind-row">
                               <span>
-                                {node.label ?? node.partNumber}{' '}
+                                {node.label?.trim() || node.partNumber}{' '}
                                 <span className="ext-muted">({primitiveType})</span>
                               </span>
                               <button
                                 type="button"
-                                className={`ext-mini-btn${isBound ? ' is-bound' : ''}`}
-                                onClick={() =>
-                                  bindCompactModelToNode(node.id, isBound ? null : selectedModel.id)
-                                }
+                                className="ext-mini-btn is-bound"
+                                onClick={() => {
+                                  bindCompactModelToNode(node.id, null);
+                                  onApplyExternalBindings?.();
+                                }}
                               >
-                                {isBound ? '✓ Bound' : 'Bind Node'}
+                                ✓ Bound (Unbind)
                               </button>
                             </div>
-                          );
-                        })}
+                          ))}
+                      </div>
+                    )}
+
+                    {/* Bind to Fiber→Chip / Wire Connection */}
+                    {connectionOptions.length > 0 && (
+                      <div className="ext-bind-section">
+                        <div className="ext-panel-title">Bind to Fiber→Chip / Wire Connection</div>
+                        <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6 }}>
+                          <select
+                            className="designer-select"
+                            style={{ flex: 1, minWidth: 0 }}
+                            value={activeBindConnId}
+                            onChange={(e) => setSelectedBindConnId(e.target.value)}
+                          >
+                            {connectionOptions.map(({ conn, label }) => {
+                              const boundId = getTransitionBoundModelId(conn.id, 'end');
+                              const mark = boundId === selectedModel.id ? ' ✓' : '';
+                              return (
+                                <option key={conn.id} value={conn.id}>
+                                  {label}
+                                  {mark}
+                                </option>
+                              );
+                            })}
+                          </select>
+                          {(() => {
+                            const isBound = activeBindConnId
+                              ? getTransitionBoundModelId(activeBindConnId, 'end') === selectedModel.id
+                              : false;
+                            return (
+                              <button
+                                type="button"
+                                className={`ext-mini-btn${isBound ? ' is-bound' : ''}`}
+                                disabled={!activeBindConnId}
+                                onClick={() => {
+                                  if (!activeBindConnId) return;
+                                  if (isBound) {
+                                    unbindCompactModelFromTransition(activeBindConnId, 'end');
+                                  } else {
+                                    bindCompactModelToTransition(activeBindConnId, 'end', selectedModel.id);
+                                  }
+                                  onApplyExternalBindings?.();
+                                }}
+                              >
+                                {isBound ? '✓ Linked (Unlink)' : 'Bind Link'}
+                              </button>
+                            );
+                          })()}
+                        </div>
+                        {connectionOptions
+                          .filter(({ conn }) => getTransitionBoundModelId(conn.id, 'end') === selectedModel.id)
+                          .map(({ conn, label }) => (
+                            <div key={conn.id} className="ext-bind-row">
+                              <span>{label}</span>
+                              <button
+                                type="button"
+                                className="ext-mini-btn is-bound"
+                                onClick={() => {
+                                  unbindCompactModelFromTransition(conn.id, 'end');
+                                  onApplyExternalBindings?.();
+                                }}
+                              >
+                                ✓ Linked (Unlink)
+                              </button>
+                            </div>
+                          ))}
                       </div>
                     )}
                   </>
@@ -1146,6 +1289,86 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                   Zero Alignment
                 </button>
               </div>
+
+              {/* 1-Click Apply UHNA3 Curve to Fiber→Chip Link */}
+              {connectionOptions.length > 0 && (
+                <div
+                  style={{
+                    display: 'flex',
+                    gap: 8,
+                    alignItems: 'center',
+                    flexWrap: 'wrap',
+                    padding: '8px 10px',
+                    marginBottom: 10,
+                    borderRadius: 6,
+                    background: 'rgba(15, 23, 42, 0.72)',
+                    border: '1px solid rgba(56, 189, 248, 0.28)',
+                  }}
+                >
+                  <select
+                    className="designer-select"
+                    style={{ flex: 1, minWidth: 180 }}
+                    value={activeUhna3ConnId}
+                    onChange={(e) => {
+                      setUhna3TargetConnId(e.target.value);
+                      setUhna3ApplyMsg(null);
+                    }}
+                  >
+                    {connectionOptions.map(({ conn, label }) => (
+                      <option key={conn.id} value={conn.id}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                  <button
+                    type="button"
+                    className="ext-mini-btn is-bound"
+                    disabled={!activeUhna3ConnId}
+                    onClick={() => {
+                      if (!activeUhna3ConnId) return;
+                      const rows = gapCurve.map((pt) => [
+                        pt.gapZUm,
+                        indexMedium === 'gel' ? pt.gelDb : pt.airAvgDb,
+                        pt.airMinDb,
+                        pt.airMaxDb,
+                      ]);
+                      const model: CouplingSweepCompactModel = {
+                        id: `uhna3-fde-w${widthUm}-${indexMedium}-${Date.now()}`,
+                        name: `UHNA3→SiN w=${widthUm.toFixed(1)}µm (${indexMedium === 'gel' ? 'Gel' : 'Air+FP'})`,
+                        kind: 'coupling-sweep',
+                        source: 'lumerical',
+                        originDetail: `Built-in Lumerical FDE UHNA3 preset (w=${widthUm.toFixed(1)} µm, ${indexMedium}, gap=${params.alignmentGapZUm.toFixed(1)} µm)`,
+                        wavelengthRangeNm: [1520, 1580],
+                        headers: ['gap_z_um', 'loss_db', 'fp_min_db', 'fp_max_db'],
+                        rows,
+                        axisColumns: ['gap_z_um'],
+                        lossColumns: ['loss_db'],
+                        nominalLossDb: currentUhna3.lossDb,
+                        diagnostics: {
+                          lossAt1550Db: currentUhna3.lossDb,
+                          warnings: [],
+                        },
+                        createdAt: Date.now(),
+                      };
+                      registerExternalCompactModel(model);
+                      bindCompactModelToTransition(activeUhna3ConnId, 'end', model.id);
+                      onApplyExternalBindings?.();
+                      const connInfo = connectionOptions.find((c) => c.conn.id === activeUhna3ConnId);
+                      setUhna3ApplyMsg(
+                        `Linked ${model.name} (${currentUhna3.lossDb.toFixed(2)} dB) → ${connInfo?.label ?? activeUhna3ConnId}`,
+                      );
+                    }}
+                  >
+                    <Zap size={11} />
+                    Apply UHNA3 Curve to Fiber→Chip Link
+                  </button>
+                  {uhna3ApplyMsg && (
+                    <span className="hud-mono" style={{ fontSize: 11, color: '#34d399', width: '100%' }}>
+                      ✓ {uhna3ApplyMsg}
+                    </span>
+                  )}
+                </div>
+              )}
 
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
                 <div>

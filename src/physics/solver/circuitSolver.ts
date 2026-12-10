@@ -25,11 +25,19 @@ import {
 import {
   evaluateModeFdeAtWavelength,
   evaluateSMatrixAtWavelength,
+  type CanonicalCompactModel,
+  type CouplingSweepCompactModel,
+  type FarFieldCompactModel,
   type ModeFdeCompactModel,
   type NodePhysicsBacking,
   type SMatrixCompactModel,
 } from '../cosim/compactModel';
-import { resolveActiveNodeCompactModel } from '../cosim/compactModelRegistry';
+import {
+  getNodeBoundModelId,
+  resolveActiveNodeCompactModel,
+  resolveTransitionCompactModel,
+  type TransitionEnd,
+} from '../cosim/compactModelRegistry';
 import { computeNodeGeometryHash } from '../cosim/coSimulationEngine';
 import {
   C_I,
@@ -205,7 +213,59 @@ function boolParam(
   return typeof v === 'boolean' ? v : fallback;
 }
 
+function evaluateCouplingSweepLossDb(
+  model: CouplingSweepCompactModel,
+  wavelengthNm: number,
+  dxUm: number,
+  dyUm: number,
+  gapZUm: number,
+): number {
+  if (model.rows.length > 0 && model.lossColumns.length > 0) {
+    const lossIdx = model.headers.indexOf(model.lossColumns[0]);
+    if (lossIdx >= 0) {
+      const targetByHeader = (h: string): number | null => {
+        const low = h.toLowerCase();
+        if (low.includes('lam') || low.includes('wave')) return wavelengthNm;
+        if (low.includes('gap') || low.includes('dz') || low.includes('z_')) return gapZUm;
+        if (low.includes('dy') || low.includes('y_')) return dyUm;
+        if (low.includes('dx') || low.includes('offset') || low.includes('x_')) return dxUm;
+        return null;
+      };
+      const axisPairs: Array<{ col: number; target: number }> = [];
+      for (const axisName of model.axisColumns) {
+        const col = model.headers.indexOf(axisName);
+        const target = targetByHeader(axisName);
+        if (col >= 0 && target !== null) {
+          axisPairs.push({ col, target });
+        }
+      }
+      if (axisPairs.length > 0) {
+        let bestRow = model.rows[0];
+        let bestDist = Infinity;
+        for (const row of model.rows) {
+          let d2 = 0;
+          for (const ap of axisPairs) {
+            const diff = (row[ap.col] ?? 0) - ap.target;
+            d2 += diff * diff;
+          }
+          if (d2 < bestDist) {
+            bestDist = d2;
+            bestRow = row;
+          }
+        }
+        const v = bestRow[lossIdx];
+        if (typeof v === 'number' && Number.isFinite(v)) {
+          return Math.max(0, Math.abs(v));
+        }
+      }
+    }
+  }
+  return Math.max(0, model.nominalLossDb ?? model.diagnostics.lossAt1550Db ?? 0);
+}
+
 function evaluateTransitionLoss(
+  connectionId: string,
+  end: TransitionEnd,
   model: OpticalTransitionModel | undefined,
   physicsMode: PhysicsMode,
   wavelengthNm: number,
@@ -214,13 +274,50 @@ function evaluateTransitionLoss(
   if (physicsMode === 'ideal-lossless') {
     return { lossDb: 0, tag: 'Ideal 0 dB' };
   }
-  if (!model) {
-    return { lossDb: 0, tag: 'Direct' };
-  }
 
   const dxOv = globalOverrides?.alignmentDxUm;
   const dyOv = globalOverrides?.alignmentDyUm;
   const dzOv = globalOverrides?.alignmentGapZUm;
+
+  // Priority 1: Explicitly bound compact model (Physics Lab FDE/FDTD or external Lumerical/Tidy3D)
+  const boundModel = resolveTransitionCompactModel(connectionId, end);
+  if (boundModel) {
+    if (boundModel.kind === 'mode-fde' && boundModel.fiberOverlap) {
+      const fo = boundModel.fiberOverlap;
+      return {
+        lossDb: Math.max(0, fo.couplingLossDb),
+        fpMinLossDb: fo.fpMinLossDb,
+        fpMaxLossDb: fo.fpMaxLossDb,
+        tag: `FDE: ${boundModel.name}`,
+      };
+    }
+    if (boundModel.kind === 'coupling-sweep') {
+      const lossDb = evaluateCouplingSweepLossDb(
+        boundModel,
+        wavelengthNm,
+        dxOv ?? model?.numerical?.dxUm ?? model?.analytic?.dxUm ?? 0,
+        dyOv ?? model?.numerical?.dyUm ?? model?.analytic?.dyUm ?? 0,
+        dzOv ?? model?.numerical?.gapZUm ?? model?.analytic?.gapZUm ?? 0,
+      );
+      return {
+        lossDb,
+        tag: `Sim: ${boundModel.name}`,
+      };
+    }
+    if (boundModel.kind === 's-matrix') {
+      const mat = evaluateSMatrixAtWavelength(boundModel, wavelengthNm);
+      const s21 = mat[1]?.[0] ?? { re: 1, im: 0 };
+      const lossDb = Math.max(0, -10 * Math.log10(Math.max(1e-6, cAbs2(s21))));
+      return {
+        lossDb,
+        tag: `FDTD/S: ${boundModel.name}`,
+      };
+    }
+  }
+
+  if (!model) {
+    return { lossDb: 0, tag: 'Direct' };
+  }
 
   if (model.mode === 'manual' && model.manual) {
     return {
@@ -389,6 +486,52 @@ export function solveOpticalCircuit(
     J: JonesMatrix;
   }> = [];
 
+  const resolveGenericBoundLoss = (
+    nodeId: string,
+  ): {
+    lossDb: number;
+    backing: NodePhysicsBacking;
+    label: string;
+    model: CanonicalCompactModel;
+    s21?: Complex;
+    s12?: Complex;
+  } | null => {
+    if (isIdeal || !getNodeBoundModelId(nodeId)) return null;
+    const resolvedCm = resolveActiveNodeCompactModel(nodeId, null);
+    if (!resolvedCm.model) return null;
+    const m = resolvedCm.model;
+    if (m.kind === 's-matrix') {
+      const mat = evaluateSMatrixAtWavelength(m, wavelengthNm);
+      const s21 = mat[1]?.[0] ?? { re: 1, im: 0 };
+      const s12 = mat[0]?.[1] ?? s21;
+      const lossDb = Math.max(0, -10 * Math.log10(Math.max(1e-6, cAbs2(s21))));
+      return { lossDb, backing: resolvedCm.backing, label: resolvedCm.label, model: m, s21, s12 };
+    }
+    if (m.kind === 'mode-fde' && m.fiberOverlap) {
+      return {
+        lossDb: Math.max(0, m.fiberOverlap.couplingLossDb),
+        backing: resolvedCm.backing,
+        label: resolvedCm.label,
+        model: m,
+      };
+    }
+    if (m.kind === 'coupling-sweep') {
+      const lossDb = evaluateCouplingSweepLossDb(
+        m,
+        wavelengthNm,
+        globalOverrides?.alignmentDxUm ?? 0,
+        globalOverrides?.alignmentDyUm ?? 0,
+        globalOverrides?.alignmentGapZUm ?? 0,
+      );
+      return { lossDb, backing: resolvedCm.backing, label: resolvedCm.label, model: m };
+    }
+    if (m.kind === 'far-field' && m.transmissionLinear !== undefined) {
+      const lossDb = Math.max(0, -10 * Math.log10(Math.max(1e-6, m.transmissionLinear)));
+      return { lossDb, backing: resolvedCm.backing, label: resolvedCm.label, model: m };
+    }
+    return null;
+  };
+
   for (const [nodeId, meta] of nodeMeta.entries()) {
     const pType = meta.primitiveType;
     const ph = meta.physics;
@@ -430,7 +573,8 @@ export function solveOpticalCircuit(
           ? globalOverrides.polarizerAngleDeg
           : numParam(ph, 'polarizerAngleDeg', 0);
       const erDb = isIdeal ? 50 : numParam(ph, 'extinctionRatioDb', 40);
-      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.4);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.4));
       const J = jonesPolarizer(angleDeg, erDb, ilDb);
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
@@ -440,9 +584,15 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: bound?.backing,
+        backingLabel: bound?.label,
         jonesMatrix: J,
         equations: ['\\mathbf{J}(\\theta) = \\mathbf{R}(-\\theta)\\begin{pmatrix}1 & 0\\\\0 & 10^{-\\text{ER}/20}\\end{pmatrix}\\mathbf{R}(\\theta)'],
-        summaryValues: { Angle: `${angleDeg.toFixed(1)} deg`, IL: `${ilDb.toFixed(2)} dB` },
+        summaryValues: {
+          ...(bound ? { Source: bound.label } : {}),
+          Angle: `${angleDeg.toFixed(1)} deg`,
+          IL: `${ilDb.toFixed(2)} dB`,
+        },
       };
       continue;
     }
@@ -450,7 +600,8 @@ export function solveOpticalCircuit(
     if (pType === 'waveplate') {
       const retDeg = numParam(ph, 'retardanceDeg', 180);
       const fastDeg = numParam(ph, 'fastAxisDeg', 0);
-      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.1);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.1));
       const J = jonesWaveplate(retDeg, fastDeg, ilDb);
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
@@ -460,15 +611,26 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: bound?.backing,
+        backingLabel: bound?.label,
         jonesMatrix: J,
         equations: ['\\mathbf{J} = \\mathbf{R}(-\\theta)\\begin{pmatrix}1 & 0\\\\0 & e^{-i\\Gamma}\\end{pmatrix}\\mathbf{R}(\\theta)'],
-        summaryValues: { Retardance: `${retDeg} deg`, FastAxis: `${fastDeg} deg` },
+        summaryValues: {
+          ...(bound ? { Source: bound.label } : {}),
+          Retardance: `${retDeg} deg`,
+          FastAxis: `${fastDeg} deg`,
+        },
       };
       continue;
     }
 
     if (pType === 'mirror') {
-      const refl = isIdeal ? 1.0 : numParam(ph, 'reflectivity', 0.995);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const refl = isIdeal
+        ? 1.0
+        : bound
+          ? Math.pow(10, -bound.lossDb / 10)
+          : numParam(ph, 'reflectivity', 0.995);
       const J = jonesMirror(refl, Math.PI);
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
@@ -478,16 +640,22 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: bound?.backing,
+        backingLabel: bound?.label,
         jonesMatrix: J,
         equations: ['\\mathbf{J}_{\\text{mirror}} = \\sqrt{R}\\begin{pmatrix}-1 & 0\\\\0 & 1\\end{pmatrix}'],
-        summaryValues: { Reflectivity: `${(refl * 100).toFixed(2)}%` },
+        summaryValues: {
+          ...(bound ? { Source: bound.label } : {}),
+          Reflectivity: `${(refl * 100).toFixed(2)}%`,
+        },
       };
       continue;
     }
 
     if (pType === 'beamsplitter') {
       const split = Math.max(0.01, Math.min(0.99, numParam(ph, 'splitRatio', 0.5)));
-      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.15);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.15));
       const isPbs = boolParam(ph, 'isPolarizing', false);
       const ampLoss = Math.pow(10, -ilDb / 20);
       const tAmp = Math.sqrt(split) * ampLoss;
@@ -517,9 +685,12 @@ export function solveOpticalCircuit(
         nodeId,
         label: meta.node.label ?? meta.node.partNumber,
         primitiveType: pType,
+        backing: bound?.backing,
+        backingLabel: bound?.label,
         jonesMatrix: jT,
         equations: ['|t|^2 + |r|^2 = 10^{-\\text{IL}/10}, \\quad r = i\\sqrt{1-T}'],
         summaryValues: {
+          ...(bound ? { Source: bound.label } : {}),
           Split: `${(split * 100).toFixed(0)}/${((1 - split) * 100).toFixed(0)}`,
           Type: isPbs ? 'PBS' : 'NPBS',
         },
@@ -529,7 +700,8 @@ export function solveOpticalCircuit(
 
     if (pType === 'fiber-coupler') {
       const split = Math.max(0.01, Math.min(0.99, numParam(ph, 'splitRatio', 0.5)));
-      const ilDb = isIdeal ? 0 : numParam(ph, 'excessLossDb', 0.2);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'excessLossDb', 0.2));
       const amp = Math.pow(10, -ilDb / 20);
       const j1 = jonesScalar(c(amp * Math.sqrt(split), 0));
       const j2 = jonesScalar(c(0, amp * Math.sqrt(1 - split)));
@@ -537,17 +709,42 @@ export function solveOpticalCircuit(
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J: j1 });
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[2]}`, J: j2 });
       }
+      if (bound) {
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: bound.backing,
+          backingLabel: bound.label,
+          jonesMatrix: j1,
+          equations: ['S_{21} = 10^{-\\text{IL}/20}\\sqrt{\\kappa}'],
+          summaryValues: { Source: bound.label, Loss: `${ilDb.toFixed(2)} dB` },
+        };
+      }
       continue;
     }
 
     if (pType === 'isolator') {
-      const ilDb = isIdeal ? 0 : numParam(ph, 'insertionLossDb', 0.6);
+      const bound = resolveGenericBoundLoss(nodeId);
+      const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.6));
       const isoDb = isIdeal ? 60 : numParam(ph, 'isolationDb', 38);
       const jFwd = jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
       const jRev = jonesScalar(c(Math.pow(10, -isoDb / 20), 0));
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J: jFwd });
         sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J: jRev });
+      }
+      if (bound) {
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: bound.backing,
+          backingLabel: bound.label,
+          jonesMatrix: jFwd,
+          equations: ['S_{21} = 10^{-\\text{IL}/20}'],
+          summaryValues: { Source: bound.label, Loss: `${ilDb.toFixed(2)} dB` },
+        };
       }
       continue;
     }
@@ -822,7 +1019,13 @@ export function solveOpticalCircuit(
         if (!isIdeal) lossCm = ev.lossDbPerCm;
       }
 
-      const ilDb = pType === 'opa-array' ? (isIdeal ? 0 : numParam(ph, 'insertionLossDb', 1.5)) : (lenMm / 10) * lossCm;
+      let ilDb = pType === 'opa-array' ? (isIdeal ? 0 : numParam(ph, 'insertionLossDb', 1.5)) : (lenMm / 10) * lossCm;
+      if (!isIdeal && resolvedCm.model && resolvedCm.model.kind === 'far-field') {
+        const ff = resolvedCm.model as FarFieldCompactModel;
+        if (ff.transmissionLinear !== undefined && Number.isFinite(ff.transmissionLinear)) {
+          ilDb = Math.max(0, -10 * Math.log10(Math.max(1e-6, ff.transmissionLinear)));
+        }
+      }
       const phaseUser =
         (globalOverrides?.phaseShiftRad ?? 0) + numParam(ph, 'phaseShiftRad', 0);
       const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
@@ -849,25 +1052,47 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    // Pass-through: thin-lens, fiber-port, stage-alignment
+    // Pass-through: thin-lens, fiber-port, stage-alignment (honors explicit bound compact models)
     if (
       pType === 'thin-lens' ||
       pType === 'fiber-port' ||
       pType === 'stage-alignment'
     ) {
+      const bound = resolveGenericBoundLoss(nodeId);
       let ilDb = 0;
       if (!isIdeal) {
-        if (pType === 'thin-lens') {
+        if (bound) {
+          ilDb = bound.lossDb;
+        } else if (pType === 'thin-lens') {
           const r = numParam(ph, 'arCoatingReflectivity', 0.0025);
           ilDb = -10 * Math.log10(Math.max(0.5, 1 - 2 * r));
         } else if (pType === 'fiber-port') {
           ilDb = numParam(ph, 'arLossDb', 0.15);
         }
       }
-      const J = jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
+      const J =
+        bound?.s21 && !isIdeal
+          ? jonesScalar(bound.s21)
+          : jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
+      const JRev = bound?.s12 && !isIdeal ? jonesScalar(bound.s12) : J;
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
-        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J });
+        sBlocks.push({ fromKey: `${nodeId}::${ports[1]}`, toKey: `${nodeId}::${ports[0]}`, J: JRev });
+      }
+      if (bound) {
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          backing: bound.backing,
+          backingLabel: bound.label,
+          jonesMatrix: J,
+          equations: ['\\text{IL} = -10\\log_{10}|S_{21}(\\lambda)|^2'],
+          summaryValues: {
+            Source: bound.label,
+            Loss: `${ilDb.toFixed(2)} dB`,
+          },
+        };
       }
     }
   }
@@ -914,12 +1139,16 @@ export function solveOpticalCircuit(
     }
 
     const tStart = evaluateTransitionLoss(
+      conn.id,
+      'start',
       conn.transitionStart,
       physicsMode,
       wavelengthNm,
       globalOverrides
     );
     const tEnd = evaluateTransitionLoss(
+      conn.id,
+      'end',
       conn.transitionEnd,
       physicsMode,
       wavelengthNm,
@@ -1211,11 +1440,14 @@ export function solveOpticalCircuit(
         ? 0
         : Math.max(0, 10 * Math.log10(sourceRefMw / Math.max(refEndPowerMw, POWER_FLOOR_MW)));
 
+    const snap = nodeSnapshots[node.id];
     let outputMechanism = 'Direct';
     if (role === 'sink') {
       outputMechanism = 'Terminated';
     } else if (role === 'source') {
       outputMechanism = outMechs[0] ?? 'Emitted';
+    } else if (snap?.backing === 'external-import' && snap.backingLabel) {
+      outputMechanism = outMechs.length > 0 ? `${snap.backingLabel} + ${outMechs[0]}` : snap.backingLabel;
     } else if (outMechs.length > 0 && insertionLossDb > 0.005) {
       outputMechanism = `IL + ${outMechs[0]}`;
     } else if (outMechs.length > 0) {
@@ -1365,11 +1597,18 @@ export function solveOpticalCircuit(
       const inDbm = mwToDbmSafe(prevPowerMw);
       const outDbm = mwToDbmSafe(nextPowerMw);
       const toMeta = nodeMeta.get(nextConn.toNodeId);
+      const toSnap = nodeSnapshots[nextConn.toNodeId];
+      const stageTag =
+        cInfo && cInfo.transitionTag !== nextConn.medium && cInfo.transitionTag !== 'Direct'
+          ? cInfo.transitionTag
+          : toSnap?.backing === 'external-import' && toSnap.backingLabel
+            ? toSnap.backingLabel
+            : cInfo?.transitionTag ?? nextConn.medium;
       waterfall.push({
         id: nextConn.id,
         label: toMeta?.node.label ?? toMeta?.node.partNumber ?? nextConn.toNodeId,
-        detail: cInfo?.transitionTag ?? nextConn.medium,
-        modelTag: isIdeal ? 'Ideal' : cInfo?.transitionTag ?? nextConn.medium,
+        detail: stageTag,
+        modelTag: isIdeal ? 'Ideal' : stageTag,
         inputDbm: inDbm,
         outputDbm: outDbm,
         lossDb: Math.max(0, inDbm - outDbm),

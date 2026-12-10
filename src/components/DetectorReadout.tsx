@@ -860,9 +860,30 @@ export function DetectorReadout({
           {realWaterfall && realWaterfall.length > 0
             ? realWaterfall.slice(0, 6).map((stage) => {
                 const norm = Math.min(1, Math.max(0.04, (stage.outputDbm + 40) / 55));
+                const rawTag = stage.modelTag ?? '';
+                const lower = rawTag.toLowerCase();
+                let shortTag = 'Analytic';
+                let tagClass = 'is-analytic';
+                if (lower.includes('fdtd')) {
+                  shortTag = 'FDTD';
+                  tagClass = 'is-sim';
+                } else if (lower.includes('fde')) {
+                  shortTag = 'FDE';
+                  tagClass = 'is-sim';
+                } else if (lower.includes('bpm')) {
+                  shortTag = 'BPM';
+                  tagClass = 'is-sim';
+                } else if (lower.includes('lumerical') || lower.includes('tidy3d') || lower.includes('uhna3')) {
+                  shortTag = lower.includes('uhna3') ? 'UHNA3' : lower.includes('tidy3d') ? 'Tidy3D' : 'LUM';
+                  tagClass = 'is-sim';
+                } else if (lower.includes('sim:') || lower.includes('maxwell') || lower.includes('table') || lower.includes('manual')) {
+                  shortTag = lower.includes('manual') ? 'Manual' : 'Sim';
+                  tagClass = 'is-sim';
+                }
                 return (
-                  <div key={stage.id} className="hud-wf-row" title={`${stage.modelTag}: -${stage.lossDb.toFixed(2)} dB`}>
-                    <span className="hud-wf-label">{stage.label}</span>
+                  <div key={stage.id} className="hud-wf-row has-tag" title={`${rawTag}: -${stage.lossDb.toFixed(2)} dB`}>
+                    <span className="hud-wf-label" title={stage.label}>{stage.label}</span>
+                    <span className={`hud-waterfall-tag hud-mono ${tagClass}`}>{shortTag}</span>
                     <div className="hud-wf-track">
                       <div className="hud-wf-bar" style={{ width: `${(norm * 100).toFixed(1)}%` }} />
                     </div>

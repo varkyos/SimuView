@@ -1,14 +1,37 @@
-import { useState } from 'react';
+import { useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import {
+  ChevronDown,
   ChevronRight,
   Compass,
   Cpu,
   Grid,
+  Layers,
   PenTool,
   RotateCcw,
   SlidersHorizontal,
+  Sparkles,
+  Upload,
   Zap,
 } from 'lucide-react';
+import {
+  CHIP_STACK_PRESETS,
+  createDefaultChipMaterialStack,
+  evaluateLayerIndex,
+  getMaterialById,
+  getMaterialLibraryVersion,
+  listAllMaterials,
+  registerImportedMaterialSpecs,
+  subscribeMaterialLibrary,
+  type ChipMaterialStack,
+  type ChipStackPresetId,
+  type CrystalCut,
+  type LayerMaterialAssignment,
+  type OpticalPolarization,
+} from '../physics/materials/materialLibrary';
+import {
+  mdfMaterialsToMaterialSpecs,
+  parseLumericalMdf,
+} from '../physics/materials/lumericalMdfParser';
 import type {
   OpaArchitectureMode,
   OpaEmissionMode,
@@ -139,6 +162,29 @@ export function ParameterRack({
   onResetParams,
 }: ParameterRackProps) {
   const [isOpen, setIsOpen] = useState(true);
+  const [matStackOpen, setMatStackOpen] = useState(false);
+  const [mdfStatus, setMdfStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [mdfLoading, setMdfLoading] = useState(false);
+  const mdfInputRef = useRef<HTMLInputElement | null>(null);
+
+  const matLibVer = useSyncExternalStore(
+    subscribeMaterialLibrary,
+    getMaterialLibraryVersion,
+    getMaterialLibraryVersion,
+  );
+  const allMaterials = useMemo(() => {
+    void matLibVer;
+    return listAllMaterials();
+  }, [matLibVer]);
+  const builtinMaterials = useMemo(
+    () => allMaterials.filter((m) => m.source !== 'lumerical-mdf'),
+    [allMaterials],
+  );
+  const mdfMaterials = useMemo(
+    () => allMaterials.filter((m) => m.source === 'lumerical-mdf'),
+    [allMaterials],
+  );
+
   const { params } = state;
   const { opa } = telemetry;
   const isOpa = hasOpaChip && params.outputMode === 'opa';
@@ -146,6 +192,105 @@ export function ParameterRack({
   const isUpward = params.opaEmissionMode === 'surface-grating';
   const is2D = isTfln || params.opaTopology === '2d';
   const malusPct = (telemetry.polarizerTransmission * 100).toFixed(1);
+
+  const activeStack: ChipMaterialStack =
+    params.chipMaterialStack ?? createDefaultChipMaterialStack('sin-tfln-hybrid');
+
+  const updateStack = (patch: Partial<ChipMaterialStack>) => {
+    onUpdateParams({
+      chipMaterialStack: {
+        ...activeStack,
+        ...patch,
+      },
+    });
+  };
+
+  type StackLayerKey = 'core' | 'eoFilm' | 'box' | 'topCladding' | 'substrate';
+
+  const updateLayer = (key: StackLayerKey, patch: Partial<LayerMaterialAssignment>) => {
+    const prev = activeStack[key];
+    onUpdateParams({
+      chipMaterialStack: {
+        ...activeStack,
+        presetId: 'custom',
+        [key]: { ...prev, ...patch },
+      },
+    });
+  };
+
+  const handleSelectStackPreset = (presetId: ChipStackPresetId) => {
+    if (presetId === 'custom') {
+      updateStack({ presetId: 'custom' });
+      return;
+    }
+    const preset = CHIP_STACK_PRESETS[presetId];
+    if (preset) {
+      onUpdateParams({
+        chipMaterialStack: {
+          ...preset.stack,
+          polarization: activeStack.polarization,
+        },
+      });
+    }
+  };
+
+  const importMdfBuffer = (buf: ArrayBuffer, fileName: string) => {
+    try {
+      const parsed = parseLumericalMdf(buf);
+      const specs = mdfMaterialsToMaterialSpecs(parsed.materials);
+      registerImportedMaterialSpecs(specs);
+      setMdfStatus({
+        ok: true,
+        msg: `Imported ${specs.length} materials from ${fileName}`,
+      });
+    } catch (err) {
+      setMdfStatus({
+        ok: false,
+        msg: err instanceof Error ? err.message : `Failed to parse ${fileName}`,
+      });
+    }
+  };
+
+  const handleMdfFileChange = async (file: File) => {
+    setMdfLoading(true);
+    try {
+      const buf = await file.arrayBuffer();
+      importMdfBuffer(buf, file.name);
+    } finally {
+      setMdfLoading(false);
+    }
+  };
+
+  const handleLoadOctMdf = async () => {
+    setMdfLoading(true);
+    try {
+      const resp = await fetch('/materials/Material_List_October.mdf');
+      if (!resp.ok) {
+        throw new Error(`HTTP ${resp.status} loading Material_List_October.mdf`);
+      }
+      const buf = await resp.arrayBuffer();
+      importMdfBuffer(buf, 'Material_List_October.mdf');
+    } catch (err) {
+      setMdfStatus({
+        ok: false,
+        msg: err instanceof Error ? err.message : 'Failed to load Material_List_October.mdf',
+      });
+    } finally {
+      setMdfLoading(false);
+    }
+  };
+
+  const STACK_LAYERS: Array<{ key: StackLayerKey; label: string }> = [
+    { key: 'core', label: 'Core / WG' },
+    { key: 'eoFilm', label: 'EO Film' },
+    { key: 'box', label: 'BOX / Clad' },
+    { key: 'topCladding', label: 'Top Clad' },
+    { key: 'substrate', label: 'Substrate' },
+  ];
+
+  const showChipWaves = params.showChipWaves ?? true;
+  const showChipFields = params.showChipFields ?? true;
+  const showOpticAxis = params.showOpticAxis ?? true;
 
   const handleOutputMode = (outputMode: OutputMode) => {
     onUpdateParams({ outputMode });
@@ -478,6 +623,247 @@ export function ParameterRack({
 
             <div className="hud-divider" />
 
+            {/* Section 1B: Collapsible Chip Material Stack & Birefringence */}
+            <section className="hud-section">
+              <button
+                type="button"
+                className="rack-mat-section-toggle"
+                onClick={() => setMatStackOpen((o) => !o)}
+                aria-expanded={matStackOpen}
+              >
+                <span className="hud-section-title">
+                  <Layers size={12} strokeWidth={2.2} aria-hidden="true" />
+                  Chip Material Stack &amp; Birefringence
+                </span>
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+                  <span className="hud-topo-badge hud-mono">
+                    {activeStack.polarization === 'dual' ? 'TE+TM' : activeStack.polarization}
+                  </span>
+                  {matStackOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                </span>
+              </button>
+
+              {matStackOpen && (
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 7, marginTop: 6 }}>
+                  {/* Stack Preset */}
+                  <div className="rack-mat-row">
+                    <div className="rack-mat-row-head">
+                      <span>Foundry Preset</span>
+                      {mdfMaterials.length > 0 && (
+                        <span className="rack-mat-biref-pill hud-mono">
+                          +{mdfMaterials.length} .mdf
+                        </span>
+                      )}
+                    </div>
+                    <select
+                      className="rack-mat-select"
+                      aria-label="Chip material stack preset"
+                      value={activeStack.presetId}
+                      onChange={(e) =>
+                        handleSelectStackPreset(e.target.value as ChipStackPresetId)
+                      }
+                    >
+                      {(
+                        Object.entries(CHIP_STACK_PRESETS) as Array<
+                          [Exclude<ChipStackPresetId, 'custom'>, { label: string }]
+                        >
+                      ).map(([id, p]) => (
+                        <option key={id} value={id}>
+                          {p.label}
+                        </option>
+                      ))}
+                      <option value="custom">Custom Stack</option>
+                    </select>
+                  </div>
+
+                  {/* Lumerical .mdf Import Bar */}
+                  <div className="rack-mdf-bar">
+                    <button
+                      type="button"
+                      className="rack-mdf-btn"
+                      disabled={mdfLoading}
+                      onClick={() => mdfInputRef.current?.click()}
+                      title="Import a Lumerical binary .mdf material database"
+                    >
+                      <Upload size={11} />
+                      <span>Import .mdf</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="rack-mdf-btn is-accent"
+                      disabled={mdfLoading}
+                      onClick={() => void handleLoadOctMdf()}
+                      title="Load bundled Lumerical Material_List_October.mdf (83 materials)"
+                    >
+                      <Sparkles size={11} />
+                      <span>{mdfLoading ? 'Loading…' : 'Load Oct .mdf (83)'}</span>
+                    </button>
+                    <input
+                      ref={mdfInputRef}
+                      type="file"
+                      accept=".mdf"
+                      style={{ display: 'none' }}
+                      onChange={(e) => {
+                        const f = e.target.files?.[0];
+                        if (f) void handleMdfFileChange(f);
+                        e.target.value = '';
+                      }}
+                    />
+                  </div>
+                  {mdfStatus && (
+                    <div className={`rack-mdf-status hud-mono${mdfStatus.ok ? ' is-ok' : ' is-err'}`}>
+                      {mdfStatus.msg}
+                    </div>
+                  )}
+
+                  {/* Input Polarization Toggle */}
+                  <div className="hud-medium-toggle" role="group" aria-label="Input polarization">
+                    {(
+                      [
+                        ['TE', 'TE'],
+                        ['TM', 'TM'],
+                        ['dual', 'TE+TM Dual'],
+                      ] as Array<[OpticalPolarization, string]>
+                    ).map(([pol, lbl]) => (
+                      <button
+                        key={pol}
+                        type="button"
+                        className={`hud-seg-btn${
+                          activeStack.polarization === pol
+                            ? pol === 'TM'
+                              ? ' is-active is-cyan'
+                              : ' is-active'
+                            : ''
+                        }`}
+                        onClick={() => updateStack({ polarization: pol })}
+                        aria-pressed={activeStack.polarization === pol}
+                      >
+                        {lbl}
+                      </button>
+                    ))}
+                  </div>
+
+                  {/* Per-Layer Material Selectors */}
+                  {STACK_LAYERS.map(({ key, label }) => {
+                    const layer = activeStack[key];
+                    const matSpec = getMaterialById(layer.materialId);
+                    const evalIdx = evaluateLayerIndex(layer, params.wavelengthNm);
+                    const isCustom = layer.materialId === 'custom';
+                    const isAniso =
+                      !isCustom &&
+                      (evalIdx.isBirefringent ||
+                        matSpec?.anisotropy === 'uniaxial' ||
+                        matSpec?.anisotropy === 'biaxial');
+                    const activeCut: CrystalCut = layer.crystalCut ?? 'x-cut';
+                    const customN = layer.customN ?? { nx: 2.0, ny: 2.0, nz: 2.0 };
+
+                    return (
+                      <div key={key} className="rack-mat-row">
+                        <div className="rack-mat-row-head">
+                          <span>{label}</span>
+                          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                            {evalIdx.isBirefringent && (
+                              <span className="rack-mat-biref-pill">Biref</span>
+                            )}
+                            <span className="hud-mono" style={{ color: '#cbd5e1', fontSize: 10 }}>
+                              {evalIdx.isBirefringent &&
+                              evalIdx.no !== undefined &&
+                              evalIdx.ne !== undefined
+                                ? `nₒ ${evalIdx.no.toFixed(3)} / nₑ ${evalIdx.ne.toFixed(3)}`
+                                : evalIdx.isBirefringent
+                                  ? `${evalIdx.nx.toFixed(2)}/${evalIdx.ny.toFixed(2)}/${evalIdx.nz.toFixed(2)}`
+                                  : `n = ${evalIdx.nz.toFixed(3)}`}
+                            </span>
+                          </span>
+                        </div>
+                        <select
+                          className="rack-mat-select"
+                          aria-label={`${label} material`}
+                          value={layer.materialId}
+                          onChange={(e) => {
+                            const nextId = e.target.value;
+                            const nextSpec = getMaterialById(nextId);
+                            updateLayer(key, {
+                              materialId: nextId,
+                              ...(nextId === 'custom' && !layer.customN
+                                ? { customN: { nx: evalIdx.nx, ny: evalIdx.ny, nz: evalIdx.nz } }
+                                : {}),
+                              ...(nextSpec &&
+                              (nextSpec.anisotropy === 'uniaxial' ||
+                                nextSpec.anisotropy === 'biaxial') &&
+                              !layer.crystalCut
+                                ? { crystalCut: 'x-cut' }
+                                : {}),
+                            });
+                          }}
+                        >
+                          <optgroup label="Built-in Foundry">
+                            {builtinMaterials.map((m) => (
+                              <option key={m.id} value={m.id}>
+                                {m.name}
+                              </option>
+                            ))}
+                          </optgroup>
+                          {mdfMaterials.length > 0 && (
+                            <optgroup label={`Imported Lumerical .mdf (${mdfMaterials.length})`}>
+                              {mdfMaterials.map((m) => (
+                                <option key={m.id} value={m.id}>
+                                  {m.name}
+                                </option>
+                              ))}
+                            </optgroup>
+                          )}
+                        </select>
+
+                        {isAniso && (
+                          <div className="rack-cut-pills" role="group" aria-label={`${label} crystal cut`}>
+                            {(['x-cut', 'y-cut', 'z-cut'] as CrystalCut[]).map((cut) => (
+                              <button
+                                key={cut}
+                                type="button"
+                                className={`rack-cut-btn${activeCut === cut ? ' is-active' : ''}`}
+                                onClick={() => updateLayer(key, { crystalCut: cut })}
+                                aria-pressed={activeCut === cut}
+                              >
+                                {cut.toUpperCase()}
+                              </button>
+                            ))}
+                          </div>
+                        )}
+
+                        {isCustom && (
+                          <div className="rack-custom-n-grid">
+                            {(['nx', 'ny', 'nz'] as const).map((axis) => (
+                              <label key={axis} className="rack-custom-n-cell">
+                                <span className="hud-mono">{axis}</span>
+                                <input
+                                  type="number"
+                                  min={1.0}
+                                  max={5.0}
+                                  step={0.01}
+                                  value={Number(customN[axis].toFixed(3))}
+                                  onChange={(e) => {
+                                    const v = parseFloat(e.target.value);
+                                    if (Number.isFinite(v) && v >= 1.0 && v <= 6.0) {
+                                      updateLayer(key, {
+                                        customN: { ...customN, [axis]: v },
+                                      });
+                                    }
+                                  }}
+                                />
+                              </label>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </section>
+
+            <div className="hud-divider" />
+
             {/* Section 2: Phase Steering & Scan */}
             <section className="hud-section">
               <div className="hud-section-head">
@@ -672,6 +1058,35 @@ export function ParameterRack({
                 : undefined
             }
           />
+          <div className="rack-overlay-toggles" role="group" aria-label="On-chip wave and field overlays">
+            <button
+              type="button"
+              className={`rack-overlay-chip${showChipWaves ? ' is-active' : ''}`}
+              onClick={() => onUpdateParams({ showChipWaves: !showChipWaves })}
+              aria-pressed={showChipWaves}
+              title="Toggle animated guided traveling waves along 3D chip waveguides"
+            >
+              Chip Waves
+            </button>
+            <button
+              type="button"
+              className={`rack-overlay-chip${showChipFields ? ' is-active' : ''}`}
+              onClick={() => onUpdateParams({ showChipFields: !showChipFields })}
+              aria-pressed={showChipFields}
+              title="Toggle live BPM MMI & FDTD/FDE field DataTexture overlays on 3D chip"
+            >
+              BPM / FDTD Fields
+            </button>
+            <button
+              type="button"
+              className={`rack-overlay-chip${showOpticAxis ? ' is-active' : ''}`}
+              onClick={() => onUpdateParams({ showOpticAxis: !showOpticAxis })}
+              aria-pressed={showOpticAxis}
+              title="Toggle birefringent crystal optic-axis (c-axis) indicator on 3D die"
+            >
+              Optic Axis
+            </button>
+          </div>
         </section>
       </div>
     </aside>

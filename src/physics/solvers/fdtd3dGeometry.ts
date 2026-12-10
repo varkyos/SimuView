@@ -21,6 +21,11 @@ import {
   type DispersiveMetalKind,
 } from './dispersiveMaterials';
 import {
+  evaluateLayerIndex,
+  evaluateLayerScalarForPolarization,
+  type ChipMaterialStack,
+} from '../materials/materialLibrary';
+import {
   createDefaultFdeConfig,
   sellmeierMaterials,
   solveFdeCrossSection,
@@ -186,6 +191,10 @@ export interface Fdtd3dBuiltGeometry {
   };
   ca: Float32Array;
   cb: Float32Array;
+  /** Packed per-voxel anisotropic E-field update tensor [1/epsX, 1/epsY, 1/epsZ, ca], length 4*nx*ny*nz */
+  matE: Float32Array;
+  /** Source polarization: 0 = Ez (TE), 1 = Ey (TM) */
+  sourcePol: 0 | 1;
   da: Float32Array;
   db: Float32Array;
   nMap: Float32Array;
@@ -462,16 +471,30 @@ function sampleMetalId3D(
 export function buildFdtd3dGeometry(
   config: FdtdLabConfig,
   grid: Fdtd3dGridSpec,
+  materialStack?: ChipMaterialStack,
 ): Fdtd3dBuiltGeometry {
   const { nx, ny, nz, dxUm, dyUm, dzUm, pmlCells } = grid;
   const totalCells = nx * ny * nz;
   const courant = compute3dCourantStep(dxUm, dyUm, dzUm);
 
   const sell = sellmeierMaterials(config.wavelengthNm);
-  const mats = { ...sell, nAir: 1.0 };
+  const pol = materialStack?.polarization ?? 'TE';
+  const sourcePol: 0 | 1 = pol === 'TM' ? 1 : 0;
+  const coreTensor = materialStack ? evaluateLayerIndex(materialStack.core, config.wavelengthNm) : null;
+  const eoTensor = materialStack ? evaluateLayerIndex(materialStack.eoFilm, config.wavelengthNm) : null;
+  const mats = materialStack
+    ? {
+        nSi3N4: evaluateLayerScalarForPolarization(materialStack.core, config.wavelengthNm, pol),
+        nSiO2: evaluateLayerScalarForPolarization(materialStack.box, config.wavelengthNm, pol),
+        nSi: evaluateLayerScalarForPolarization(materialStack.substrate, config.wavelengthNm, pol),
+        nTflnE: evaluateLayerScalarForPolarization(materialStack.eoFilm, config.wavelengthNm, pol),
+        nAir: 1.0,
+      }
+    : { ...sell, nAir: 1.0 };
 
   const ca = new Float32Array(totalCells);
   const cb = new Float32Array(totalCells);
+  const matE = new Float32Array(totalCells * 4);
   const da = new Float32Array(totalCells);
   const db = new Float32Array(totalCells);
   const nMap = new Float32Array(totalCells);
@@ -598,12 +621,17 @@ export function buildFdtd3dGeometry(
         }
 
         const inInterior = inInteriorYZ && x >= pml && x < nx - pml;
+        const mOff = idx * 4;
         if (matId !== MAT_ID_DIELECTRIC && fillFrac > 0 && inInterior) {
           const metalParams = matId === MAT_ID_AU ? DISPERSIVE_METALS.au : DISPERSIVE_METALS.tin;
           const ade = computeAdeCoefficients(metalParams, courant.dtSec, fillFrac, hostEps);
           nMap[idx] = Math.sqrt(Math.max(1.0, ade.epsInf));
           ca[idx] = ade.ca;
           cb[idx] = ade.cb;
+          matE[mOff + 0] = ade.cb;
+          matE[mOff + 1] = ade.cb;
+          matE[mOff + 2] = ade.cb;
+          matE[mOff + 3] = ade.ca;
           metalMap[idx] = matId;
           metalIdxList.push(idx);
           metalIdList.push(matId);
@@ -613,6 +641,22 @@ export function buildFdtd3dGeometry(
           nMap[idx] = nEffCell;
           ca[idx] = 1.0;
           cb[idx] = 1.0 / epsR; // normalized update: Sx/Sy/Sz are multiplied inside WGSL
+          let epsX = epsR;
+          let epsY = epsR;
+          let epsZ = epsR;
+          if (eoTensor && eoTensor.isBirefringent && Math.abs(nEffCell - mats.nTflnE) < 0.035) {
+            epsX = eoTensor.nx * eoTensor.nx;
+            epsY = eoTensor.ny * eoTensor.ny;
+            epsZ = eoTensor.nz * eoTensor.nz;
+          } else if (coreTensor && coreTensor.isBirefringent && Math.abs(nEffCell - mats.nSi3N4) < 0.035) {
+            epsX = coreTensor.nx * coreTensor.nx;
+            epsY = coreTensor.ny * coreTensor.ny;
+            epsZ = coreTensor.nz * coreTensor.nz;
+          }
+          matE[mOff + 0] = 1.0 / Math.max(1.0, epsX);
+          matE[mOff + 1] = 1.0 / Math.max(1.0, epsY);
+          matE[mOff + 2] = 1.0 / Math.max(1.0, epsZ);
+          matE[mOff + 3] = 1.0;
         }
         da[idx] = 1.0;
         db[idx] = 1.0;
@@ -688,6 +732,7 @@ export function buildFdtd3dGeometry(
         config.structure === 'vertical-interlayer-coupler'
           ? 0.5
           : Math.min(1.6, Math.max(0.45, config.emitterWidthUm)),
+      materialStack,
     };
     const fdeSol = solveFdeCrossSection(fdeCfg);
     const te0 = fdeSol.modes[0];
@@ -739,6 +784,8 @@ export function buildFdtd3dGeometry(
     materials: mats,
     ca,
     cb,
+    matE,
+    sourcePol,
     da,
     db,
     nMap,

@@ -286,8 +286,9 @@ fn cpmlHZ(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// PASS 2: 3D Yee Leapfrog Electric Field Update (Ex, Ey, Ez)
-// Storage buffers: Ex, Ey, Ez, Hx, Hy, Hz, Ca, Cb (8 total)
+// PASS 2: 3D Yee Leapfrog Electric Field Update (Ex, Ey, Ez) with Diagonal Anisotropy
+// Storage buffers: Ex, Ey, Ez, Hx, Hy, Hz, MatE (7 total <= 8 baseline limit)
+// MatE[i] = vec4(1/eps_xx, 1/eps_yy, 1/eps_zz, ca)
 // ============================================================================
 @group(0) @binding(0) var<uniform> simE: SimParams;
 @group(0) @binding(1) var<uniform> kappaE: CpmlAxisProfiles;
@@ -297,8 +298,7 @@ fn cpmlHZ(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(5) var<storage, read> Hx_e: array<f32>;
 @group(0) @binding(6) var<storage, read> Hy_e: array<f32>;
 @group(0) @binding(7) var<storage, read> Hz_e: array<f32>;
-@group(1) @binding(0) var<storage, read> Ca_e: array<f32>;
-@group(1) @binding(1) var<storage, read> Cb_e: array<f32>;
+@group(1) @binding(0) var<storage, read> MatE: array<vec4<f32>>;
 
 @compute @workgroup_size(8, 8, 4)
 fn updateE(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -318,8 +318,8 @@ fn updateE(@builtin(global_invocation_id) gid: vec3<u32>) {
   let iYm = i - nx;
   let iZm = i - nx * ny;
 
-  let ca = Ca_e[i];
-  let cb = Cb_e[i];
+  let m = MatE[i];
+  let ca = m.w;
 
   var vKx = kappaE.invKappaEx[x >> 2u];
   var vKy = kappaE.invKappaEy[y >> 2u];
@@ -330,15 +330,15 @@ fn updateE(@builtin(global_invocation_id) gid: vec3<u32>) {
 
   let dHzDy = (Hz_e[i] - Hz_e[iYm]) * simE.sy * iky;
   let dHyDz = (Hy_e[i] - Hy_e[iZm]) * simE.sz * ikz;
-  Ex_e[i] = ca * Ex_e[i] + cb * (dHzDy - dHyDz);
+  Ex_e[i] = ca * Ex_e[i] + m.x * (dHzDy - dHyDz);
 
   let dHxDz = (Hx_e[i] - Hx_e[iZm]) * simE.sz * ikz;
   let dHzDx = (Hz_e[i] - Hz_e[iXm]) * simE.sx * ikx;
-  Ey_e[i] = ca * Ey_e[i] + cb * (dHxDz - dHzDx);
+  Ey_e[i] = ca * Ey_e[i] + m.y * (dHxDz - dHzDx);
 
   let dHyDx = (Hy_e[i] - Hy_e[iXm]) * simE.sx * ikx;
   let dHxDy = (Hx_e[i] - Hx_e[iYm]) * simE.sy * iky;
-  Ez_e[i] = ca * Ez_e[i] + cb * (dHyDx - dHxDy);
+  Ez_e[i] = ca * Ez_e[i] + m.z * (dHyDx - dHxDy);
 }
 
 // ============================================================================

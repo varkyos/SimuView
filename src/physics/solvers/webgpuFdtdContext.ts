@@ -247,8 +247,8 @@ export function estimateFdtd3dMemory(
   // 2D slice GPU output + staging readback + 2D modal source + DFT readback staging + energy guard
   const sliceBytes = maxPlaneCells * BYTES_PER_F32;
   const source2dBytes = ny * nz * BYTES_PER_F32;
-  const energyGuardBytes = 256 * BYTES_PER_F32 * 2;
-  const sliceAndStagingBytes = sliceBytes * 2 + source2dBytes + dftBuffersBytes * 0.5 + energyGuardBytes + 4096;
+  const energyGuardBytes = 256 * BYTES_PER_F32 * 3;
+  const sliceAndStagingBytes = sliceBytes * 3 + source2dBytes + dftBuffersBytes * 0.5 + energyGuardBytes + 4800;
 
   const totalVramBytes = Math.ceil(
     fieldBuffersBytes +
@@ -626,4 +626,153 @@ export async function requestWebGpuFdtdContext(): Promise<WebGpuFdtdContextInfo>
     const msg = err instanceof Error ? err.message : String(err);
     return makeFallback(`WebGPU initialization failed: ${msg}`);
   }
+}
+
+// ── Double-Buffered Async Staging Ring ───────────────────────────────────────
+
+export interface DoubleBufferedStagingSlot {
+  readonly index: 0 | 1;
+  readonly buffer: FdtdGpuBufferLike;
+  inFlight: boolean;
+  pendingPromise: Promise<void> | null;
+}
+
+/**
+ * Ping-pong double-buffered staging ring for non-blocking GPU -> CPU readbacks.
+ * While one staging buffer is mapped asynchronously via `mapAsync()`, the GPU
+ * can copy the next frame into the alternate idle slot without stalling.
+ */
+export class DoubleBufferedStagingRing {
+  private readonly slots: [DoubleBufferedStagingSlot, DoubleBufferedStagingSlot];
+  private cursor: 0 | 1 = 0;
+
+  constructor(buffers: [FdtdGpuBufferLike, FdtdGpuBufferLike]) {
+    this.slots = [
+      { index: 0, buffer: buffers[0], inFlight: false, pendingPromise: null },
+      { index: 1, buffer: buffers[1], inFlight: false, pendingPromise: null },
+    ];
+  }
+
+  /**
+   * Returns an idle staging slot (preferring the ping-pong cursor), or `null`
+   * if both slots are currently in-flight so the caller can skip without stalling.
+   */
+  public acquireIdleSlot(): DoubleBufferedStagingSlot | null {
+    const first = this.slots[this.cursor];
+    if (!first.inFlight) {
+      this.cursor = this.cursor === 0 ? 1 : 0;
+      return first;
+    }
+    const second = this.slots[this.cursor === 0 ? 1 : 0];
+    if (!second.inFlight) {
+      this.cursor = first.index;
+      return second;
+    }
+    return null;
+  }
+
+  /**
+   * Returns an idle staging slot immediately, or awaits the earliest pending
+   * readback if both slots are currently in-flight. Used for explicit paused/final reads.
+   */
+  public async acquireSlotOrWait(): Promise<DoubleBufferedStagingSlot | null> {
+    const idle = this.acquireIdleSlot();
+    if (idle) return idle;
+    const pending = this.slots
+      .map((s) => s.pendingPromise)
+      .filter((p): p is Promise<void> => p !== null);
+    if (pending.length > 0) {
+      await Promise.race(pending);
+    }
+    return this.acquireIdleSlot();
+  }
+
+  /**
+   * Marks a slot as in-flight until `promise` settles, then clears `inFlight`.
+   */
+  public markInFlight(slot: DoubleBufferedStagingSlot, promise: Promise<void>): void {
+    slot.inFlight = true;
+    const tracked = promise
+      .catch(() => {
+        // Swallow abort/dispose errors cleanly
+      })
+      .finally(() => {
+        slot.inFlight = false;
+        if (slot.pendingPromise === tracked) {
+          slot.pendingPromise = null;
+        }
+      });
+    slot.pendingPromise = tracked;
+  }
+}
+
+// ── Non-V-Sync Async Macrotask Scheduler ─────────────────────────────────────
+
+export interface AsyncMacrotaskScheduler {
+  schedule(cb: () => void): void;
+  dispose(): void;
+}
+
+/**
+ * Schedules solver batches as zero-delay macrotasks using `MessageChannel`
+ * (falling back to `setTimeout(..., 0)`), bypassing 60 Hz `requestAnimationFrame`
+ * V-Sync throttling while still yielding to browser input/paint events.
+ */
+export function createAsyncMacrotaskScheduler(): AsyncMacrotaskScheduler {
+  let disposed = false;
+  let pendingCb: (() => void) | null = null;
+  let timerId: ReturnType<typeof setTimeout> | null = null;
+
+  if (typeof MessageChannel !== 'undefined') {
+    const channel = new MessageChannel();
+    channel.port1.onmessage = () => {
+      if (disposed) return;
+      const cb = pendingCb;
+      pendingCb = null;
+      if (cb) cb();
+    };
+    return {
+      schedule(cb: () => void) {
+        if (disposed) return;
+        pendingCb = cb;
+        channel.port2.postMessage(null);
+      },
+      dispose() {
+        if (disposed) return;
+        disposed = true;
+        pendingCb = null;
+        channel.port1.onmessage = null;
+        try {
+          channel.port1.close();
+          channel.port2.close();
+        } catch {
+          // Ignore
+        }
+      },
+    };
+  }
+
+  return {
+    schedule(cb: () => void) {
+      if (disposed) return;
+      pendingCb = cb;
+      if (timerId !== null) clearTimeout(timerId);
+      timerId = setTimeout(() => {
+        timerId = null;
+        if (disposed) return;
+        const next = pendingCb;
+        pendingCb = null;
+        if (next) next();
+      }, 0);
+    },
+    dispose() {
+      if (disposed) return;
+      disposed = true;
+      pendingCb = null;
+      if (timerId !== null) {
+        clearTimeout(timerId);
+        timerId = null;
+      }
+    },
+  };
 }

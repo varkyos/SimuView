@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import {
   autoDownscaleToSafeVram,
   autoFitGridToGpu,
+  createAsyncMacrotaskScheduler,
   DEFAULT_FDTD_GPU_LIMITS,
+  DoubleBufferedStagingRing,
   estimateFdtd3dMemory,
   FdtdGpuBufferPool,
   type FdtdGpuBufferLike,
@@ -417,4 +419,75 @@ test('3D voxelizer builds sparse TiN/Au ADE structures and VRAM estimator scales
   assert.ok(bbMetalEst.adeMetalBuffersBytes > 0);
   assert.ok(bbMetalEst.dftBuffersBytes > cwEst.dftBuffersBytes * 15);
   assert.ok(bbMetalEst.totalVramBytes > cwEst.totalVramBytes);
+});
+
+test('DoubleBufferedStagingRing ping-pongs without stalling and skips when both slots are in-flight', async () => {
+  const mkBuf = (size: number): FdtdGpuBufferLike => ({
+    size,
+    usage: 0x09,
+    mapAsync: async () => {},
+    getMappedRange: () => new ArrayBuffer(size),
+    unmap: () => {},
+    destroy: () => {},
+  });
+
+  const ring = new DoubleBufferedStagingRing([mkBuf(256), mkBuf(256)]);
+
+  const slot0 = ring.acquireIdleSlot();
+  assert.ok(slot0);
+  assert.equal(slot0.index, 0);
+
+  let resolveSlot0!: () => void;
+  ring.markInFlight(
+    slot0,
+    new Promise<void>((res) => {
+      resolveSlot0 = res;
+    }),
+  );
+
+  // Slot 0 is in-flight; acquiring again immediately returns slot 1 without blocking
+  const slot1 = ring.acquireIdleSlot();
+  assert.ok(slot1);
+  assert.equal(slot1.index, 1);
+
+  let resolveSlot1!: () => void;
+  ring.markInFlight(
+    slot1,
+    new Promise<void>((res) => {
+      resolveSlot1 = res;
+    }),
+  );
+
+  // Both slots in-flight -> acquireIdleSlot returns null (no GPU stall)
+  assert.equal(ring.acquireIdleSlot(), null);
+
+  // Resolve slot 0 -> slot 0 becomes available again
+  resolveSlot0();
+  await new Promise((r) => setTimeout(r, 0));
+  const reused0 = ring.acquireIdleSlot();
+  assert.ok(reused0);
+  assert.equal(reused0.index, 0);
+
+  resolveSlot1();
+  await new Promise((r) => setTimeout(r, 0));
+});
+
+test('createAsyncMacrotaskScheduler executes consecutive ticks without requestAnimationFrame and disposes cleanly', async () => {
+  const scheduler = createAsyncMacrotaskScheduler();
+  let ticks = 0;
+
+  await new Promise<void>((resolve) => {
+    const step = () => {
+      ticks += 1;
+      if (ticks >= 4) {
+        scheduler.dispose();
+        resolve();
+        return;
+      }
+      scheduler.schedule(step);
+    };
+    scheduler.schedule(step);
+  });
+
+  assert.equal(ticks, 4);
 });

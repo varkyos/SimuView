@@ -1,5 +1,28 @@
 import * as THREE from 'three';
+import { MeshStandardNodeMaterial } from 'three/webgpu';
+import {
+  abs,
+  attribute,
+  float,
+  pow,
+  select,
+  sin,
+  uniform,
+  vec3,
+} from 'three/tsl';
 import { mergeGeometries } from 'three/examples/jsm/utils/BufferGeometryUtils.js';
+import {
+  evaluateLayerIndex,
+  getMaterialById,
+  type ChipMaterialStack,
+  type CrystalCut,
+} from '../../physics/materials/materialLibrary';
+import {
+  getFieldOverlay,
+  getFieldOverlayVersion,
+  subscribeFieldOverlays,
+  type FieldOverlay2D,
+} from '../../physics/cosim/fieldOverlayStore';
 import type { OpticalParams, OpticalTelemetry } from '../../types/optics';
 import { LIGHT_SEGMENTS, OPTICAL_AXIS_Y, POSITIONS } from '../layout';
 import { getHardwareMaterials } from '../materials';
@@ -10,6 +33,7 @@ import { createOverheadOpaScreenRig } from './opaScreen';
 export interface ChipRig {
   group: THREE.Group;
   update: (params: OpticalParams, telemetry: OpticalTelemetry, dt?: number) => boolean;
+  updateAnimation?: (timeSec: number) => void;
   dispose?: () => void;
 }
 
@@ -422,24 +446,42 @@ export function createTranslationStageAndClamp(): THREE.Group {
 // Procedural 2D Planar Photonic Waveguide Geometry Builders (Extruded Ribbons)
 // ---------------------------------------------------------------------------
 
+function polylineLength2D(points: [number, number][]): number {
+  let len = 0;
+  for (let i = 1; i < points.length; i++) {
+    len += Math.hypot(points[i][0] - points[i - 1][0], points[i][1] - points[i - 1][1]);
+  }
+  return len;
+}
+
 /**
  * Extrudes a clean, watertight 3D rectangular-profile waveguide strip along a 3D (x, y, z) polyline
  * (where y is the bottom elevation of the waveguide ridge at each point).
+ * Emits `aArcPos`, `aChannelIdx`, and `aPartFlag` vertex attributes for the TSL guided-wave shader.
  * Returns a non-indexed BufferGeometry with crisp CAD normals ready for mergeGeometries().
  */
 function buildWaveguideRibbon3D(
   points: [number, number, number][],
   width: number,
   height: number,
+  arcStart = 0,
+  channelIdx = -1,
+  partFlag = 0,
 ): THREE.BufferGeometry {
   const n = points.length;
   const halfW = width * 0.5;
 
   const leftPts: [number, number, number][] = [];
   const rightPts: [number, number, number][] = [];
+  const cumArc: number[] = new Array<number>(n);
+  cumArc[0] = arcStart;
 
   for (let i = 0; i < n; i++) {
     const [x, y, z] = points[i];
+    if (i > 0) {
+      const [px, py, pz] = points[i - 1];
+      cumArc[i] = cumArc[i - 1] + Math.hypot(x - px, y - py, z - pz);
+    }
     let dx = 0;
     let dz = 0;
     if (i === 0) {
@@ -466,13 +508,19 @@ function buildWaveguideRibbon3D(
   }
 
   const verts: number[] = [];
+  const arcPos: number[] = [];
   const pushQuad = (
     a: [number, number, number],
     b: [number, number, number],
     c: [number, number, number],
     d: [number, number, number],
+    arcA: number,
+    arcB: number,
+    arcC: number,
+    arcD: number,
   ) => {
     verts.push(...a, ...b, ...c, ...a, ...c, ...d);
+    arcPos.push(arcA, arcB, arcC, arcA, arcC, arcD);
   };
 
   for (let i = 0; i < n - 1; i++) {
@@ -482,28 +530,59 @@ function buildWaveguideRibbon3D(
     const [rx1, , rz1] = rightPts[i + 1];
     const ty0 = y0 + height;
     const ty1 = y1 + height;
+    const s0 = cumArc[i];
+    const s1 = cumArc[i + 1];
 
     // Top face (+Y)
-    pushQuad([lx0, ty0, lz0], [lx1, ty1, lz1], [rx1, ty1, rz1], [rx0, ty0, rz0]);
+    pushQuad([lx0, ty0, lz0], [lx1, ty1, lz1], [rx1, ty1, rz1], [rx0, ty0, rz0], s0, s1, s1, s0);
     // Bottom face (-Y)
-    pushQuad([rx0, y0, rz0], [rx1, y1, rz1], [lx1, y1, lz1], [lx0, y0, lz0]);
+    pushQuad([rx0, y0, rz0], [rx1, y1, rz1], [lx1, y1, lz1], [lx0, y0, lz0], s0, s1, s1, s0);
     // Left wall
-    pushQuad([lx0, y0, lz0], [lx1, y1, lz1], [lx1, ty1, lz1], [lx0, ty0, lz0]);
+    pushQuad([lx0, y0, lz0], [lx1, y1, lz1], [lx1, ty1, lz1], [lx0, ty0, lz0], s0, s1, s1, s0);
     // Right wall
-    pushQuad([rx1, y1, rz1], [rx0, y0, rz0], [rx0, ty0, rz0], [rx1, ty1, rz1]);
+    pushQuad([rx1, y1, rz1], [rx0, y0, rz0], [rx0, ty0, rz0], [rx1, ty1, rz1], s1, s0, s0, s1);
   }
 
   // Start & end caps
   const [slx, sy, slz] = leftPts[0];
   const [srx, , srz] = rightPts[0];
-  pushQuad([srx, sy, srz], [slx, sy, slz], [slx, sy + height, slz], [srx, sy + height, srz]);
+  const sStart = cumArc[0];
+  pushQuad(
+    [srx, sy, srz],
+    [slx, sy, slz],
+    [slx, sy + height, slz],
+    [srx, sy + height, srz],
+    sStart,
+    sStart,
+    sStart,
+    sStart,
+  );
 
   const [elx, ey, elz] = leftPts[n - 1];
   const [erx, , erz] = rightPts[n - 1];
-  pushQuad([elx, ey, elz], [erx, ey, erz], [erx, ey + height, erz], [elx, ey + height, elz]);
+  const sEnd = cumArc[n - 1];
+  pushQuad(
+    [elx, ey, elz],
+    [erx, ey, erz],
+    [erx, ey + height, erz],
+    [elx, ey + height, elz],
+    sEnd,
+    sEnd,
+    sEnd,
+    sEnd,
+  );
+
+  const vertCount = arcPos.length;
+  const chanArr = new Float32Array(vertCount);
+  chanArr.fill(channelIdx);
+  const partArr = new Float32Array(vertCount);
+  partArr.fill(partFlag);
 
   const geo = new THREE.BufferGeometry();
   geo.setAttribute('position', new THREE.Float32BufferAttribute(verts, 3));
+  geo.setAttribute('aArcPos', new THREE.Float32BufferAttribute(arcPos, 1));
+  geo.setAttribute('aChannelIdx', new THREE.BufferAttribute(chanArr, 1));
+  geo.setAttribute('aPartFlag', new THREE.BufferAttribute(partArr, 1));
   geo.computeVertexNormals();
   return geo;
 }
@@ -516,11 +595,17 @@ function buildWaveguideRibbon(
   width: number,
   height: number,
   baseY: number,
+  arcStart = 0,
+  channelIdx = -1,
+  partFlag = 0,
 ): THREE.BufferGeometry {
   return buildWaveguideRibbon3D(
     points.map(([x, z]) => [x, baseY, z]),
     width,
     height,
+    arcStart,
+    channelIdx,
+    partFlag,
   );
 }
 
@@ -601,13 +686,215 @@ function createBoxRibbonPart(
   cx: number,
   baseY: number,
   cz: number,
+  arcStart = 0,
+  channelIdx = -1,
+  partFlag = 0,
 ): THREE.BufferGeometry {
   const box = new THREE.BoxGeometry(lenX, heightY, widthZ);
   box.translate(cx, baseY + heightY * 0.5, cz);
   const nonIdx = box.toNonIndexed();
   box.dispose();
   nonIdx.deleteAttribute('uv');
+
+  const posAttr = nonIdx.getAttribute('position');
+  const vertCount = posAttr.count;
+  const xMin = cx - lenX * 0.5;
+  const arcArr = new Float32Array(vertCount);
+  const chanArr = new Float32Array(vertCount);
+  const partArr = new Float32Array(vertCount);
+  for (let i = 0; i < vertCount; i++) {
+    arcArr[i] = arcStart + (posAttr.getX(i) - xMin);
+    chanArr[i] = channelIdx;
+    partArr[i] = partFlag;
+  }
+  nonIdx.setAttribute('aArcPos', new THREE.BufferAttribute(arcArr, 1));
+  nonIdx.setAttribute('aChannelIdx', new THREE.BufferAttribute(chanArr, 1));
+  nonIdx.setAttribute('aPartFlag', new THREE.BufferAttribute(partArr, 1));
   return nonIdx;
+}
+
+// ---------------------------------------------------------------------------
+// TSL Guided-Wave & Birefringent Phase-Front Material (WebGPU + WebGL2 Safe)
+// ---------------------------------------------------------------------------
+
+interface WaveguideWaveMaterialHandle {
+  material: MeshStandardNodeMaterial;
+  uniforms: {
+    uTime: { value: number };
+    uNEffTE: { value: number };
+    uNEffTM: { value: number };
+    uPolarizationMode: { value: number };
+    uPhaseStep: { value: number };
+    uWaveOpacity: { value: number };
+    uBaseEmissive: { value: THREE.Color };
+  };
+}
+
+function createWaveguideWaveMaterial(): WaveguideWaveMaterialHandle {
+  const uTime = uniform(0);
+  const uNEffTE = uniform(1.75);
+  const uNEffTM = uniform(1.65);
+  const uPolarizationMode = uniform(0);
+  const uPhaseStep = uniform(0);
+  const uWaveOpacity = uniform(0.85);
+  const uBaseEmissive = uniform(new THREE.Color(0x6a35a6));
+
+  const aArcPos = attribute('aArcPos', 'float');
+  const aChannelIdx = attribute('aChannelIdx', 'float');
+  const aPartFlag = attribute('aPartFlag', 'float');
+
+  // Optical wavenumber scaling: higher n_eff visibly compresses guided wavelength (lambda_0 / n_eff)
+  const k0 = float(14.0);
+  const omega = float(9.0);
+
+  // Apply per-channel steering phase shift downstream of (and across) the phase-shifter zone
+  const hasChan = aChannelIdx.greaterThan(float(-0.5));
+  const chanPhase = select(hasChan, aChannelIdx.mul(uPhaseStep), float(0.0));
+
+  const phiTE = aArcPos.mul(k0).mul(uNEffTE).sub(uTime.mul(omega)).add(chanPhase);
+  const phiTM = aArcPos.mul(k0).mul(uNEffTM).sub(uTime.mul(omega)).add(chanPhase);
+
+  // Crisp luminous traveling phase-front crests
+  const waveTE = pow(sin(phiTE).mul(0.5).add(0.5), float(2.5));
+  const waveTM = pow(sin(phiTM).mul(0.5).add(0.5), float(2.5));
+
+  // Subtle boost in MMI cavities (partFlag == 1) and emitter tapers (partFlag == 3)
+  const isMmi = abs(aPartFlag.sub(float(1.0))).lessThan(float(0.25));
+  const isEmitter = aPartFlag.greaterThan(float(2.5));
+  const zoneGain = select(isMmi, float(1.18), select(isEmitter, float(1.22), float(1.0)));
+
+  // Distinct polarization colors so dual-mode birefringent walk-off is unmistakable on the die
+  const colorTE = vec3(0.18, 0.88, 1.0); // Electric cyan (TE)
+  const colorTM = vec3(1.0, 0.24, 0.72); // Vibrant magenta (TM)
+
+  const teEmissive = colorTE.mul(waveTE).mul(1.35);
+  const tmEmissive = colorTM.mul(waveTM).mul(1.35);
+  const dualEmissive = colorTE.mul(waveTE).add(colorTM.mul(waveTM)).mul(0.95);
+
+  const singleEmissive = select(uPolarizationMode.greaterThan(float(0.5)), tmEmissive, teEmissive);
+  const waveEmissive = select(
+    uPolarizationMode.greaterThan(float(1.5)),
+    dualEmissive,
+    singleEmissive,
+  );
+
+  const mat = new MeshStandardNodeMaterial({
+    color: 0xd09cf8,
+    roughness: 0.2,
+    metalness: 0.22,
+  });
+  mat.userData.sharedCachedMaterial = false;
+  mat.emissiveNode = uBaseEmissive
+    .mul(0.45)
+    .add(waveEmissive.mul(zoneGain).mul(uWaveOpacity));
+
+  return {
+    material: mat,
+    uniforms: {
+      uTime,
+      uNEffTE,
+      uNEffTM,
+      uPolarizationMode,
+      uPhaseStep,
+      uWaveOpacity,
+      uBaseEmissive,
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Live Simulation DataTexture Field Colormappers (RGBAFormat + UnsignedByteType)
+// ---------------------------------------------------------------------------
+
+function evalInfernoRgb(t: number): [number, number, number] {
+  const x = THREE.MathUtils.clamp(t, 0, 1);
+  if (x < 0.25) {
+    const u = x / 0.25;
+    return [Math.round(87 * u), Math.round(16 * u), Math.round(4 + 106 * u)];
+  }
+  if (x < 0.5) {
+    const u = (x - 0.25) / 0.25;
+    return [
+      Math.round(87 + 101 * u),
+      Math.round(16 + 39 * u),
+      Math.round(110 - 26 * u),
+    ];
+  }
+  if (x < 0.75) {
+    const u = (x - 0.5) / 0.25;
+    return [
+      Math.round(188 + 61 * u),
+      Math.round(55 + 87 * u),
+      Math.round(84 - 75 * u),
+    ];
+  }
+  const u = (x - 0.75) / 0.25;
+  return [
+    Math.round(249 + 3 * u),
+    Math.round(142 + 113 * u),
+    Math.round(9 + 155 * u),
+  ];
+}
+
+function updateFieldOverlayDataTexture(
+  existing: THREE.DataTexture | null,
+  overlay: FieldOverlay2D,
+  mode: 'inferno' | 'inferno-phase' | 'bipolar',
+): THREE.DataTexture {
+  const w = Math.max(1, overlay.width | 0);
+  const h = Math.max(1, overlay.height | 0);
+  const pixelCount = w * h;
+
+  let tex = existing;
+  if (!tex || tex.image.width !== w || tex.image.height !== h) {
+    if (tex) tex.dispose();
+    const buf = new Uint8Array(pixelCount * 4);
+    tex = new THREE.DataTexture(buf, w, h, THREE.RGBAFormat, THREE.UnsignedByteType);
+    tex.minFilter = THREE.LinearFilter;
+    tex.magFilter = THREE.LinearFilter;
+    tex.wrapS = THREE.ClampToEdgeWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.colorSpace = THREE.SRGBColorSpace;
+  }
+
+  const data = tex.image.data as Uint8Array;
+  const intensity = overlay.intensity;
+  const signed = overlay.signedFieldOrPhase;
+
+  if (mode === 'bipolar' && signed && signed.length >= pixelCount) {
+    for (let i = 0; i < pixelCount; i++) {
+      const v = THREE.MathUtils.clamp(signed[i], -1, 1);
+      const mag = Math.abs(v);
+      const boost = Math.pow(mag, 0.72);
+      const off = i * 4;
+      if (v >= 0) {
+        data[off] = Math.round(255 * Math.min(1, 0.35 + 0.65 * boost));
+        data[off + 1] = Math.round(78 * boost + 40 * boost * boost);
+        data[off + 2] = Math.round(42 * boost);
+      } else {
+        data[off] = Math.round(28 * boost);
+        data[off + 1] = Math.round(135 * boost + 85 * boost * boost);
+        data[off + 2] = Math.round(255 * Math.min(1, 0.38 + 0.62 * boost));
+      }
+      data[off + 3] = Math.round(THREE.MathUtils.clamp(boost * 1.15, 0, 0.92) * 255);
+    }
+  } else {
+    const usePhaseRipple = mode === 'inferno-phase' && signed && signed.length >= pixelCount;
+    for (let i = 0; i < pixelCount; i++) {
+      const raw = i < intensity.length ? intensity[i] : 0;
+      const val = THREE.MathUtils.clamp(raw, 0, 1);
+      const ripple = usePhaseRipple ? 0.84 + 0.16 * Math.cos(signed[i]) : 1.0;
+      const [r, g, b] = evalInfernoRgb(val);
+      const off = i * 4;
+      data[off] = Math.min(255, Math.round(r * ripple));
+      data[off + 1] = Math.min(255, Math.round(g * ripple));
+      data[off + 2] = Math.min(255, Math.round(b * ripple));
+      data[off + 3] = Math.round(THREE.MathUtils.clamp(Math.pow(val, 0.65) * 0.95, 0, 0.95) * 255);
+    }
+  }
+
+  tex.needsUpdate = true;
+  return tex;
 }
 
 /**
@@ -640,14 +927,46 @@ export function createChipRig(): ChipRig {
   const wgW = 0.025;
   const wgBaseY = waferBottomY + handleH + boxH; // 7.47
 
+  // Clone chip-specific materials so dynamic ChipMaterialStack updates never mutate the shared cache
+  const handleMat = mats.picSiliconHandle.clone();
+  handleMat.userData.sharedCachedMaterial = false;
+  const boxSideMat = mats.picBoxOxide.clone();
+  boxSideMat.userData.sharedCachedMaterial = false;
+  const boxTopMat = mats.picBoxTopDeck.clone();
+  boxTopMat.userData.sharedCachedMaterial = false;
+  const eoFilmMat = mats.picEoFilm.clone();
+  eoFilmMat.userData.sharedCachedMaterial = false;
+  const topCladdingMat = mats.picTopCladding.clone();
+  topCladdingMat.userData.sharedCachedMaterial = false;
+  const pdCoreMat = mats.picWaveguideCore.clone();
+  pdCoreMat.userData.sharedCachedMaterial = false;
+  const wgFacetMat = mats.picWaveguideCore.clone();
+  wgFacetMat.userData.sharedCachedMaterial = false;
+  const heaterMat = mats.tinHeaterInstance.clone();
+  heaterMat.userData.sharedCachedMaterial = false;
+  const opticAxisMat = mats.opticAxisGizmo.clone();
+  opticAxisMat.userData.sharedCachedMaterial = false;
+  const opticAxisHaloMat = new THREE.MeshBasicMaterial({
+    color: 0x38bdf8,
+    transparent: true,
+    opacity: 0.35,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    toneMapped: false,
+  });
+  opticAxisHaloMat.userData.sharedCachedMaterial = false;
+
+  // TSL animated traveling-wave & birefringent phase-front material for activeDynamicWgMesh
+  const wgWaveMatHandle = createWaveguideWaveMaterial();
+
   // Multi-material BOX: dark charcoal on XZ/YZ cross-section sides, warm dusty-rose top deck (XY view!)
   const boxSideAndTopMats = [
-    mats.picBoxOxide,
-    mats.picBoxOxide,
-    mats.picBoxTopDeck,
-    mats.picBoxOxide,
-    mats.picBoxOxide,
-    mats.picBoxOxide,
+    boxSideMat,
+    boxSideMat,
+    boxTopMat,
+    boxSideMat,
+    boxSideMat,
+    boxSideMat,
   ];
 
   // ---------------------------------------------------------------------------
@@ -659,7 +978,7 @@ export function createChipRig(): ChipRig {
 
   const pdHandle = new THREE.Mesh(
     new THREE.BoxGeometry(chipLength, handleH, 1.8),
-    mats.picSiliconHandle
+    handleMat
   );
   pdHandle.position.y = waferBottomY + handleH * 0.5;
   pdHandle.castShadow = true;
@@ -677,14 +996,14 @@ export function createChipRig(): ChipRig {
 
   const pdWaveguide = new THREE.Mesh(
     new THREE.BoxGeometry(chipLength, wgH, 0.12),
-    mats.picWaveguideCore
+    pdCoreMat
   );
   pdWaveguide.position.y = wgBaseY + wgH * 0.5;
   pdChipGroup.add(pdWaveguide);
 
   const pdTaperGeo = new THREE.BoxGeometry(0.26, wgH, 0.22);
   for (const xSign of [-1, 1]) {
-    const taper = new THREE.Mesh(pdTaperGeo, mats.picWaveguideCore);
+    const taper = new THREE.Mesh(pdTaperGeo, pdCoreMat);
     taper.position.set(xSign * (POSITIONS.chipHalfLength - 0.13), wgBaseY + wgH * 0.5, 0);
     pdChipGroup.add(taper);
   }
@@ -705,7 +1024,7 @@ export function createChipRig(): ChipRig {
   // above the unbroken terracotta silicon handle without ever cutting into the silicon substrate!
   const handleMesh = new THREE.Mesh(
     new THREE.BoxGeometry(chipLength, 1.0, opaWidthZ),
-    mats.picSiliconHandle
+    handleMat
   );
   handleMesh.scale.y = handleH;
   handleMesh.position.y = waferBottomY + handleH * 0.5;
@@ -723,6 +1042,77 @@ export function createChipRig(): ChipRig {
   boxLayerMesh.castShadow = true;
   boxLayerMesh.receiveShadow = true;
   opaChipGroup.add(boxLayerMesh);
+
+  // Optional Layer 2.5: Thin Electro-Optic Film Slab (e.g. TFLN / BTO / AlN) atop the BOX deck
+  const eoFilmH = 0.016;
+  const eoFilmMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(chipLength - 0.01, eoFilmH, opaWidthZ - 0.01),
+    eoFilmMat
+  );
+  eoFilmMesh.name = 'pic-eo-film-slab';
+  eoFilmMesh.position.y = wgBaseY + eoFilmH * 0.5;
+  eoFilmMesh.castShadow = false;
+  eoFilmMesh.receiveShadow = false;
+  eoFilmMesh.renderOrder = 3;
+  eoFilmMesh.visible = false;
+  opaChipGroup.add(eoFilmMesh);
+
+  // Optional Layer 4: Semi-Transparent Top Cladding Film (SiO2 translucent glass vs Air hidden)
+  const topCladH = 0.088;
+  const topCladdingMesh = new THREE.Mesh(
+    new THREE.BoxGeometry(chipLength + 0.006, topCladH, opaWidthZ + 0.006),
+    topCladdingMat
+  );
+  topCladdingMesh.name = 'pic-top-cladding-film';
+  topCladdingMesh.position.y = wgBaseY + topCladH * 0.5 + 0.006;
+  topCladdingMesh.castShadow = false;
+  topCladdingMesh.receiveShadow = false;
+  topCladdingMesh.renderOrder = 5;
+  topCladdingMesh.visible = false;
+  opaChipGroup.add(topCladdingMesh);
+
+  // Toggleable Optic-Axis (c-axis) Gizmo on the front-left die corner
+  const opticAxisGroup = new THREE.Group();
+  opticAxisGroup.name = 'pic-optic-axis-gizmo';
+  opticAxisGroup.position.set(-chipLength * 0.5 + 0.28, wgBaseY + 0.14, opaWidthZ * 0.5 - 0.24);
+  opticAxisGroup.visible = false;
+
+  const opticOriginSphere = new THREE.Mesh(
+    new THREE.SphereGeometry(0.036, 12, 12),
+    opticAxisMat
+  );
+  opticOriginSphere.renderOrder = 14;
+  opticAxisGroup.add(opticOriginSphere);
+
+  const opticAxisArrowGroup = new THREE.Group();
+  opticAxisArrowGroup.name = 'pic-optic-axis-arrow';
+
+  const opticShaft = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.014, 0.014, 0.42, 10),
+    opticAxisMat
+  );
+  opticShaft.position.y = 0.21;
+  opticShaft.renderOrder = 14;
+  opticAxisArrowGroup.add(opticShaft);
+
+  const opticHead = new THREE.Mesh(
+    new THREE.ConeGeometry(0.044, 0.13, 12),
+    opticAxisMat
+  );
+  opticHead.position.y = 0.485;
+  opticHead.renderOrder = 14;
+  opticAxisArrowGroup.add(opticHead);
+
+  const opticHalo = new THREE.Mesh(
+    new THREE.CylinderGeometry(0.032, 0.032, 0.44, 10),
+    opticAxisHaloMat
+  );
+  opticHalo.position.y = 0.22;
+  opticHalo.renderOrder = 13;
+  opticAxisArrowGroup.add(opticHalo);
+
+  opticAxisGroup.add(opticAxisArrowGroup);
+  opaChipGroup.add(opticAxisGroup);
 
   // Sleek low-profile perimeter micro-bond pads along the outer ±Z rim (outside waveguide mask)
   const padGeo = new THREE.BoxGeometry(0.14, 0.016, 0.12);
@@ -763,10 +1153,18 @@ export function createChipRig(): ChipRig {
     surfSpanZ: number;
   }
 
+  interface MmiRect {
+    x: number;
+    z: number;
+    len: number;
+    w: number;
+  }
+
   interface DynamicMaskResult {
     geometry: THREE.BufferGeometry;
     busZs: number[];
     traceW: number;
+    mmiRects: MmiRect[];
   }
 
   const buildDynamicPicWaveguideGeometry = (spec: DynamicMaskSpec): DynamicMaskResult => {
@@ -810,6 +1208,8 @@ export function createChipRig(): ChipRig {
     const bendSegs = nChannels > 24 ? 8 : 14;
 
     const parts: THREE.BufferGeometry[] = [];
+    const mmiRects: MmiRect[] = [];
+    const busEntryArcs: number[] = new Array<number>(nChannels).fill(1.65);
 
     // Compute balanced binary MMI splitter tree stage X positions
     const maxDepth = Math.max(1, Math.ceil(Math.log2(nChannels)));
@@ -827,7 +1227,8 @@ export function createChipRig(): ChipRig {
 
     // Input edge coupler taper (-1.80 -> root MMI)
     const rootMmiLeftX = stageXs[0] - mmiLen * 0.5;
-    parts.push(createBoxRibbonPart(0.12, topWgH, Math.max(0.044, traceW * 1.8), -1.74, wgBaseY, 0));
+    const inputLen = Math.max(0, rootMmiLeftX - -1.80);
+    parts.push(createBoxRibbonPart(0.12, topWgH, Math.max(0.044, traceW * 1.8), -1.74, wgBaseY, 0, 0, -1, 3));
     parts.push(
       buildWaveguideRibbon(
         [
@@ -837,6 +1238,9 @@ export function createChipRig(): ChipRig {
         Math.max(traceW * 1.15, 0.020),
         topWgH,
         wgBaseY,
+        0,
+        -1,
+        0,
       ),
     );
 
@@ -847,17 +1251,29 @@ export function createChipRig(): ChipRig {
       depth: number,
       parentOutX: number,
       parentOutZ: number,
+      parentArc: number,
     ) => {
       const subCenterZ = 0.5 * (busZs[startIdx] + busZs[startIdx + count - 1]);
       if (count <= 1) {
+        const bendPts = sampleCosineSBend(
+          parentOutX,
+          parentOutZ,
+          busStartX,
+          busZs[startIdx],
+          Math.max(6, bendSegs - 4),
+        );
         parts.push(
           buildWaveguideRibbon(
-            sampleCosineSBend(parentOutX, parentOutZ, busStartX, busZs[startIdx], Math.max(6, bendSegs - 4)),
+            bendPts,
             traceW,
             topWgH,
             wgBaseY,
+            parentArc,
+            -1,
+            0,
           ),
         );
+        busEntryArcs[startIdx] = parentArc + polylineLength2D(bendPts);
         return;
       }
 
@@ -870,31 +1286,40 @@ export function createChipRig(): ChipRig {
       const mmiInX = stageX - mmiLen * 0.5;
       const mmiOutX = stageX + mmiLen * 0.5;
 
+      let mmiInArc = parentArc;
       if (depth > 0) {
+        const bendPts = sampleCosineSBend(parentOutX, parentOutZ, mmiInX, subCenterZ, bendSegs);
         parts.push(
           buildWaveguideRibbon(
-            sampleCosineSBend(parentOutX, parentOutZ, mmiInX, subCenterZ, bendSegs),
+            bendPts,
             traceW,
             topWgH,
             wgBaseY,
+            parentArc,
+            -1,
+            0,
           ),
         );
+        mmiInArc = parentArc + polylineLength2D(bendPts);
       }
 
-      // 1x2 MMI cavity
-      parts.push(createBoxRibbonPart(mmiLen, topWgH, mmiW, stageX, wgBaseY, subCenterZ));
+      // 1x2 MMI cavity (partFlag = 1)
+      parts.push(createBoxRibbonPart(mmiLen, topWgH, mmiW, stageX, wgBaseY, subCenterZ, mmiInArc, -1, 1));
+      mmiRects.push({ x: stageX, z: subCenterZ, len: mmiLen, w: mmiW });
 
+      const mmiOutArc = mmiInArc + mmiLen;
       const leftCount = Math.floor(count / 2);
       const rightCount = count - leftCount;
       const portOff = mmiW * 0.27;
 
-      emitSplitterTree(startIdx, leftCount, depth + 1, mmiOutX, subCenterZ - portOff);
-      emitSplitterTree(startIdx + leftCount, rightCount, depth + 1, mmiOutX, subCenterZ + portOff);
+      emitSplitterTree(startIdx, leftCount, depth + 1, mmiOutX, subCenterZ - portOff, mmiOutArc);
+      emitSplitterTree(startIdx + leftCount, rightCount, depth + 1, mmiOutX, subCenterZ + portOff, mmiOutArc);
     };
 
-    emitSplitterTree(0, nChannels, 0, rootMmiLeftX, 0);
+    emitSplitterTree(0, nChannels, 0, rootMmiLeftX, 0, inputLen);
 
-    // Parallel phase-shifter bus waveguides (exact N channels)
+    // Parallel phase-shifter bus waveguides (exact N channels, partFlag = 2)
+    const busLen = busEndX - busStartX;
     for (let k = 0; k < nChannels; k++) {
       parts.push(
         buildWaveguideRibbon(
@@ -905,6 +1330,9 @@ export function createChipRig(): ChipRig {
           traceW,
           topWgH,
           wgBaseY,
+          busEntryArcs[k],
+          k,
+          2,
         ),
       );
     }
@@ -921,10 +1349,12 @@ export function createChipRig(): ChipRig {
         const zOut = endFireTargetZs[k] ?? z0;
         const sBend = sampleCosineSBend(busEndX, z0, 1.56, zOut, bendSegs);
         sBend.push([tipXEnd, zOut]);
-        parts.push(buildWaveguideRibbon(sBend, fanW, topWgH, wgBaseY));
-        // Clean flush waveguide taper widening directly into the emitter facet cross-section
+        const fanStartArc = busEntryArcs[k] + busLen;
+        const fanLen = polylineLength2D(sBend);
+        parts.push(buildWaveguideRibbon(sBend, fanW, topWgH, wgBaseY, fanStartArc, k, 0));
+        // Clean flush waveguide taper widening directly into the emitter facet cross-section (partFlag = 3)
         parts.push(
-          createBoxRibbonPart(0.10, topWgH, tipW, tipXEnd - 0.05, wgBaseY, zOut),
+          createBoxRibbonPart(0.10, topWgH, tipW, tipXEnd - 0.05, wgBaseY, zOut, Math.max(0, fanStartArc + fanLen - 0.10), k, 3),
         );
       }
     } else if (!is2D) {
@@ -935,7 +1365,7 @@ export function createChipRig(): ChipRig {
         const tz = fracZ * surfSpanZ;
         const sBend = sampleCosineSBend(busEndX, busZs[iz], surfCenterX - 0.04, tz, bendSegs);
         sBend.push([surfCenterX + 0.02, tz]);
-        parts.push(buildWaveguideRibbon(sBend, colW, topWgH, wgBaseY));
+        parts.push(buildWaveguideRibbon(sBend, colW, topWgH, wgBaseY, busEntryArcs[iz] + busLen, iz, 0));
       }
     } else if (useDedicated2DSurface) {
       // Small 2D upward surface-grating (e.g. 4x4 TFLN = 16): dedicated concentric routing to every (ix, iz) emitter
@@ -961,6 +1391,7 @@ export function createChipRig(): ChipRig {
         const sign = isLowerHalf ? -1 : 1;
         const localIdx = isLowerHalf ? halfCount - 1 - k : k - halfCount;
         const isInner = localIdx < Math.ceil(halfCount / 2);
+        const fanStartArc = busEntryArcs[k] + busLen;
 
         if (isInner) {
           const stepX = busEndX + (Math.ceil(halfCount / 2) - localIdx) * 0.06;
@@ -974,7 +1405,7 @@ export function createChipRig(): ChipRig {
             0.036,
             4,
           );
-          parts.push(buildWaveguideRibbon(pts, traceW * 0.92, topWgH, wgBaseY));
+          parts.push(buildWaveguideRibbon(pts, traceW * 0.92, topWgH, wgBaseY, fanStartArc, k, 0));
         } else {
           const rank = localIdx - Math.ceil(halfCount / 2);
           const wrapZ = sign * (outerHalfZ + rank * 0.095);
@@ -991,7 +1422,7 @@ export function createChipRig(): ChipRig {
             0.044,
             4,
           );
-          parts.push(buildWaveguideRibbon(pts, traceW * 0.92, topWgH, wgBaseY));
+          parts.push(buildWaveguideRibbon(pts, traceW * 0.92, topWgH, wgBaseY, fanStartArc, k, 0));
         }
       }
     } else {
@@ -1004,7 +1435,7 @@ export function createChipRig(): ChipRig {
         const tz = fracZ * surfSpanZ;
         const sBend = sampleCosineSBend(busEndX, busZs[iz], colStartX, tz, bendSegs);
         sBend.push([colEndX, tz]);
-        parts.push(buildWaveguideRibbon(sBend, colW, topWgH, wgBaseY));
+        parts.push(buildWaveguideRibbon(sBend, colW, topWgH, wgBaseY, busEntryArcs[iz] + busLen, iz, 0));
       }
     }
 
@@ -1014,6 +1445,7 @@ export function createChipRig(): ChipRig {
       geometry: merged ?? new THREE.BufferGeometry(),
       busZs,
       traceW,
+      mmiRects,
     };
   };
 
@@ -1025,11 +1457,11 @@ export function createChipRig(): ChipRig {
   opaChipGroup.add(dynamicWgContainer);
   let activeDynamicWgMesh: THREE.Mesh | null = null;
 
-  // Sleek thin-film TiN phase-shifter electrodes (unit width scaled dynamically to match traceW & nChannels)
+  // Sleek thin-film TiN/Au phase-shifter electrodes (unit width scaled dynamically to match traceW & nChannels)
   const heaterGeo = new THREE.BoxGeometry(0.48, 0.011, 1.0);
   const heaterInstanced = new THREE.InstancedMesh(
     heaterGeo,
-    mats.tinHeaterInstance,
+    heaterMat,
     MAX_HEATERS
   );
   heaterInstanced.name = 'tin-phase-shifters';
@@ -1052,11 +1484,11 @@ export function createChipRig(): ChipRig {
   endFireEmitGroup.name = 'pic-endfire-emitters-wrapper';
   endFireEmitGroup.userData.dynamic = true;
 
-  // Buried-layer lavender-violet waveguide end-faces flush on the +X cleaved oxide edge
+  // Buried-layer waveguide end-faces flush on the +X cleaved oxide edge
   const wgFacetGeo = new THREE.BoxGeometry(1.0, 1.0, 1.0);
   const wgFacetInstanced = new THREE.InstancedMesh(
     wgFacetGeo,
-    mats.picWaveguideCore,
+    wgFacetMat,
     MAX_EMITTERS
   );
   wgFacetInstanced.name = 'opa-2d-buried-waveguide-cores';
@@ -1109,6 +1541,123 @@ export function createChipRig(): ChipRig {
 
   opaChipGroup.add(surfaceGroup);
 
+  // ---------------------------------------------------------------------------
+  // Layer 4: Live Simulation DataTexture Field Overlays (BPM MMI, FDTD, FDE)
+  // ---------------------------------------------------------------------------
+  const fieldOverlaysRoot = new THREE.Group();
+  fieldOverlaysRoot.name = 'pic-live-field-overlays';
+  fieldOverlaysRoot.userData.dynamic = true;
+  opaChipGroup.add(fieldOverlaysRoot);
+
+  // 4A. BPM MMI Self-Imaging Overlay Quads (rebuilt per topology to sit atop every MMI cavity)
+  const mmiOverlayGroup = new THREE.Group();
+  mmiOverlayGroup.name = 'bpm-mmi-field-overlays';
+  mmiOverlayGroup.visible = false;
+  fieldOverlaysRoot.add(mmiOverlayGroup);
+
+  const mmiOverlayMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.92,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  mmiOverlayMat.userData.sharedCachedMaterial = false;
+  let mmiDataTex: THREE.DataTexture | null = null;
+
+  const rebuildMmiOverlayQuads = (rects: MmiRect[], topWgH: number): void => {
+    while (mmiOverlayGroup.children.length > 0) {
+      const child = mmiOverlayGroup.children[0];
+      mmiOverlayGroup.remove(child);
+      if (child instanceof THREE.Mesh) {
+        child.geometry.dispose();
+      }
+    }
+    const y = wgBaseY + topWgH + 0.004;
+    for (const r of rects) {
+      const geo = new THREE.PlaneGeometry(r.len * 1.04, r.w * 1.08);
+      geo.rotateX(-Math.PI / 2);
+      const quad = new THREE.Mesh(geo, mmiOverlayMat);
+      quad.position.set(r.x, y, r.z);
+      quad.renderOrder = 8;
+      quad.frustumCulled = false;
+      mmiOverlayGroup.add(quad);
+    }
+  };
+
+  // 4B. FDTD Emitter-Facet / Top-Grating Field Slice Overlay
+  const fdtdFacetMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.88,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  fdtdFacetMat.userData.sharedCachedMaterial = false;
+  let fdtdFacetDataTex: THREE.DataTexture | null = null;
+
+  const fdtdFacetGeo = new THREE.PlaneGeometry(1.0, 1.0);
+  fdtdFacetGeo.rotateX(-Math.PI / 2);
+  const fdtdFacetMesh = new THREE.Mesh(fdtdFacetGeo, fdtdFacetMat);
+  fdtdFacetMesh.name = 'fdtd-emitter-facet-field-slice';
+  fdtdFacetMesh.renderOrder = 9;
+  fdtdFacetMesh.frustumCulled = false;
+  fdtdFacetMesh.visible = false;
+  fieldOverlaysRoot.add(fdtdFacetMesh);
+
+  // 4C. FDTD Full-Die XY Field Slice Overlay
+  const fdtdDieMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.82,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  fdtdDieMat.userData.sharedCachedMaterial = false;
+  let fdtdDieDataTex: THREE.DataTexture | null = null;
+
+  const fdtdDieGeo = new THREE.PlaneGeometry(chipLength, opaWidthZ);
+  fdtdDieGeo.rotateX(-Math.PI / 2);
+  const fdtdDieMesh = new THREE.Mesh(fdtdDieGeo, fdtdDieMat);
+  fdtdDieMesh.name = 'fdtd-full-die-xy-field-slice';
+  fdtdDieMesh.position.set(0, wgBaseY + wgH + 0.012, 0);
+  fdtdDieMesh.renderOrder = 9;
+  fdtdDieMesh.frustumCulled = false;
+  fdtdDieMesh.visible = false;
+  fieldOverlaysRoot.add(fdtdDieMesh);
+
+  // 4D. FDE Cross-Section Mode Profile Quad on the -X Input Fiber-to-Chip Facet (YZ plane)
+  const fdeCrossSectionMat = new THREE.MeshBasicMaterial({
+    color: 0xffffff,
+    transparent: true,
+    opacity: 0.92,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+    toneMapped: false,
+  });
+  fdeCrossSectionMat.userData.sharedCachedMaterial = false;
+  let fdeDataTex: THREE.DataTexture | null = null;
+
+  const fdeCrossSectionGeo = new THREE.PlaneGeometry(0.46, 0.34);
+  fdeCrossSectionGeo.rotateY(-Math.PI / 2);
+  const fdeCrossSectionMesh = new THREE.Mesh(fdeCrossSectionGeo, fdeCrossSectionMat);
+  fdeCrossSectionMesh.name = 'fde-input-facet-mode-profile';
+  fdeCrossSectionMesh.position.set(-POSITIONS.chipHalfLength - 0.014, wgBaseY + wgH * 0.5, 0);
+  fdeCrossSectionMesh.renderOrder = 10;
+  fdeCrossSectionMesh.frustumCulled = false;
+  fdeCrossSectionMesh.visible = false;
+  fieldOverlaysRoot.add(fdeCrossSectionMesh);
+
+  let lastFieldOverlayVersion = -1;
+  let fieldOverlaysDirty = true;
+  const unsubscribeFieldOverlays = subscribeFieldOverlays(() => {
+    fieldOverlaysDirty = true;
+  });
+
   // Overhead Horizontal Far-Field Imaging Canopy (auto-shown in surface-grating mode)
   const overheadScreenRig = createOverheadOpaScreenRig();
   opaChipGroup.add(overheadScreenRig.group);
@@ -1122,8 +1671,272 @@ export function createChipRig(): ChipRig {
   const defaultColor = new THREE.Color(0xffffff);
   let lastOpaSignature = '';
   let lastTopoSignature = '';
+  let lastMaterialSignature = '';
   let cachedBusZs: number[] = [];
   let cachedTraceW = wgW;
+  let cachedTopWgH = wgH;
+  let cachedSurfSpanX = 0;
+  let cachedSurfSpanZ = 1.0;
+
+  const applyChipMaterialStack = (
+    stack: ChipMaterialStack | undefined,
+    wavelengthNm: number,
+    showOpticAxis: boolean,
+  ): void => {
+    if (!stack) {
+      // Restore classic Lumerical default look when no custom stack is set
+      handleMat.color.copy(mats.picSiliconHandle.color);
+      handleMat.roughness = mats.picSiliconHandle.roughness;
+      handleMat.metalness = mats.picSiliconHandle.metalness;
+
+      boxSideMat.color.copy(mats.picBoxOxide.color);
+      boxSideMat.roughness = mats.picBoxOxide.roughness;
+      boxSideMat.metalness = mats.picBoxOxide.metalness;
+
+      boxTopMat.color.copy(mats.picBoxTopDeck.color);
+      boxTopMat.roughness = mats.picBoxTopDeck.roughness;
+      boxTopMat.metalness = mats.picBoxTopDeck.metalness;
+
+      wgWaveMatHandle.material.color.copy(mats.picWaveguideCore.color);
+      wgWaveMatHandle.material.roughness = mats.picWaveguideCore.roughness;
+      wgWaveMatHandle.material.metalness = mats.picWaveguideCore.metalness;
+      wgWaveMatHandle.uniforms.uBaseEmissive.value.copy(mats.picWaveguideCore.emissive);
+      pdCoreMat.color.copy(mats.picWaveguideCore.color);
+      wgFacetMat.color.copy(mats.picWaveguideCore.color);
+
+      eoFilmMesh.visible = false;
+      topCladdingMesh.visible = false;
+      heaterInstanced.visible = true;
+      opticAxisGroup.visible = false;
+
+      wgWaveMatHandle.uniforms.uNEffTE.value = 1.78;
+      wgWaveMatHandle.uniforms.uNEffTM.value = 1.68;
+      wgWaveMatHandle.uniforms.uPolarizationMode.value = 0;
+      return;
+    }
+
+    const subSpec = getMaterialById(stack.substrate.materialId);
+    if (subSpec) {
+      handleMat.color.set(subSpec.visual.colorHex);
+      handleMat.roughness = subSpec.visual.roughness;
+      handleMat.metalness = subSpec.visual.metalness;
+    }
+
+    const boxSpec = getMaterialById(stack.box.materialId);
+    if (boxSpec) {
+      boxSideMat.color.set(boxSpec.visual.colorHex);
+      boxSideMat.roughness = boxSpec.visual.roughness;
+      boxSideMat.metalness = boxSpec.visual.metalness;
+      boxTopMat.color.set(boxSpec.visual.colorHex).lerp(defaultColor, 0.22);
+      boxTopMat.roughness = Math.min(1, boxSpec.visual.roughness + 0.08);
+      boxTopMat.metalness = boxSpec.visual.metalness;
+    }
+
+    const coreSpec = getMaterialById(stack.core.materialId);
+    if (coreSpec) {
+      wgWaveMatHandle.material.color.set(coreSpec.visual.colorHex);
+      wgWaveMatHandle.material.roughness = coreSpec.visual.roughness;
+      wgWaveMatHandle.material.metalness = coreSpec.visual.metalness;
+      wgWaveMatHandle.uniforms.uBaseEmissive.value
+        .set(coreSpec.visual.colorHex)
+        .multiplyScalar(0.52);
+
+      pdCoreMat.color.set(coreSpec.visual.colorHex);
+      pdCoreMat.roughness = coreSpec.visual.roughness;
+      pdCoreMat.metalness = coreSpec.visual.metalness;
+      wgFacetMat.color.set(coreSpec.visual.colorHex);
+      wgFacetMat.roughness = coreSpec.visual.roughness;
+      wgFacetMat.metalness = coreSpec.visual.metalness;
+    }
+
+    // Optional EO Film slab (visible when an active EO/non-oxide film with thickness > 0 is configured)
+    const eoSpec = getMaterialById(stack.eoFilm.materialId);
+    const eoThickness = stack.eoFilm.thicknessUm ?? 0;
+    const hasActiveEoFilm =
+      eoThickness > 1e-4 &&
+      stack.eoFilm.materialId !== 'air' &&
+      stack.eoFilm.materialId !== 'sio2-thermal';
+    eoFilmMesh.visible = hasActiveEoFilm;
+    if (hasActiveEoFilm && eoSpec) {
+      eoFilmMat.color.set(eoSpec.visual.colorHex);
+      eoFilmMat.roughness = eoSpec.visual.roughness;
+      eoFilmMat.metalness = eoSpec.visual.metalness;
+      eoFilmMat.opacity = THREE.MathUtils.clamp(eoSpec.visual.opacity * 0.65, 0.22, 0.62);
+    }
+
+    // Optional semi-transparent Top Cladding film (SiO2 translucent glass vs Air hidden)
+    const topSpec = getMaterialById(stack.topCladding.materialId);
+    const topThickness = stack.topCladding.thicknessUm ?? 1.0;
+    const hasTopClad = stack.topCladding.materialId !== 'air' && topThickness > 1e-4;
+    topCladdingMesh.visible = hasTopClad;
+    if (hasTopClad && topSpec) {
+      topCladdingMat.color.set(topSpec.visual.colorHex);
+      topCladdingMat.roughness = topSpec.visual.roughness;
+      topCladdingMat.metalness = topSpec.visual.metalness;
+      topCladdingMat.opacity = THREE.MathUtils.clamp(topSpec.visual.opacity * 0.42, 0.08, 0.24);
+    }
+
+    // Electrode finish (Au gold vs TiN vs none)
+    heaterInstanced.visible = stack.electrode !== 'none';
+    if (stack.electrode === 'au') {
+      heaterMat.color.set(0xf5c84c);
+      heaterMat.metalness = 0.92;
+      heaterMat.roughness = 0.2;
+    } else {
+      heaterMat.color.copy(mats.tinHeaterInstance.color);
+      heaterMat.metalness = mats.tinHeaterInstance.metalness;
+      heaterMat.roughness = mats.tinHeaterInstance.roughness;
+    }
+
+    // Evaluate per-layer refractive index tensors for guided-wave n_eff & birefringence gizmo
+    const coreTensor = evaluateLayerIndex(stack.core, wavelengthNm);
+    const boxTensor = evaluateLayerIndex(stack.box, wavelengthNm);
+    const eoTensor = hasActiveEoFilm ? evaluateLayerIndex(stack.eoFilm, wavelengthNm) : null;
+    const subTensor = evaluateLayerIndex(stack.substrate, wavelengthNm);
+    const topTensor = hasTopClad ? evaluateLayerIndex(stack.topCladding, wavelengthNm) : null;
+
+    // Effective index estimate reflecting modal confinement (and hybrid EO film overlap)
+    const nCoreTE = eoTensor ? 0.6 * coreTensor.nz + 0.4 * eoTensor.nz : coreTensor.nz;
+    const nCoreTM = eoTensor ? 0.6 * coreTensor.ny + 0.4 * eoTensor.ny : coreTensor.ny;
+    const lamScale = 1550 / Math.max(400, wavelengthNm);
+    const nEffTE = Math.max(
+      1.05,
+      (boxTensor.nz + 0.72 * Math.max(0.05, nCoreTE - boxTensor.nz)) * lamScale,
+    );
+    const nEffTM = Math.max(
+      1.05,
+      (boxTensor.ny + 0.64 * Math.max(0.05, nCoreTM - boxTensor.ny)) * lamScale,
+    );
+    wgWaveMatHandle.uniforms.uNEffTE.value = nEffTE;
+    wgWaveMatHandle.uniforms.uNEffTM.value = nEffTM;
+    wgWaveMatHandle.uniforms.uPolarizationMode.value =
+      stack.polarization === 'TM' ? 1 : stack.polarization === 'dual' ? 2 : 0;
+
+    // Optic-Axis (c-axis) Gizmo: visible when showOpticAxis is true AND any layer is birefringent
+    let primaryBirefCut: CrystalCut | null = null;
+    if (eoTensor?.isBirefringent) {
+      primaryBirefCut = stack.eoFilm.crystalCut ?? 'x-cut';
+    } else if (coreTensor.isBirefringent) {
+      primaryBirefCut = stack.core.crystalCut ?? 'x-cut';
+    } else if (boxTensor.isBirefringent) {
+      primaryBirefCut = stack.box.crystalCut ?? 'x-cut';
+    } else if (topTensor?.isBirefringent) {
+      primaryBirefCut = stack.topCladding.crystalCut ?? 'x-cut';
+    } else if (subTensor.isBirefringent) {
+      primaryBirefCut = stack.substrate.crystalCut ?? 'x-cut';
+    }
+
+    opticAxisGroup.visible = showOpticAxis && primaryBirefCut !== null;
+    if (primaryBirefCut !== null) {
+      if (primaryBirefCut === 'z-cut') {
+        // Point strictly along +Y (out-of-plane epitaxy axis)
+        opticAxisArrowGroup.rotation.set(0, 0, 0);
+        opticAxisMat.color.setHex(0xf472b6); // Crisp magenta accent for z-cut (+Y)
+        opticAxisHaloMat.color.setHex(0xf472b6);
+      } else {
+        // Point strictly along +Z (in-plane transverse axis) for x-cut / y-cut
+        opticAxisArrowGroup.rotation.set(Math.PI / 2, 0, 0);
+        opticAxisMat.color.setHex(0x22d3ee); // Crisp cyan accent for x-cut/y-cut (+Z)
+        opticAxisHaloMat.color.setHex(0x38bdf8);
+      }
+    }
+  };
+
+  const syncFieldOverlays = (
+    showChipFields: boolean,
+    isUpward: boolean,
+    topWgH: number,
+    surfSpanX: number,
+    surfSpanZ: number,
+  ): void => {
+    fieldOverlaysRoot.visible = showChipFields;
+    if (!showChipFields) return;
+
+    const currentVer = getFieldOverlayVersion();
+    const needsTexRefresh = fieldOverlaysDirty || currentVer !== lastFieldOverlayVersion;
+    if (needsTexRefresh) {
+      lastFieldOverlayVersion = currentVer;
+      fieldOverlaysDirty = false;
+
+      // 1. BPM MMI Self-Imaging Overlay ('mmi-tree')
+      const mmiOverlay = getFieldOverlay('mmi-tree');
+      if (mmiOverlay) {
+        mmiDataTex = updateFieldOverlayDataTexture(mmiDataTex, mmiOverlay, 'inferno-phase');
+        if (mmiOverlayMat.map !== mmiDataTex) {
+          mmiOverlayMat.map = mmiDataTex;
+          mmiOverlayMat.needsUpdate = true;
+        }
+        mmiOverlayGroup.visible = true;
+      } else {
+        mmiOverlayGroup.visible = false;
+      }
+
+      // 2. FDTD Emitter-Facet / Surface-Grating Slice ('emitter-facet')
+      const facetOverlay = getFieldOverlay('emitter-facet');
+      if (facetOverlay) {
+        const mode = facetOverlay.signedFieldOrPhase ? 'bipolar' : 'inferno';
+        fdtdFacetDataTex = updateFieldOverlayDataTexture(fdtdFacetDataTex, facetOverlay, mode);
+        if (fdtdFacetMat.map !== fdtdFacetDataTex) {
+          fdtdFacetMat.map = fdtdFacetDataTex;
+          fdtdFacetMat.needsUpdate = true;
+        }
+        fdtdFacetMesh.visible = true;
+      } else {
+        fdtdFacetMesh.visible = false;
+      }
+
+      // 3. FDTD Full-Die XY Slice ('full-die-xy')
+      const dieOverlay = getFieldOverlay('full-die-xy');
+      if (dieOverlay) {
+        const mode = dieOverlay.signedFieldOrPhase ? 'bipolar' : 'inferno';
+        fdtdDieDataTex = updateFieldOverlayDataTexture(fdtdDieDataTex, dieOverlay, mode);
+        if (fdtdDieMat.map !== fdtdDieDataTex) {
+          fdtdDieMat.map = fdtdDieDataTex;
+          fdtdDieMat.needsUpdate = true;
+        }
+        fdtdDieMesh.visible = true;
+      } else {
+        fdtdDieMesh.visible = false;
+      }
+
+      // 4. FDE Cross-Section Mode Profile ('waveguide-cross-section') on -X input facet
+      const fdeOverlay = getFieldOverlay('waveguide-cross-section');
+      if (fdeOverlay) {
+        fdeDataTex = updateFieldOverlayDataTexture(fdeDataTex, fdeOverlay, 'inferno');
+        if (fdeCrossSectionMat.map !== fdeDataTex) {
+          fdeCrossSectionMat.map = fdeDataTex;
+          fdeCrossSectionMat.needsUpdate = true;
+        }
+        fdeCrossSectionMesh.visible = true;
+      } else {
+        fdeCrossSectionMesh.visible = false;
+      }
+    }
+
+    // Keep FDTD emitter-facet slice anchored accurately to +X end-fire facet or +Y grating plane
+    if (fdtdFacetMesh.visible) {
+      if (isUpward) {
+        const wX = Math.max(0.85, surfSpanX + 0.36);
+        const wZ = Math.max(1.35, surfSpanZ + 0.36);
+        fdtdFacetMesh.scale.set(wX, 1, wZ);
+        fdtdFacetMesh.position.set(surfCenterX, wgBaseY + topWgH + 0.042, 0);
+      } else {
+        fdtdFacetMesh.scale.set(1.4, 1, opaWidthZ * 0.78);
+        fdtdFacetMesh.position.set(POSITIONS.chipHalfLength + 0.35, wgBaseY + topWgH * 0.5 + 0.008, 0);
+      }
+    }
+    if (fdtdDieMesh.visible) {
+      fdtdDieMesh.position.y = wgBaseY + topWgH + 0.012;
+    }
+    if (fdeCrossSectionMesh.visible) {
+      fdeCrossSectionMesh.position.y = wgBaseY + topWgH * 0.5;
+    }
+  };
+
+  const updateAnimation = (timeSec: number): void => {
+    wgWaveMatHandle.uniforms.uTime.value = timeSec;
+  };
+  root.userData.updateChipAnimation = updateAnimation;
 
   // Pre-initialize EVERY slot up to full capacity before frame 1 so WebGPURenderer
   // allocates full-sized instanceMatrix & instanceColor GPU buffers permanently!
@@ -1144,12 +1957,24 @@ export function createChipRig(): ChipRig {
 
   return {
     group: root,
+    updateAnimation,
     update: (params: OpticalParams, telemetry: OpticalTelemetry, dt = 0): boolean => {
       const isOpa = params.outputMode === 'opa';
       opaChipGroup.visible = isOpa;
       pdChipGroup.visible = !isOpa;
 
       const overheadChanged = overheadScreenRig.update(params, telemetry, dt);
+
+      // Update per-layer PBR chip materials, EO film, top cladding, and optic-axis gizmo
+      const stack = params.chipMaterialStack;
+      const showOpticAxis = Boolean(params.showOpticAxis);
+      const matSig = stack
+        ? `${stack.presetId}|${stack.substrate.materialId}|${stack.box.materialId}|${stack.core.materialId}:${stack.core.crystalCut ?? ''}:${stack.core.customN?.nx ?? ''}:${stack.core.customN?.ny ?? ''}:${stack.core.customN?.nz ?? ''}|${stack.eoFilm.materialId}:${stack.eoFilm.crystalCut ?? ''}:${stack.eoFilm.thicknessUm ?? 0}|${stack.topCladding.materialId}:${stack.topCladding.thicknessUm ?? 0}|${stack.electrode}|${stack.polarization}|${params.wavelengthNm.toFixed(1)}|${showOpticAxis}`
+        : `default|${params.wavelengthNm.toFixed(1)}|${showOpticAxis}`;
+      if (matSig !== lastMaterialSignature) {
+        lastMaterialSignature = matSig;
+        applyChipMaterialStack(stack, params.wavelengthNm, showOpticAxis);
+      }
 
       if (!isOpa) return overheadChanged;
 
@@ -1161,6 +1986,23 @@ export function createChipRig(): ChipRig {
       wgFacetInstanced.visible = is2DEndFire;
       surfaceGroup.visible = isUpward;
 
+      // Update traveling-wave phase-front shader uniforms every update (cheap uniform writes)
+      const opa = telemetry.opa;
+      const showWaves = params.showChipWaves !== false;
+      const powerFactor = THREE.MathUtils.clamp(
+        (Math.max(params.laserPowerMw, 0) / 10.0) * Math.max(telemetry.polarizerTransmission, 0),
+        0,
+        1.25,
+      );
+      wgWaveMatHandle.uniforms.uPhaseStep.value = opa.phaseStepZRad;
+      wgWaveMatHandle.uniforms.uWaveOpacity.value = showWaves
+        ? THREE.MathUtils.clamp(0.28 + 0.72 * Math.pow(powerFactor, 0.55), 0.15, 1.0)
+        : 0.0;
+
+      // Sync live BPM / FDTD / FDE DataTexture field overlays
+      const showChipFields = params.showChipFields !== false;
+      syncFieldOverlays(showChipFields, isUpward, cachedTopWgH, cachedSurfSpanX, cachedSurfSpanZ);
+
       // Dynamically split wafer height between unbroken terracotta Si handle and dark-slate SiO2 oxide stack
       // while keeping waferBottomY (6.96) and BOX top deck (wgBaseY = 7.47) 100% invariant!
       const activeHandleH = is2DEndFire ? 0.14 : handleH;
@@ -1170,7 +2012,6 @@ export function createChipRig(): ChipRig {
       boxLayerMesh.scale.y = activeBoxH;
       boxLayerMesh.position.y = waferBottomY + activeHandleH + activeBoxH * 0.5;
 
-      const opa = telemetry.opa;
       const sig = `${params.opaEmissionMode}|${params.opaArchitecture}|${params.opaTopology}|${opa.effectiveCountZ}|${opa.effectiveCountY}|${params.emitterPitchUm.toFixed(2)}|${opa.phaseStepZRad.toFixed(3)}|${opa.phaseStepYRad.toFixed(3)}|${params.wavelengthNm.toFixed(1)}|${telemetry.polarizerTransmission.toFixed(2)}`;
       if (sig === lastOpaSignature) return overheadChanged;
       lastOpaSignature = sig;
@@ -1258,7 +2099,7 @@ export function createChipRig(): ChipRig {
           dynamicWgContainer.remove(activeDynamicWgMesh);
           activeDynamicWgMesh.geometry.dispose();
         }
-        const freshMesh = new THREE.Mesh(built.geometry, mats.picWaveguideCore);
+        const freshMesh = new THREE.Mesh(built.geometry, wgWaveMatHandle.material);
         freshMesh.name = 'pic-dynamic-mmi-and-waveguides';
         freshMesh.castShadow = false;
         freshMesh.receiveShadow = true;
@@ -1267,6 +2108,11 @@ export function createChipRig(): ChipRig {
         activeDynamicWgMesh = freshMesh;
         cachedBusZs = built.busZs;
         cachedTraceW = built.traceW;
+        cachedTopWgH = topWgH;
+        cachedSurfSpanX = surfSpanX;
+        cachedSurfSpanZ = surfSpanZ;
+        rebuildMmiOverlayQuads(built.mmiRects, topWgH);
+        syncFieldOverlays(showChipFields, isUpward, topWgH, surfSpanX, surfSpanZ);
       }
 
       // 1. Update thin-film TiN phase-shifter electrodes aligned 1-to-1 atop the N exposed bus waveguides
@@ -1429,11 +2275,55 @@ export function createChipRig(): ChipRig {
       return overheadChanged;
     },
     dispose: () => {
+      unsubscribeFieldOverlays();
       if (activeDynamicWgMesh) {
         dynamicWgContainer.remove(activeDynamicWgMesh);
         activeDynamicWgMesh.geometry.dispose();
         activeDynamicWgMesh = null;
       }
+      while (mmiOverlayGroup.children.length > 0) {
+        const child = mmiOverlayGroup.children[0];
+        mmiOverlayGroup.remove(child);
+        if (child instanceof THREE.Mesh) {
+          child.geometry.dispose();
+        }
+      }
+      mmiDataTex?.dispose();
+      mmiDataTex = null;
+      fdtdFacetDataTex?.dispose();
+      fdtdFacetDataTex = null;
+      fdtdDieDataTex?.dispose();
+      fdtdDieDataTex = null;
+      fdeDataTex?.dispose();
+      fdeDataTex = null;
+
+      mmiOverlayMat.dispose();
+      fdtdFacetMat.dispose();
+      fdtdFacetGeo.dispose();
+      fdtdDieMat.dispose();
+      fdtdDieGeo.dispose();
+      fdeCrossSectionMat.dispose();
+      fdeCrossSectionGeo.dispose();
+
+      handleMat.dispose();
+      boxSideMat.dispose();
+      boxTopMat.dispose();
+      eoFilmMat.dispose();
+      topCladdingMat.dispose();
+      pdCoreMat.dispose();
+      wgFacetMat.dispose();
+      heaterMat.dispose();
+      opticAxisMat.dispose();
+      opticAxisHaloMat.dispose();
+      wgWaveMatHandle.material.dispose();
+
+      eoFilmMesh.geometry.dispose();
+      topCladdingMesh.geometry.dispose();
+      opticOriginSphere.geometry.dispose();
+      opticShaft.geometry.dispose();
+      opticHead.geometry.dispose();
+      opticHalo.geometry.dispose();
+
       overheadScreenRig.dispose();
     },
   };

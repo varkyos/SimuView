@@ -24,8 +24,11 @@ import {
   type Fdtd3dGridSpec,
   type FdtdSliceAxis,
 } from './fdtd3dGeometry';
+import type { ChipMaterialStack } from '../materials/materialLibrary';
 import type { FdtdLabConfig, FdtdNtffResult } from './fdtdEmitterSolver';
 import {
+  createAsyncMacrotaskScheduler,
+  DoubleBufferedStagingRing,
   FdtdGpuBufferPool,
   GPU_BUF_COPY_DST,
   GPU_BUF_COPY_SRC,
@@ -33,6 +36,8 @@ import {
   GPU_BUF_STORAGE,
   GPU_BUF_UNIFORM,
   GPU_MAP_READ,
+  type AsyncMacrotaskScheduler,
+  type DoubleBufferedStagingSlot,
   type FdtdGpuBufferLike,
   type FdtdGpuDeviceLike,
   type WebGpuFdtdContextInfo,
@@ -49,10 +54,30 @@ export interface Fdtd3dSliceFrame {
   stepCount: number;
 }
 
+export interface FdtdAsyncLoopOptions {
+  targetSteps: number;
+  batchSize?: number;
+  getSliceConfig: () => {
+    axis: FdtdSliceAxis;
+    sliceIndex: number;
+    mode: 'ez' | 'intensity';
+  };
+  onBatchSubmitted?: (stepCount: number, energy: number) => void;
+  onSliceReady?: (frame: Fdtd3dSliceFrame) => void;
+  onComplete?: (stepCount: number) => void;
+  onDiverged?: (energy: number) => void;
+}
+
+const STEPS_PER_SUBMIT = 50;
+const SLICE_READBACK_INTERVAL = 100;
 const STABILITY_CHECK_INTERVAL = 200;
 const ENERGY_DIVERGENCE_LIMIT = 1e12;
+const SIM_PARAMS_WORDS = 24;
+const SIM_PARAMS_BYTES = SIM_PARAMS_WORDS * 4;
 
 export class WebGpuFdtd3dSolver {
+  public static readonly STEPS_PER_SUBMIT = STEPS_PER_SUBMIT;
+
   private readonly ctx: WebGpuFdtdContextInfo;
   private readonly device: FdtdGpuDeviceLike;
   private readonly pool = new FdtdGpuBufferPool();
@@ -77,6 +102,7 @@ export class WebGpuFdtd3dSolver {
 
   private bufCa!: FdtdGpuBufferLike;
   private bufCb!: FdtdGpuBufferLike;
+  private bufMatE!: FdtdGpuBufferLike;
   private bufDa!: FdtdGpuBufferLike;
   private bufDb!: FdtdGpuBufferLike;
 
@@ -121,9 +147,10 @@ export class WebGpuFdtd3dSolver {
   private bufDftTopRead!: FdtdGpuBufferLike;
 
   private bufSliceOut!: FdtdGpuBufferLike;
-  private bufSliceRead!: FdtdGpuBufferLike;
+  private sliceStagingRing!: DoubleBufferedStagingRing;
   private bufEnergyBuckets!: FdtdGpuBufferLike;
-  private bufEnergyRead!: FdtdGpuBufferLike;
+  private energyStagingRing!: DoubleBufferedStagingRing;
+  private bufSimParamsBatch!: FdtdGpuBufferLike;
 
   // Compute pipelines & bind groups
   private pipeUpdateH!: { getBindGroupLayout(i: number): unknown };
@@ -163,10 +190,20 @@ export class WebGpuFdtd3dSolver {
   private bgAdePost0!: unknown;
   private bgAdePost1!: unknown;
 
-  // Uniform CPU staging buffer (24 x 4 = 96 bytes)
-  private readonly paramsData = new ArrayBuffer(96);
+  // Uniform CPU staging buffers (single-step 96 B + 50-step batched 4,800 B)
+  private readonly paramsData = new ArrayBuffer(SIM_PARAMS_BYTES);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly paramsF32 = new Float32Array(this.paramsData);
+  private readonly batchParamsData = new ArrayBuffer(STEPS_PER_SUBMIT * SIM_PARAMS_BYTES);
+  private readonly batchParamsU32 = new Uint32Array(this.batchParamsData);
+  private readonly batchParamsF32 = new Float32Array(this.batchParamsData);
+
+  // Async non-V-Sync loop & latest non-blocking slice state
+  private asyncScheduler: AsyncMacrotaskScheduler | null = null;
+  private asyncLoopActive = false;
+  private latestSliceFrame: Fdtd3dSliceFrame | null = null;
+  private onSliceReadyCallback: ((frame: Fdtd3dSliceFrame) => void) | null = null;
+  private onDivergedCallback: ((energy: number) => void) | null = null;
 
   // Cached DFT plane arrays on CPU (populated only on explicit NTFF readback)
   private dftInCpu!: Float32Array;
@@ -174,14 +211,19 @@ export class WebGpuFdtd3dSolver {
   private dftOutCpu!: Float32Array;
   private dftTopCpu!: Float32Array;
 
-  constructor(ctx: WebGpuFdtdContextInfo, config: FdtdLabConfig, grid: Fdtd3dGridSpec) {
+  constructor(
+    ctx: WebGpuFdtdContextInfo,
+    config: FdtdLabConfig,
+    grid: Fdtd3dGridSpec,
+    materialStack?: ChipMaterialStack,
+  ) {
     if (!ctx.available || !ctx.device) {
       throw new Error('WebGPU device is not available for 3D FDTD solver.');
     }
     this.ctx = ctx;
     this.device = ctx.device;
     this.config = { ...config };
-    this.geom = buildFdtd3dGeometry(config, grid);
+    this.geom = buildFdtd3dGeometry(config, grid, materialStack);
     this.compilePipelines();
     this.allocateAndUpload();
   }
@@ -248,14 +290,16 @@ export class WebGpuFdtd3dSolver {
     this.bufHy = this.pool.create(this.device, { label: 'Hy', size: totalBytes, usage: storageRW });
     this.bufHz = this.pool.create(this.device, { label: 'Hz', size: totalBytes, usage: storageRW });
 
-    // 2. Four separate material update coefficient storage buffers (Ca, Cb, Da, Db)
+    // 2. Material update coefficient storage buffers (Ca, Cb, anisotropic MatE vec4, Da, Db)
     this.bufCa = this.pool.create(this.device, { label: 'Ca', size: totalBytes, usage: storageRW });
     this.bufCb = this.pool.create(this.device, { label: 'Cb', size: totalBytes, usage: storageRW });
+    this.bufMatE = this.pool.create(this.device, { label: 'MatE', size: totalBytes * 4, usage: storageRW });
     this.bufDa = this.pool.create(this.device, { label: 'Da', size: totalBytes, usage: storageRW });
     this.bufDb = this.pool.create(this.device, { label: 'Db', size: totalBytes, usage: storageRW });
 
     this.device.queue.writeBuffer(this.bufCa, 0, this.geom.ca);
     this.device.queue.writeBuffer(this.bufCb, 0, this.geom.cb);
+    this.device.queue.writeBuffer(this.bufMatE, 0, this.geom.matE);
     this.device.queue.writeBuffer(this.bufDa, 0, this.geom.da);
     this.device.queue.writeBuffer(this.bufDb, 0, this.geom.db);
 
@@ -330,11 +374,16 @@ export class WebGpuFdtd3dSolver {
     this.device.queue.writeBuffer(this.bufSlabY, 0, slabDataY);
     this.device.queue.writeBuffer(this.bufSlabZ, 0, slabDataZ);
 
-    // 5. Simulation params uniform + 2D modal source buffer
+    // 5. Simulation params uniform + 50-step batched staging buffer + 2D modal source buffer
     this.bufSimParams = this.pool.create(this.device, {
       label: 'simParams',
-      size: this.paramsData.byteLength,
+      size: SIM_PARAMS_BYTES,
       usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+    });
+    this.bufSimParamsBatch = this.pool.create(this.device, {
+      label: 'simParamsBatch',
+      size: STEPS_PER_SUBMIT * SIM_PARAMS_BYTES,
+      usage: GPU_BUF_COPY_SRC | GPU_BUF_COPY_DST,
     });
 
     this.bufModeProfile = this.pool.create(this.device, {
@@ -428,30 +477,42 @@ export class WebGpuFdtd3dSolver {
     this.bufDftOutRead = this.pool.create(this.device, { label: 'dftOutRead', size: dftXBytes, usage: readUsage });
     this.bufDftTopRead = this.pool.create(this.device, { label: 'dftTopRead', size: dftTopBytes, usage: readUsage });
 
-    // 7. Live 2D slice output buffer + readback staging (sized for largest plane)
+    // 7. Live 2D slice output buffer + double-buffered async readback staging
     const maxPlaneBytes = Math.max(nx * ny, nx * nz, ny * nz) * 4;
     this.bufSliceOut = this.pool.create(this.device, {
       label: 'sliceOut',
       size: maxPlaneBytes,
       usage: GPU_BUF_STORAGE | GPU_BUF_COPY_SRC,
     });
-    this.bufSliceRead = this.pool.create(this.device, {
-      label: 'sliceRead',
+    const sliceRead0 = this.pool.create(this.device, {
+      label: 'sliceRead0',
       size: maxPlaneBytes,
       usage: readUsage,
     });
+    const sliceRead1 = this.pool.create(this.device, {
+      label: 'sliceRead1',
+      size: maxPlaneBytes,
+      usage: readUsage,
+    });
+    this.sliceStagingRing = new DoubleBufferedStagingRing([sliceRead0, sliceRead1]);
 
-    // 8. On-GPU stability energy reduction buckets (256 floats)
+    // 8. On-GPU stability energy reduction buckets + double-buffered async staging
     this.bufEnergyBuckets = this.pool.create(this.device, {
       label: 'energyBuckets',
       size: 256 * 4,
       usage: GPU_BUF_STORAGE | GPU_BUF_COPY_SRC,
     });
-    this.bufEnergyRead = this.pool.create(this.device, {
-      label: 'energyRead',
+    const energyRead0 = this.pool.create(this.device, {
+      label: 'energyRead0',
       size: 256 * 4,
       usage: readUsage,
     });
+    const energyRead1 = this.pool.create(this.device, {
+      label: 'energyRead1',
+      size: 256 * 4,
+      usage: readUsage,
+    });
+    this.energyStagingRing = new DoubleBufferedStagingRing([energyRead0, energyRead1]);
 
     this.createBindGroups();
     this.stepCount = 0;
@@ -493,7 +554,7 @@ export class WebGpuFdtd3dSolver {
       this.bufHy,
       this.bufHz,
     ]);
-    this.bgUpdateE1 = bg(this.pipeUpdateE, 1, [this.bufCa, this.bufCb]);
+    this.bgUpdateE1 = bg(this.pipeUpdateE, 1, [this.bufMatE]);
 
     this.bgCpmlHX = bg(this.pipeCpmlHX, 0, [
       this.bufSimParams,
@@ -630,7 +691,10 @@ export class WebGpuFdtd3dSolver {
     this.bgAdePost1 = bg(this.pipeAdePost, 1, [this.bufAdeState]);
   }
 
-  private writeParamsUniform(
+  private fillParamsInto(
+    u32: Uint32Array,
+    f32: Float32Array,
+    wordOffset: number,
     step: number,
     sliceAxis: FdtdSliceAxis,
     sliceIndex: number,
@@ -644,38 +708,51 @@ export class WebGpuFdtd3dSolver {
       ? this.geom.pulseParams.omega0Dt
       : (2 * Math.PI * this.geom.courant.c0DtUm) / lamUm;
 
-    this.paramsU32[0] = nx;
-    this.paramsU32[1] = ny;
-    this.paramsU32[2] = nz;
-    this.paramsU32[3] = pml;
-    this.paramsF32[4] = this.geom.courant.sx;
-    this.paramsF32[5] = this.geom.courant.sy;
-    this.paramsF32[6] = this.geom.courant.sz;
-    this.paramsF32[7] = omegaDt;
-    this.paramsU32[8] = step;
-    this.paramsU32[9] = this.geom.srcX;
-    this.paramsU32[10] = this.geom.inMonX;
-    this.paramsU32[11] = this.geom.refMonX;
-    this.paramsU32[12] = this.geom.outMonX;
-    this.paramsU32[13] = this.geom.topMonY;
-    this.paramsU32[14] = sliceAxis === 'xy' ? 0 : sliceAxis === 'xz' ? 1 : 2;
-    this.paramsU32[15] = sliceIndex;
-    this.paramsU32[16] = sliceMode === 'ez' ? 0 : 1;
-    this.paramsU32[17] = 0; // Ez polarization
-    this.paramsF32[18] = 60.0; // smooth raised-cosine ramp steps
-    this.paramsF32[19] = isPulse ? 1.15 : 0.55; // soft source drive amplitude
-    this.paramsU32[20] = isPulse ? 1 : 0;
-    this.paramsF32[21] = this.geom.pulseParams.t0Steps;
-    this.paramsF32[22] = this.geom.pulseParams.tauSteps;
-    this.paramsU32[23] = this.geom.metalVoxelCount;
+    u32[wordOffset + 0] = nx;
+    u32[wordOffset + 1] = ny;
+    u32[wordOffset + 2] = nz;
+    u32[wordOffset + 3] = pml;
+    f32[wordOffset + 4] = this.geom.courant.sx;
+    f32[wordOffset + 5] = this.geom.courant.sy;
+    f32[wordOffset + 6] = this.geom.courant.sz;
+    f32[wordOffset + 7] = omegaDt;
+    u32[wordOffset + 8] = step;
+    u32[wordOffset + 9] = this.geom.srcX;
+    u32[wordOffset + 10] = this.geom.inMonX;
+    u32[wordOffset + 11] = this.geom.refMonX;
+    u32[wordOffset + 12] = this.geom.outMonX;
+    u32[wordOffset + 13] = this.geom.topMonY;
+    u32[wordOffset + 14] = sliceAxis === 'xy' ? 0 : sliceAxis === 'xz' ? 1 : 2;
+    u32[wordOffset + 15] = sliceIndex;
+    u32[wordOffset + 16] = sliceMode === 'ez' ? 0 : 1;
+    u32[wordOffset + 17] = this.geom.sourcePol; // 0 = Ez (TE), 1 = Ey (TM)
+    f32[wordOffset + 18] = 60.0; // smooth raised-cosine ramp steps
+    f32[wordOffset + 19] = isPulse ? 1.15 : 0.55; // soft source drive amplitude
+    u32[wordOffset + 20] = isPulse ? 1 : 0;
+    f32[wordOffset + 21] = this.geom.pulseParams.t0Steps;
+    f32[wordOffset + 22] = this.geom.pulseParams.tauSteps;
+    u32[wordOffset + 23] = this.geom.metalVoxelCount;
+  }
 
+  private writeParamsUniform(
+    step: number,
+    sliceAxis: FdtdSliceAxis,
+    sliceIndex: number,
+    sliceMode: 'ez' | 'intensity',
+  ): void {
+    this.fillParamsInto(this.paramsU32, this.paramsF32, 0, step, sliceAxis, sliceIndex, sliceMode);
     this.device.queue.writeBuffer(this.bufSimParams, 0, this.paramsU32);
   }
 
   /**
-   * Advances the 3D WebGPU FDTD simulation by `numSteps` leapfrog iterations.
-   * Performs the on-GPU field-energy stability guard every 200 steps and aborts
-   * cleanly (freeing all VRAM) if divergence is detected.
+   * Advances the 3D WebGPU FDTD simulation by `numSteps` leapfrog iterations,
+   * encoding up to 50 consecutive steps into a single GPUCommandEncoder per
+   * queue.submit() call.
+   *
+   * Live 2D slices (every ~100 steps) and field-energy stability checks (every
+   * 200 steps) are copied into double-buffered staging buffers and read back
+   * asynchronously without ever calling `await buffer.mapAsync()` inside the
+   * time-stepping loop.
    */
   public async stepBatch(
     numSteps: number,
@@ -683,19 +760,21 @@ export class WebGpuFdtd3dSolver {
     sliceIndex?: number,
     sliceMode: 'ez' | 'intensity' = 'ez',
   ): Promise<{ diverged: boolean; energy: number }> {
-    if (this.isDisposed() || this.diverged) {
+    if (this.isDisposed() || this.diverged || numSteps <= 0) {
       return { diverged: this.diverged, energy: this.lastEnergy };
     }
 
     const { nx, ny, nz, pmlCells } = this.geom.grid;
     const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
-    const defSliceIdx =
+    const maxIdx = sliceAxis === 'xy' ? nz - 1 : sliceAxis === 'xz' ? ny - 1 : nx - 1;
+    const rawSliceIdx =
       sliceIndex ??
       (sliceAxis === 'xy'
         ? Math.floor(nz / 2)
         : sliceAxis === 'xz'
           ? Math.floor(ny / 2)
           : Math.floor(nx / 2));
+    const defSliceIdx = Math.max(0, Math.min(maxIdx, rawSliceIdx));
 
     const wgX = Math.ceil(nx / 8);
     const wgY = Math.ceil(ny / 8);
@@ -707,132 +786,318 @@ export class WebGpuFdtd3dSolver {
     const wgSrcY = Math.ceil(nz / 8);
     const wgTopX = Math.ceil(nx / 8);
     const wgTopY = Math.ceil(nz / 8);
+    const wgAde = Math.ceil(this.geom.metalVoxelCount / 128);
+    const dftStart = this.geom.sourceMode === 'broadband-pulse' ? 0 : this.dftStartStep;
 
-    for (let s = 0; s < numSteps; s += 1) {
-      if (this.isDisposed() || this.diverged) break;
+    let stepsRemaining = numSteps;
+    while (stepsRemaining > 0 && !this.isDisposed() && !this.diverged) {
+      const batchLen = Math.min(STEPS_PER_SUBMIT, stepsRemaining);
+      const startStep = this.stepCount;
 
-      const curStep = this.stepCount;
-      this.writeParamsUniform(curStep, sliceAxis, defSliceIdx, sliceMode);
-
-      const enc = this.device.createCommandEncoder({ label: `fdtd3d-step-${curStep}` });
-
-      // 1. Update H + 12-cell CPML H
-      const passH = enc.beginComputePass();
-      passH.setPipeline(this.pipeUpdateH);
-      passH.setBindGroup(0, this.bgUpdateH0);
-      passH.setBindGroup(1, this.bgUpdateH1);
-      passH.dispatchWorkgroups(wgX, wgY, wgZ);
-
-      passH.setPipeline(this.pipeCpmlHX);
-      passH.setBindGroup(0, this.bgCpmlHX);
-      passH.dispatchWorkgroups(wgPml2X, wgY, wgZ);
-
-      passH.setPipeline(this.pipeCpmlHY);
-      passH.setBindGroup(0, this.bgCpmlHY);
-      passH.dispatchWorkgroups(wgX, wgPml2Y, wgZ);
-
-      passH.setPipeline(this.pipeCpmlHZ);
-      passH.setBindGroup(0, this.bgCpmlHZ);
-      passH.dispatchWorkgroups(wgX, wgY, wgPml2Z);
-      passH.end();
-
-      // 2. Sparse ADE Save E^n -> Update E -> 12-cell CPML E -> Sparse ADE Finalize -> Source -> Multi-Freq DFT
-      const passE = enc.beginComputePass();
-      const wgAde = Math.ceil(this.geom.metalVoxelCount / 128);
-      if (this.geom.metalVoxelCount > 0) {
-        passE.setPipeline(this.pipeAdePre);
-        passE.setBindGroup(0, this.bgAdePre);
-        passE.dispatchWorkgroups(wgAde, 1, 1);
+      // Pack all `batchLen` step uniforms once and upload to the GPU staging buffer
+      for (let k = 0; k < batchLen; k += 1) {
+        this.fillParamsInto(
+          this.batchParamsU32,
+          this.batchParamsF32,
+          k * SIM_PARAMS_WORDS,
+          startStep + k,
+          sliceAxis,
+          defSliceIdx,
+          sliceMode,
+        );
       }
+      this.device.queue.writeBuffer(
+        this.bufSimParamsBatch,
+        0,
+        this.batchParamsU32,
+        0,
+        batchLen * SIM_PARAMS_WORDS,
+      );
 
-      passE.setPipeline(this.pipeUpdateE);
-      passE.setBindGroup(0, this.bgUpdateE0);
-      passE.setBindGroup(1, this.bgUpdateE1);
-      passE.dispatchWorkgroups(wgX, wgY, wgZ);
+      // Encode all `batchLen` FDTD leapfrog steps into ONE GPUCommandEncoder
+      const enc = this.device.createCommandEncoder({
+        label: `fdtd3d-batch-${startStep}-${startStep + batchLen - 1}`,
+      });
 
-      passE.setPipeline(this.pipeCpmlEX);
-      passE.setBindGroup(0, this.bgCpmlEX);
-      passE.dispatchWorkgroups(wgPml2X, wgY, wgZ);
+      for (let k = 0; k < batchLen; k += 1) {
+        const curStep = startStep + k;
+        enc.copyBufferToBuffer(
+          this.bufSimParamsBatch,
+          k * SIM_PARAMS_BYTES,
+          this.bufSimParams,
+          0,
+          SIM_PARAMS_BYTES,
+        );
 
-      passE.setPipeline(this.pipeCpmlEY);
-      passE.setBindGroup(0, this.bgCpmlEY);
-      passE.dispatchWorkgroups(wgX, wgPml2Y, wgZ);
+        // 1. Update H + 12-cell CPML H
+        const passH = enc.beginComputePass();
+        passH.setPipeline(this.pipeUpdateH);
+        passH.setBindGroup(0, this.bgUpdateH0);
+        passH.setBindGroup(1, this.bgUpdateH1);
+        passH.dispatchWorkgroups(wgX, wgY, wgZ);
 
-      passE.setPipeline(this.pipeCpmlEZ);
-      passE.setBindGroup(0, this.bgCpmlEZ);
-      passE.dispatchWorkgroups(wgX, wgY, wgPml2Z);
+        passH.setPipeline(this.pipeCpmlHX);
+        passH.setBindGroup(0, this.bgCpmlHX);
+        passH.dispatchWorkgroups(wgPml2X, wgY, wgZ);
 
-      if (this.geom.metalVoxelCount > 0) {
-        passE.setPipeline(this.pipeAdePost);
-        passE.setBindGroup(0, this.bgAdePost0);
-        passE.setBindGroup(1, this.bgAdePost1);
-        passE.dispatchWorkgroups(wgAde, 1, 1);
-      }
+        passH.setPipeline(this.pipeCpmlHY);
+        passH.setBindGroup(0, this.bgCpmlHY);
+        passH.dispatchWorkgroups(wgX, wgPml2Y, wgZ);
 
-      passE.setPipeline(this.pipeInjectSource);
-      passE.setBindGroup(0, this.bgSource);
-      passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
+        passH.setPipeline(this.pipeCpmlHZ);
+        passH.setBindGroup(0, this.bgCpmlHZ);
+        passH.dispatchWorkgroups(wgX, wgY, wgPml2Z);
+        passH.end();
 
-      const dftStart = this.geom.sourceMode === 'broadband-pulse' ? 0 : this.dftStartStep;
-      if (curStep >= dftStart) {
-        passE.setPipeline(this.pipeDftX);
-        passE.setBindGroup(0, this.bgDftX);
-        passE.setBindGroup(1, this.bgDftX1);
+        // 2. Sparse ADE Save E^n -> Update E -> 12-cell CPML E -> Sparse ADE Finalize -> Source -> Multi-Freq DFT
+        const passE = enc.beginComputePass();
+        if (this.geom.metalVoxelCount > 0) {
+          passE.setPipeline(this.pipeAdePre);
+          passE.setBindGroup(0, this.bgAdePre);
+          passE.dispatchWorkgroups(wgAde, 1, 1);
+        }
+
+        passE.setPipeline(this.pipeUpdateE);
+        passE.setBindGroup(0, this.bgUpdateE0);
+        passE.setBindGroup(1, this.bgUpdateE1);
+        passE.dispatchWorkgroups(wgX, wgY, wgZ);
+
+        passE.setPipeline(this.pipeCpmlEX);
+        passE.setBindGroup(0, this.bgCpmlEX);
+        passE.dispatchWorkgroups(wgPml2X, wgY, wgZ);
+
+        passE.setPipeline(this.pipeCpmlEY);
+        passE.setBindGroup(0, this.bgCpmlEY);
+        passE.dispatchWorkgroups(wgX, wgPml2Y, wgZ);
+
+        passE.setPipeline(this.pipeCpmlEZ);
+        passE.setBindGroup(0, this.bgCpmlEZ);
+        passE.dispatchWorkgroups(wgX, wgY, wgPml2Z);
+
+        if (this.geom.metalVoxelCount > 0) {
+          passE.setPipeline(this.pipeAdePost);
+          passE.setBindGroup(0, this.bgAdePost0);
+          passE.setBindGroup(1, this.bgAdePost1);
+          passE.dispatchWorkgroups(wgAde, 1, 1);
+        }
+
+        passE.setPipeline(this.pipeInjectSource);
+        passE.setBindGroup(0, this.bgSource);
         passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
 
-        if (this.geom.isUpwardRadiator) {
-          passE.setPipeline(this.pipeDftTopY);
-          passE.setBindGroup(0, this.bgDftTopY);
-          passE.setBindGroup(1, this.bgDftTopY1);
-          passE.dispatchWorkgroups(wgTopX, wgTopY, 1);
+        if (curStep >= dftStart) {
+          passE.setPipeline(this.pipeDftX);
+          passE.setBindGroup(0, this.bgDftX);
+          passE.setBindGroup(1, this.bgDftX1);
+          passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
+
+          if (this.geom.isUpwardRadiator) {
+            passE.setPipeline(this.pipeDftTopY);
+            passE.setBindGroup(0, this.bgDftTopY);
+            passE.setBindGroup(1, this.bgDftTopY1);
+            passE.dispatchWorkgroups(wgTopX, wgTopY, 1);
+          }
+          this.dftSamples += 1;
         }
-        this.dftSamples += 1;
+        passE.end();
       }
-      passE.end();
+
+      const endStep = startStep + batchLen;
+
+      // Non-blocking double-buffered slice copy every ~100 steps
+      let pendingSliceSlot: DoubleBufferedStagingSlot | null = null;
+      const sliceWidth = sliceAxis === 'yz' ? ny : nx;
+      const sliceHeight = sliceAxis === 'xy' ? ny : nz;
+      const sliceByteLen = sliceWidth * sliceHeight * 4;
+      if (Math.floor(endStep / SLICE_READBACK_INTERVAL) > Math.floor(startStep / SLICE_READBACK_INTERVAL)) {
+        pendingSliceSlot = this.sliceStagingRing.acquireIdleSlot();
+        if (pendingSliceSlot) {
+          const passSlice = enc.beginComputePass();
+          passSlice.setPipeline(this.pipeExtractSlice);
+          passSlice.setBindGroup(0, this.bgSlice);
+          passSlice.dispatchWorkgroups(Math.ceil(sliceWidth / 8), Math.ceil(sliceHeight / 8), 1);
+          passSlice.end();
+          enc.copyBufferToBuffer(this.bufSliceOut, 0, pendingSliceSlot.buffer, 0, sliceByteLen);
+        }
+      }
+
+      // Non-blocking double-buffered energy stability copy every 200 steps
+      let pendingEnergySlot: DoubleBufferedStagingSlot | null = null;
+      if (Math.floor(endStep / STABILITY_CHECK_INTERVAL) > Math.floor(startStep / STABILITY_CHECK_INTERVAL)) {
+        pendingEnergySlot = this.energyStagingRing.acquireIdleSlot();
+        if (pendingEnergySlot) {
+          const passEnergy = enc.beginComputePass();
+          passEnergy.setPipeline(this.pipeEnergyGuard);
+          passEnergy.setBindGroup(0, this.bgEnergy);
+          passEnergy.dispatchWorkgroups(1, 1, 1);
+          passEnergy.end();
+          enc.copyBufferToBuffer(this.bufEnergyBuckets, 0, pendingEnergySlot.buffer, 0, 256 * 4);
+        }
+      }
 
       this.device.queue.submit([enc.finish()]);
-      this.stepCount += 1;
+      this.stepCount = endStep;
+      stepsRemaining -= batchLen;
 
-      // On-GPU field-energy stability guard every 200 steps
-      if (this.stepCount > 0 && this.stepCount % STABILITY_CHECK_INTERVAL === 0) {
-        const energy = await this.sampleStabilityEnergy();
-        this.lastEnergy = energy;
-        if (!Number.isFinite(energy) || energy > ENERGY_DIVERGENCE_LIMIT) {
-          this.diverged = true;
-          this.dispose();
-          return { diverged: true, energy };
-        }
+      // Kick off non-blocking async readbacks without stalling the next GPU dispatch batch
+      if (pendingSliceSlot) {
+        this.kickAsyncSliceReadback(
+          pendingSliceSlot,
+          sliceAxis,
+          defSliceIdx,
+          sliceWidth,
+          sliceHeight,
+          sliceByteLen,
+          endStep,
+        );
+      }
+      if (pendingEnergySlot) {
+        this.kickAsyncEnergyReadback(pendingEnergySlot);
       }
     }
 
     return { diverged: this.diverged, energy: this.lastEnergy };
   }
 
-  private async sampleStabilityEnergy(): Promise<number> {
-    if (this.isDisposed()) return 0;
-    const enc = this.device.createCommandEncoder({ label: 'fdtd3d-energy-guard' });
-    const pass = enc.beginComputePass();
-    pass.setPipeline(this.pipeEnergyGuard);
-    pass.setBindGroup(0, this.bgEnergy);
-    pass.dispatchWorkgroups(1, 1, 1);
-    pass.end();
-    enc.copyBufferToBuffer(this.bufEnergyBuckets, 0, this.bufEnergyRead, 0, 256 * 4);
-    this.device.queue.submit([enc.finish()]);
-
-    await this.bufEnergyRead.mapAsync(GPU_MAP_READ);
-    if (this.isDisposed()) return 0;
-    const buckets = new Float32Array(this.bufEnergyRead.getMappedRange());
-    let sum = 0;
-    for (let i = 0; i < buckets.length; i += 1) {
-      const v = buckets[i];
-      if (!Number.isFinite(v)) {
-        this.bufEnergyRead.unmap();
-        return Number.POSITIVE_INFINITY;
+  private kickAsyncSliceReadback(
+    slot: DoubleBufferedStagingSlot,
+    axis: FdtdSliceAxis,
+    sliceIndex: number,
+    width: number,
+    height: number,
+    byteLen: number,
+    capturedStep: number,
+  ): void {
+    const promise = (async () => {
+      await slot.buffer.mapAsync(GPU_MAP_READ, 0, byteLen);
+      if (this.isDisposed()) {
+        try {
+          slot.buffer.unmap();
+        } catch {
+          // Ignore
+        }
+        return;
       }
-      sum += v;
+      const fieldData = new Float32Array(slot.buffer.getMappedRange(0, byteLen)).slice();
+      slot.buffer.unmap();
+
+      const { nx, ny, nz } = this.geom.grid;
+      const nSlice = extract2dRefractiveSlice(this.geom.nMap, nx, ny, nz, axis, sliceIndex).data;
+      const metalSlice = extract2dMetalSlice(this.geom.metalMap, nx, ny, nz, axis, sliceIndex).data;
+      const frame: Fdtd3dSliceFrame = {
+        axis,
+        sliceIndex,
+        width,
+        height,
+        fieldData,
+        nSlice,
+        metalSlice,
+        stepCount: capturedStep,
+      };
+      this.latestSliceFrame = frame;
+      this.onSliceReadyCallback?.(frame);
+    })();
+    this.sliceStagingRing.markInFlight(slot, promise);
+  }
+
+  private kickAsyncEnergyReadback(slot: DoubleBufferedStagingSlot): void {
+    const promise = (async () => {
+      await slot.buffer.mapAsync(GPU_MAP_READ);
+      if (this.isDisposed()) {
+        try {
+          slot.buffer.unmap();
+        } catch {
+          // Ignore
+        }
+        return;
+      }
+      const buckets = new Float32Array(slot.buffer.getMappedRange());
+      let sum = 0;
+      for (let i = 0; i < buckets.length; i += 1) {
+        const v = buckets[i];
+        if (!Number.isFinite(v)) {
+          sum = Number.POSITIVE_INFINITY;
+          break;
+        }
+        sum += v;
+      }
+      slot.buffer.unmap();
+      this.lastEnergy = sum;
+      if (!Number.isFinite(sum) || sum > ENERGY_DIVERGENCE_LIMIT) {
+        this.diverged = true;
+        this.stopAsyncLoop();
+        this.onDivergedCallback?.(sum);
+        this.dispose();
+      }
+    })();
+    this.energyStagingRing.markInFlight(slot, promise);
+  }
+
+  public getLatestSlice(): Fdtd3dSliceFrame | null {
+    return this.latestSliceFrame;
+  }
+
+  public isAsyncLoopRunning(): boolean {
+    return this.asyncLoopActive;
+  }
+
+  /**
+   * Runs the FDTD solver asynchronously via `MessageChannel` / `setTimeout(..., 0)`
+   * without throttling to the 60 Hz display refresh rate (`requestAnimationFrame`).
+   */
+  public startAsyncLoop(options: FdtdAsyncLoopOptions): void {
+    this.stopAsyncLoop();
+    if (this.isDisposed() || this.diverged) return;
+
+    const batchSize = Math.max(1, options.batchSize ?? STEPS_PER_SUBMIT);
+    this.onSliceReadyCallback = options.onSliceReady ?? null;
+    this.onDivergedCallback = options.onDiverged ?? null;
+    this.asyncLoopActive = true;
+    const scheduler = createAsyncMacrotaskScheduler();
+    this.asyncScheduler = scheduler;
+
+    const runTick = () => {
+      if (!this.asyncLoopActive || this.isDisposed() || this.diverged) {
+        this.stopAsyncLoop();
+        return;
+      }
+      const remaining = options.targetSteps - this.stepCount;
+      if (remaining <= 0) {
+        this.stopAsyncLoop();
+        options.onComplete?.(this.stepCount);
+        return;
+      }
+
+      const { axis, sliceIndex, mode } = options.getSliceConfig();
+      const stepsThisBatch = Math.min(batchSize, remaining);
+      void this.stepBatch(stepsThisBatch, axis, sliceIndex, mode).then((res) => {
+        if (!this.asyncLoopActive || this.isDisposed()) return;
+        if (res.diverged) {
+          this.stopAsyncLoop();
+          options.onDiverged?.(res.energy);
+          return;
+        }
+        options.onBatchSubmitted?.(this.stepCount, res.energy);
+        if (this.stepCount >= options.targetSteps) {
+          this.stopAsyncLoop();
+          options.onComplete?.(this.stepCount);
+          return;
+        }
+        scheduler.schedule(runTick);
+      });
+    };
+
+    scheduler.schedule(runTick);
+  }
+
+  public stopAsyncLoop(): void {
+    this.asyncLoopActive = false;
+    if (this.asyncScheduler) {
+      this.asyncScheduler.dispose();
+      this.asyncScheduler = null;
     }
-    this.bufEnergyRead.unmap();
-    return sum;
+    this.onSliceReadyCallback = null;
+    this.onDivergedCallback = null;
   }
 
   /**
@@ -853,6 +1118,9 @@ export class WebGpuFdtd3dSolver {
     const clampedIdx = Math.max(0, Math.min(maxIdx, sliceIndex));
     const byteLen = width * height * 4;
 
+    const slot = await this.sliceStagingRing.acquireSlotOrWait();
+    if (!slot || this.isDisposed()) return null;
+
     this.writeParamsUniform(this.stepCount, axis, clampedIdx, mode);
 
     const enc = this.device.createCommandEncoder({ label: 'fdtd3d-slice' });
@@ -861,13 +1129,13 @@ export class WebGpuFdtd3dSolver {
     pass.setBindGroup(0, this.bgSlice);
     pass.dispatchWorkgroups(Math.ceil(width / 8), Math.ceil(height / 8), 1);
     pass.end();
-    enc.copyBufferToBuffer(this.bufSliceOut, 0, this.bufSliceRead, 0, byteLen);
+    enc.copyBufferToBuffer(this.bufSliceOut, 0, slot.buffer, 0, byteLen);
     this.device.queue.submit([enc.finish()]);
 
-    await this.bufSliceRead.mapAsync(GPU_MAP_READ, 0, byteLen);
+    await slot.buffer.mapAsync(GPU_MAP_READ, 0, byteLen);
     if (this.isDisposed()) return null;
-    const fieldData = new Float32Array(this.bufSliceRead.getMappedRange(0, byteLen)).slice();
-    this.bufSliceRead.unmap();
+    const fieldData = new Float32Array(slot.buffer.getMappedRange(0, byteLen)).slice();
+    slot.buffer.unmap();
 
     const nSlice = extract2dRefractiveSlice(this.geom.nMap, nx, ny, nz, axis, clampedIdx).data;
     const metalSlice = extract2dMetalSlice(this.geom.metalMap, nx, ny, nz, axis, clampedIdx).data;
@@ -947,6 +1215,7 @@ export class WebGpuFdtd3dSolver {
    */
   public dispose(): void {
     if (this.disposed) return;
+    this.stopAsyncLoop();
     this.disposed = true;
     this.pool.destroyAll();
   }

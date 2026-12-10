@@ -1,3 +1,4 @@
+import type { ChipMaterialStack } from '../physics/materials/materialLibrary';
 import type { PhysicsMode, SpatialModeType } from '../physics/primitives';
 import type { CircuitSolverResult, WaterfallStage } from '../physics/solver/circuitSolver';
 
@@ -165,6 +166,14 @@ export interface OpticalParams {
   scanMode: OpaScanMode;
   showLobeShell: boolean;
   showPhaseFronts: boolean;
+  /** Active foundry material & birefringence stack for 3D chip + Maxwell solvers. */
+  chipMaterialStack?: ChipMaterialStack;
+  /** Show live animated traveling-wave phase fronts directly on 3D chip waveguides. */
+  showChipWaves?: boolean;
+  /** Show projected 2D/3D BPM, FDE, and FDTD field DataTexture overlays on 3D chip components. */
+  showChipFields?: boolean;
+  /** Show birefringent crystal optic-axis indicator on the 3D chip die. */
+  showOpticAxis?: boolean;
 }
 
 export interface GratingLobeInfo {

@@ -17,6 +17,14 @@ import {
   type SimuViewCircuit,
 } from '../circuit';
 import type { OpticalParams } from '../types/optics';
+import type { CanonicalCompactModel } from '../physics/cosim/compactModel';
+import {
+  getCompactModelById,
+  getCompactRegistryVersion,
+  getNodeBoundModelId,
+  resolveTransitionCompactModel,
+  subscribeCompactModelRegistry,
+} from '../physics/cosim/compactModelRegistry';
 import {
   getMediumColor,
   getPortColor,
@@ -216,6 +224,27 @@ function formatBranchPower(powerMw: number): string {
   return `${(powerMw * 1000).toFixed(0)} µW`;
 }
 
+function getModelSourcePillTag(source: CanonicalCompactModel['source']): string {
+  switch (source) {
+    case 'simuview-fdtd':
+      return 'FDTD';
+    case 'simuview-fde':
+      return 'FDE';
+    case 'simuview-bpm':
+      return 'BPM';
+    case 'lumerical':
+      return 'LUM';
+    case 'tidy3d':
+      return 'T3D';
+    case 'touchstone':
+      return 'SNP';
+    case 'csv':
+      return 'CSV';
+    case 'canonical-json':
+      return 'SIM';
+  }
+}
+
 function getPortWorldMm(
   node: CircuitNode,
   port: OpticalPortSpec
@@ -252,9 +281,16 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
   const [hoveredPortKey, setHoveredPortKey] = useState<string | null>(null);
   const [hoveredLabelNodeId, setHoveredLabelNodeId] = useState<string | null>(null);
   const [isPanning, setIsPanning] = useState(false);
+  const [regVer, setRegVer] = useState(() => getCompactRegistryVersion());
 
   const dragNodeRef = useRef<DragNodeState | null>(null);
   const panRef = useRef<PanState | null>(null);
+
+  useEffect(() => {
+    return subscribeCompactModelRegistry(() => {
+      setRegVer(getCompactRegistryVersion());
+    });
+  }, []);
 
   // Cancel active wiring when Escape or external reset token increments
   useEffect(() => {
@@ -1213,6 +1249,91 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
                     </text>
                   </g>
                 )}
+
+                {/* Clickable Sim-Linked / Coupling Loss Wire Pill */}
+                {(() => {
+                  void regVer;
+                  const boundEnd = resolveTransitionCompactModel(conn.id, 'end');
+                  const boundStart = resolveTransitionCompactModel(conn.id, 'start');
+                  const boundTrans = boundEnd ?? boundStart;
+                  const hasNonAnalyticFallback =
+                    conn.transitionEnd?.mode === 'manual' ||
+                    conn.transitionEnd?.mode === 'numerical-table' ||
+                    conn.transitionStart?.mode === 'manual' ||
+                    conn.transitionStart?.mode === 'numerical-table';
+                  const isFiberToChip = conn.medium === 'fiber-uhna3';
+
+                  if (!boundTrans && !hasNonAnalyticFallback && !isFiberToChip) {
+                    return null;
+                  }
+                  if (mid.totalLen <= 22) return null;
+
+                  const liveLossDb =
+                    compiled.solverResult?.linkSnapshots?.[conn.id]?.lossDb ??
+                    compiled.solverResult?.connectionLossDb?.[conn.id] ??
+                    boundTrans?.diagnostics.lossAt1550Db;
+
+                  const isSim = Boolean(boundTrans);
+                  const prefix = boundTrans
+                    ? getModelSourcePillTag(boundTrans.source)
+                    : 'Coupling';
+                  const pillLabel =
+                    typeof liveLossDb === 'number' && Number.isFinite(liveLossDb)
+                      ? `${prefix} ${liveLossDb.toFixed(1)} dB`
+                      : prefix;
+                  const pillW = Math.max(44, pillLabel.length * 4.5 + 10);
+                  const pillStroke = isSim
+                    ? boundTrans!.source.startsWith('simuview-')
+                      ? '#34d399'
+                      : '#38bdf8'
+                    : '#f59e0b';
+                  const pillTextColor = isSim
+                    ? boundTrans!.source.startsWith('simuview-')
+                      ? '#6ee7b7'
+                      : '#7dd3fc'
+                    : '#fde68a';
+
+                  return (
+                    <g
+                      transform={`translate(${mid.x}, ${mid.z + 11})`}
+                      className={`dsg-wire-pill${isSim ? ' is-sim' : ' is-analytic'}`}
+                      style={{ cursor: 'pointer' }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setWiringFrom(null);
+                        onSelectNode(null);
+                        onSelectConnection(conn.id);
+                      }}
+                    >
+                      <title>
+                        {boundTrans
+                          ? `Linked: ${boundTrans.name} (${boundTrans.source}) — Click to inspect link`
+                          : `Coupling transition (${conn.transitionEnd?.mode ?? 'analytic'}) — Click to inspect link`}
+                      </title>
+                      <rect
+                        x={-pillW * 0.5}
+                        y={-6.5}
+                        width={pillW}
+                        height={13}
+                        rx={4}
+                        fill="rgba(7, 11, 20, 0.94)"
+                        stroke={isSelected ? '#ffffff' : pillStroke}
+                        strokeWidth={isSelected ? 1.1 : 0.8}
+                      />
+                      <text
+                        x={0}
+                        y={2.2}
+                        textAnchor="middle"
+                        fill={pillTextColor}
+                        fontSize={6.6}
+                        fontWeight={700}
+                        fontFamily="JetBrains Mono, ui-monospace, monospace"
+                      >
+                        {pillLabel}
+                      </text>
+                    </g>
+                  );
+                })()}
               </g>
             );
           })}
@@ -1319,6 +1440,50 @@ export const CircuitCanvas2D: React.FC<CircuitCanvas2DProps> = ({
                     );
                   })}
                 </g>
+
+                {/* Sim-Linked Compact Model Pill on Node */}
+                {(() => {
+                  void regVer;
+                  const boundId = getNodeBoundModelId(node.id);
+                  const boundModel = boundId ? getCompactModelById(boundId) : undefined;
+                  if (!boundModel) return null;
+                  const tag = getModelSourcePillTag(boundModel.source);
+                  const isLab = boundModel.source.startsWith('simuview-');
+                  const halfWNode = Math.max(item.footprintMm.width * 0.5, 10);
+                  const pillW = Math.max(24, tag.length * 4.8 + 8);
+                  const strokeCol = isLab ? '#34d399' : '#38bdf8';
+                  const textCol = isLab ? '#6ee7b7' : '#7dd3fc';
+                  return (
+                    <g
+                      transform={`translate(${halfWNode - pillW * 0.25}, ${-halfDepth - 6})`}
+                      className="dsg-wire-pill is-sim"
+                      pointerEvents="none"
+                    >
+                      <title>{`Sim-Linked: ${boundModel.name} (${boundModel.source})`}</title>
+                      <rect
+                        x={-pillW * 0.5}
+                        y={-6}
+                        width={pillW}
+                        height={11.5}
+                        rx={3.5}
+                        fill="rgba(7, 11, 20, 0.94)"
+                        stroke={strokeCol}
+                        strokeWidth={0.85}
+                      />
+                      <text
+                        x={0}
+                        y={2}
+                        textAnchor="middle"
+                        fill={textCol}
+                        fontSize={6.4}
+                        fontWeight={700}
+                        fontFamily="JetBrains Mono, ui-monospace, monospace"
+                      >
+                        {tag}
+                      </text>
+                    </g>
+                  );
+                })()}
 
                 {/* Unrotated crisp schematic label below component (hoverable for live Input/Output Loss) */}
                 <g

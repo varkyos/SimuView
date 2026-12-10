@@ -22,19 +22,54 @@ import {
   FastForward,
   FlaskConical,
   Layers,
+  Link2,
   Pause,
   PenTool,
   Play,
   Radio,
   RotateCcw,
+  Save,
   Sliders,
   Sparkles,
+  Target,
+  Unlink,
   Waves,
   Zap,
 } from 'lucide-react';
 import { getCatalogItem } from '../catalog';
 import { resolveNodePhysics } from '../catalog/skinPresets';
 import type { CircuitNode, SimuViewCircuit } from '../circuit';
+import type { CanonicalCompactModel, TflnBindingRole } from '../physics/cosim/compactModel';
+import {
+  bindCompactModelToNode,
+  bindCompactModelToTflnRole,
+  bindCompactModelToTransition,
+  getCompactModelById,
+  getCompactRegistryVersion,
+  getNodeBoundModelId,
+  getTflnRoleBoundModel,
+  getTransitionBoundModelId,
+  registerExternalCompactModel,
+  subscribeCompactModelRegistry,
+  unbindCompactModelFromTransition,
+  type TransitionEnd,
+} from '../physics/cosim/compactModelRegistry';
+import {
+  buildBpmLabCompactModel,
+  buildFdeLabCompactModel,
+  buildFdtdFarFieldModel,
+  buildFdtdLabCompactModel,
+  buildFdtdSMatrixModel,
+} from '../physics/cosim/labModelBuilders';
+import { publishFieldOverlay } from '../physics/cosim/fieldOverlayStore';
+import {
+  createDefaultChipMaterialStack,
+  evaluateLayerIndex,
+  evaluateLayerScalarForPolarization,
+  getMaterialById,
+  getMaterialLibraryVersion,
+  subscribeMaterialLibrary,
+} from '../physics/materials/materialLibrary';
 import { PRIMITIVE_SPECS } from '../physics/primitives';
 import {
   solveSpectrumSweep,
@@ -95,6 +130,7 @@ import type { OpticalParams, OpticalTelemetry } from '../types/optics';
 import { sampleColormapRgb } from '../utils/farFieldRenderer';
 import { formatEta, taskManager } from '../utils/taskManager';
 import { FdtdConfirmModal } from './FdtdConfirmModal';
+import { FdtdStoreResultsModal } from './FdtdStoreResultsModal';
 import { FdtdMemoryBar } from './FdtdMemoryBar';
 
 export type PhysicsLabTab = 'fde' | 'bpm' | 'fdtd' | 'circuit';
@@ -102,6 +138,7 @@ export type PhysicsLabTab = 'fde' | 'bpm' | 'fdtd' | 'circuit';
 export interface PhysicsLabWorkspaceProps {
   initialTab?: PhysicsLabTab;
   focusNode?: CircuitNode | null;
+  focusConnectionId?: string | null;
   params: OpticalParams;
   telemetry: OpticalTelemetry;
   activeCircuit: SimuViewCircuit;
@@ -111,6 +148,109 @@ export interface PhysicsLabWorkspaceProps {
   onLoadPreset: (presetId: string) => void;
   onOpenDesigner: () => void;
   onOpenFarField: () => void;
+}
+
+type LabLinkTarget =
+  | { kind: 'node'; nodeId: string }
+  | { kind: 'conn'; connectionId: string; end: TransitionEnd }
+  | { kind: 'tfln-global' };
+
+interface LabTargetOption {
+  id: string;
+  label: string;
+  shortLabel: string;
+  group: 'connections' | 'nodes' | 'global';
+  isFiberToChip?: boolean;
+  target: LabLinkTarget;
+}
+
+function parseLabTargetId(targetId: string): LabLinkTarget {
+  if (targetId === 'tfln-global') return { kind: 'tfln-global' };
+  if (targetId.startsWith('node:')) {
+    return { kind: 'node', nodeId: targetId.slice(5) };
+  }
+  if (targetId.startsWith('conn:')) {
+    const rest = targetId.slice(5);
+    const lastColon = rest.lastIndexOf(':');
+    if (lastColon > 0) {
+      const connectionId = rest.slice(0, lastColon);
+      const end = rest.slice(lastColon + 1) === 'start' ? 'start' : 'end';
+      return { kind: 'conn', connectionId, end };
+    }
+  }
+  return { kind: 'tfln-global' };
+}
+
+function formatMediumLabel(medium: string): string {
+  switch (medium) {
+    case 'fiber-uhna3':
+      return 'UHNA3 Fiber';
+    case 'fiber-smf28':
+      return 'SMF-28 Fiber';
+    case 'fiber-pm':
+      return 'PM Fiber';
+    default:
+      return 'Free-Space';
+  }
+}
+
+function pickBestFiberConnectionTargetId(circuit: SimuViewCircuit): string | null {
+  const nodeById = new Map(circuit.nodes.map((n) => [n.id, n]));
+  const fiberConns = circuit.connections.filter((c) => c.medium.startsWith('fiber-'));
+  if (fiberConns.length === 0) return null;
+  // Prefer a fiber connection entering a chip/waveguide/opa/stage node
+  const chipMatch = fiberConns.find((c) => {
+    const toNode = nodeById.get(c.toNodeId);
+    if (!toNode) return false;
+    const item = getCatalogItem(toNode.partNumber);
+    const pType = item ? resolveNodePhysics(toNode, item).primitiveType : toNode.primitiveType;
+    return (
+      pType === 'waveguide' ||
+      pType === 'mmi-splitter' ||
+      pType === 'y-junction' ||
+      pType === 'eo-phase-shifter' ||
+      pType === 'opa-array' ||
+      pType === 'stage-alignment' ||
+      toNode.partNumber.startsWith('PIC-')
+    );
+  });
+  return `conn:${(chipMatch ?? fiberConns[0]).id}:end`;
+}
+
+function pickDefaultTargetId(
+  circuit: SimuViewCircuit,
+  tab: PhysicsLabTab,
+  fdtdStruct: FdtdLabStructure,
+): string {
+  if (tab === 'fdtd' && (fdtdStruct === 'edge-coupler' || fdtdStruct === 'grating-coupler')) {
+    const fiberTarget = pickBestFiberConnectionTargetId(circuit);
+    if (fiberTarget) return fiberTarget;
+  }
+  if (tab === 'bpm') {
+    const splitterNode = circuit.nodes.find((n) => {
+      const item = getCatalogItem(n.partNumber);
+      const pType = item ? resolveNodePhysics(n, item).primitiveType : n.primitiveType;
+      return pType === 'mmi-splitter' || pType === 'y-junction';
+    });
+    if (splitterNode) return `node:${splitterNode.id}`;
+  }
+  if (tab === 'fde') {
+    const wgOrEoNode = circuit.nodes.find((n) => {
+      const item = getCatalogItem(n.partNumber);
+      const pType = item ? resolveNodePhysics(n, item).primitiveType : n.primitiveType;
+      return pType === 'eo-phase-shifter' || pType === 'waveguide';
+    });
+    if (wgOrEoNode) return `node:${wgOrEoNode.id}`;
+  }
+  if (tab === 'fdtd') {
+    const opaNode = circuit.nodes.find((n) => {
+      const item = getCatalogItem(n.partNumber);
+      const pType = item ? resolveNodePhysics(n, item).primitiveType : n.primitiveType;
+      return pType === 'opa-array';
+    });
+    if (opaNode) return `node:${opaNode.id}`;
+  }
+  return 'tfln-global';
 }
 
 type FdeViewMode = 'te0' | 'te1' | 'rf-ex' | 'fiber' | 'index';
@@ -187,6 +327,7 @@ function bipolarColor(v: number): [number, number, number] {
 export function PhysicsLabWorkspace({
   initialTab = 'fde',
   focusNode,
+  focusConnectionId,
   params,
   telemetry,
   activeCircuit,
@@ -198,6 +339,55 @@ export function PhysicsLabWorkspace({
 }: PhysicsLabWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<PhysicsLabTab>(initialTab);
   const [statusNotice, setStatusNotice] = useState<string | null>(null);
+  const [regVersion, setRegVersion] = useState<number>(() => getCompactRegistryVersion());
+  const [matLibVersion, setMatLibVersion] = useState<number>(() => getMaterialLibraryVersion());
+
+  useEffect(() => {
+    return subscribeCompactModelRegistry(() => {
+      setRegVersion(getCompactRegistryVersion());
+    });
+  }, []);
+
+  useEffect(() => {
+    return subscribeMaterialLibrary(() => {
+      setMatLibVersion(getMaterialLibraryVersion());
+    });
+  }, []);
+
+  const activeMaterialStack = useMemo(
+    () => params.chipMaterialStack ?? createDefaultChipMaterialStack('sin-tfln-hybrid'),
+    [params.chipMaterialStack],
+  );
+
+  const activeStackSummary = useMemo(() => {
+    void matLibVersion;
+    const wl = params.wavelengthNm;
+    const pol = activeMaterialStack.polarization;
+    const coreSpec = getMaterialById(activeMaterialStack.core.materialId);
+    const coreIdx = evaluateLayerIndex(activeMaterialStack.core, wl);
+    const coreText = coreIdx.isBirefringent && coreIdx.no && coreIdx.ne
+      ? `${coreSpec?.shortLabel ?? activeMaterialStack.core.materialId} (n_o=${coreIdx.no.toFixed(3)}, n_e=${coreIdx.ne.toFixed(3)})`
+      : `${coreSpec?.shortLabel ?? activeMaterialStack.core.materialId} (n=${evaluateLayerScalarForPolarization(activeMaterialStack.core, wl, pol).toFixed(3)})`;
+
+    const eoSpec = getMaterialById(activeMaterialStack.eoFilm.materialId);
+    const hasEo =
+      activeMaterialStack.eoFilm.materialId !== activeMaterialStack.box.materialId &&
+      activeMaterialStack.eoFilm.materialId !== 'air' &&
+      (activeMaterialStack.eoFilm.thicknessUm ?? 0.3) > 0.01;
+    let eoText = '';
+    if (hasEo) {
+      const eoIdx = evaluateLayerIndex(activeMaterialStack.eoFilm, wl);
+      const cutPrefix = activeMaterialStack.eoFilm.crystalCut
+        ? `${activeMaterialStack.eoFilm.crystalCut.toUpperCase()} `
+        : '';
+      eoText =
+        eoIdx.isBirefringent && eoIdx.no && eoIdx.ne
+          ? ` / ${cutPrefix}${eoSpec?.shortLabel ?? activeMaterialStack.eoFilm.materialId} (n_o=${eoIdx.no.toFixed(3)}, n_e=${eoIdx.ne.toFixed(3)})`
+          : ` / ${eoSpec?.shortLabel ?? activeMaterialStack.eoFilm.materialId} (n=${eoIdx.nz.toFixed(3)})`;
+    }
+    const polText = pol === 'dual' ? 'TE+TM' : pol;
+    return `Stack: ${coreText}${eoText} · ${polText}`;
+  }, [activeMaterialStack, params.wavelengthNm, matLibVersion]);
 
   const flashNotice = useCallback((msg: string) => {
     setStatusNotice(msg);
@@ -213,15 +403,85 @@ export function PhysicsLabWorkspace({
   }));
   const [fdeView, setFdeView] = useState<FdeViewMode>('te0');
 
-  const fdeSolution = useMemo(() => solveFdeCrossSection(fdeConfig), [fdeConfig]);
+  const fdeSolution = useMemo(() => {
+    void matLibVersion;
+    return solveFdeCrossSection({
+      ...fdeConfig,
+      materialStack: activeMaterialStack,
+    });
+  }, [fdeConfig, activeMaterialStack, matLibVersion]);
+
+  // Publish live 2D FDE cross-section mode to 3D chip facet overlay
+  useEffect(() => {
+    const m0 = fdeSolution.modes[0];
+    if (!m0) return;
+    publishFieldOverlay({
+      id: `lab-fde-${fdeConfig.kind}`,
+      source: 'fde-mode',
+      targetSurface: 'waveguide-cross-section',
+      width: fdeSolution.nx,
+      height: fdeSolution.ny,
+      intensity: m0.intensity,
+      signedFieldOrPhase: m0.field,
+      wavelengthNm: fdeConfig.wavelengthNm,
+      nEff: m0.nEff,
+      polarization: activeMaterialStack.polarization,
+      timestamp: Date.now(),
+    });
+  }, [fdeSolution, fdeConfig.kind, fdeConfig.wavelengthNm, activeMaterialStack.polarization]);
 
   // ── 2. BPM MMI / Y-Branch State ───────────────────────────────────────────
-  const [bpmConfig, setBpmConfig] = useState<BpmConfig>(() => ({
-    ...createDefaultBpmConfig('mmi-1x2'),
-    wavelengthNm: params.wavelengthNm,
-  }));
+  const [bpmConfig, setBpmConfig] = useState<BpmConfig>(() => {
+    const base = createDefaultBpmConfig('mmi-1x2');
+    const initStack = params.chipMaterialStack ?? createDefaultChipMaterialStack('sin-tfln-hybrid');
+    const nCoreInit = evaluateLayerScalarForPolarization(initStack.core, params.wavelengthNm, initStack.polarization);
+    const nCladInit = evaluateLayerScalarForPolarization(initStack.box, params.wavelengthNm, initStack.polarization);
+    return {
+      ...base,
+      wavelengthNm: params.wavelengthNm,
+      nCore: Number(Math.min(3.6, Math.max(1.4, nCoreInit)).toFixed(3)),
+      nClad: Number(Math.min(2.2, Math.max(1.0, nCladInit)).toFixed(3)),
+    };
+  });
+
+  // Auto-sync BPM core/cladding indices when 3D Chip Material Stack changes
+  useEffect(() => {
+    void matLibVersion;
+    const nCoreStack = evaluateLayerScalarForPolarization(
+      activeMaterialStack.core,
+      bpmConfig.wavelengthNm,
+      activeMaterialStack.polarization,
+    );
+    const nCladStack = evaluateLayerScalarForPolarization(
+      activeMaterialStack.box,
+      bpmConfig.wavelengthNm,
+      activeMaterialStack.polarization,
+    );
+    setBpmConfig((prev) => ({
+      ...prev,
+      nCore: Number(Math.min(3.6, Math.max(1.4, nCoreStack)).toFixed(3)),
+      nClad: Number(Math.min(2.2, Math.max(1.0, nCladStack)).toFixed(3)),
+    }));
+  }, [activeMaterialStack, matLibVersion]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const bpmSolution = useMemo(() => solveBpmDevice(bpmConfig), [bpmConfig]);
+
+  // Publish live 2.5D BPM MMI field & phase to 3D chip MMI-tree overlay
+  useEffect(() => {
+    publishFieldOverlay({
+      id: `lab-bpm-${bpmConfig.device}`,
+      source: 'bpm-mmi',
+      targetSurface: 'mmi-tree',
+      width: bpmSolution.nx,
+      height: bpmSolution.nz,
+      intensity: bpmSolution.intensityMap,
+      signedFieldOrPhase: bpmSolution.phaseMap,
+      wavelengthNm: bpmConfig.wavelengthNm,
+      nEff: bpmConfig.nCore,
+      polarization: activeMaterialStack.polarization,
+      timestamp: Date.now(),
+    });
+  }, [bpmSolution, bpmConfig.device, bpmConfig.wavelengthNm, bpmConfig.nCore, activeMaterialStack.polarization]);
 
   // ── 3. 3D WebGPU WGSL FDTD + CPU 2D Fallback State ────────────────────────
   const [fdtdConfig, setFdtdConfig] = useState<FdtdLabConfig>(() => ({
@@ -263,6 +523,7 @@ export function PhysicsLabWorkspace({
   });
   const [fdtdNtff, setFdtdNtff] = useState<FdtdNtffResult | null>(null);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
+  const [storeModalOpen, setStoreModalOpen] = useState(false);
   const [gpuRecoveryBanner, setGpuRecoveryBanner] = useState<string | null>(null);
   const [gpuRunRevision, setGpuRunRevision] = useState(0);
 
@@ -271,7 +532,15 @@ export function PhysicsLabWorkspace({
   const gpuBusyRef = useRef(false);
   const fdtdTargetStepsRef = useRef<number>(1200);
   fdtdTargetStepsRef.current = fdtdTargetSteps;
+  const sliceConfigRef = useRef<{ axis: FdtdSliceAxis; sliceIndex: number; mode: 'ez' | 'intensity' }>({
+    axis: fdtdSliceAxis,
+    sliceIndex: 0,
+    mode: fdtdDisplay,
+  });
+  const fdtdNtffRef = useRef<FdtdNtffResult | null>(fdtdNtff);
+  fdtdNtffRef.current = fdtdNtff;
   const fdtdCancelledRef = useRef<boolean>(false);
+  const lastFdtdOverlayPublishRef = useRef<number>(0);
   const fdtdCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ntffCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -417,12 +686,144 @@ export function PhysicsLabWorkspace({
       dzUm: fdtdGrid.dzUm,
       pmlCells: 8,
     };
-    return buildFdtd3dGeometry(fdtdConfig, previewGrid);
-  }, [activeTab, fdtdEngine, fdtdSliceAxis, fdtdConfig, fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm]);
+    return buildFdtd3dGeometry(fdtdConfig, previewGrid, activeMaterialStack);
+  }, [activeTab, fdtdEngine, fdtdSliceAxis, fdtdConfig, fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm, activeMaterialStack]);
+
+  // ── Target Component / Interface Selector State ───────────────────────────
+  const linkTargetOptions = useMemo<LabTargetOption[]>(() => {
+    const nodeById = new Map(activeCircuit.nodes.map((n) => [n.id, n]));
+    const connOptions: LabTargetOption[] = [];
+
+    // Sort fiber connections first so Fiber -> Chip links are immediately visible
+    const sortedConns = [...activeCircuit.connections].sort((a, b) => {
+      const aFiber = a.medium.startsWith('fiber-') ? 0 : 1;
+      const bFiber = b.medium.startsWith('fiber-') ? 0 : 1;
+      return aFiber - bFiber;
+    });
+
+    for (const conn of sortedConns) {
+      const fromNode = nodeById.get(conn.fromNodeId);
+      const toNode = nodeById.get(conn.toNodeId);
+      const fromLabel = fromNode?.label ?? fromNode?.partNumber ?? conn.fromNodeId;
+      const toLabel = toNode?.label ?? toNode?.partNumber ?? conn.toNodeId;
+      const medLabel = formatMediumLabel(conn.medium);
+      const isFiber = conn.medium.startsWith('fiber-');
+      connOptions.push({
+        id: `conn:${conn.id}:end`,
+        label: `Link: ${fromLabel} → ${toLabel} (${medLabel}) · Entry`,
+        shortLabel: `${fromLabel} → ${toLabel} (Entry)`,
+        group: 'connections',
+        isFiberToChip: isFiber,
+        target: { kind: 'conn', connectionId: conn.id, end: 'end' },
+      });
+      connOptions.push({
+        id: `conn:${conn.id}:start`,
+        label: `Link: ${fromLabel} → ${toLabel} (${medLabel}) · Exit`,
+        shortLabel: `${fromLabel} → ${toLabel} (Exit)`,
+        group: 'connections',
+        isFiberToChip: isFiber,
+        target: { kind: 'conn', connectionId: conn.id, end: 'start' },
+      });
+    }
+
+    const nodeOptions: LabTargetOption[] = activeCircuit.nodes.map((node) => ({
+      id: `node:${node.id}`,
+      label: `${node.label ?? node.id} (${node.partNumber})`,
+      shortLabel: node.label ?? node.partNumber,
+      group: 'nodes',
+      target: { kind: 'node', nodeId: node.id },
+    }));
+
+    const globalOptions: LabTargetOption[] = [
+      {
+        id: 'tfln-global',
+        label: 'Global TFLN 4×4 OPA Calibration',
+        shortLabel: 'TFLN 4×4 OPA (Global)',
+        group: 'global',
+        target: { kind: 'tfln-global' },
+      },
+    ];
+
+    return [...connOptions, ...nodeOptions, ...globalOptions];
+  }, [activeCircuit]);
+
+  const userPinnedTargetRef = useRef(false);
+  const [selectedTargetId, setSelectedTargetId] = useState<string>(() => {
+    if (focusConnectionId) return `conn:${focusConnectionId}:end`;
+    if (focusNode) return `node:${focusNode.id}`;
+    return pickDefaultTargetId(activeCircuit, initialTab, fdtdConfig.structure);
+  });
+
+  // Sync incoming focusConnectionId
+  useEffect(() => {
+    if (!focusConnectionId) return;
+    const exists = activeCircuit.connections.some((c) => c.id === focusConnectionId);
+    if (exists) {
+      userPinnedTargetRef.current = false;
+      setSelectedTargetId(`conn:${focusConnectionId}:end`);
+    }
+  }, [focusConnectionId, activeCircuit.connections]);
+
+  // Smart auto-selection when FDTD structure is edge-coupler / grating-coupler (unless user pinned)
+  useEffect(() => {
+    if (userPinnedTargetRef.current) return;
+    if (
+      activeTab === 'fdtd' &&
+      (fdtdConfig.structure === 'edge-coupler' || fdtdConfig.structure === 'grating-coupler')
+    ) {
+      const fiberTarget = pickBestFiberConnectionTargetId(activeCircuit);
+      if (fiberTarget) {
+        setSelectedTargetId(fiberTarget);
+      }
+    }
+  }, [activeTab, fdtdConfig.structure, activeCircuit]);
+
+  // Keep selectedTargetId valid if activeCircuit changes
+  useEffect(() => {
+    const valid = linkTargetOptions.some((opt) => opt.id === selectedTargetId);
+    if (!valid) {
+      userPinnedTargetRef.current = false;
+      setSelectedTargetId(pickDefaultTargetId(activeCircuit, activeTab, fdtdConfig.structure));
+    }
+  }, [linkTargetOptions, selectedTargetId, activeCircuit, activeTab, fdtdConfig.structure]);
+
+  const selectedTarget = useMemo(() => parseLabTargetId(selectedTargetId), [selectedTargetId]);
+  const selectedTargetOption = useMemo(
+    () => linkTargetOptions.find((o) => o.id === selectedTargetId) ?? linkTargetOptions[linkTargetOptions.length - 1],
+    [linkTargetOptions, selectedTargetId],
+  );
+
+  const selectedTargetBoundModel = useMemo<CanonicalCompactModel | null>(() => {
+    void regVersion;
+    if (selectedTarget.kind === 'node') {
+      const id = getNodeBoundModelId(selectedTarget.nodeId);
+      return id ? (getCompactModelById(id) ?? null) : null;
+    }
+    if (selectedTarget.kind === 'conn') {
+      const id = getTransitionBoundModelId(selectedTarget.connectionId, selectedTarget.end);
+      return id ? (getCompactModelById(id) ?? null) : null;
+    }
+    // tfln-global: inspect the relevant TFLN role for the active tab
+    if (activeTab === 'fde') {
+      const role: Exclude<TflnBindingRole, 'none'> =
+        fdeConfig.kind === 'tfln-hybrid-eo'
+          ? 'tfln-eo'
+          : fdeConfig.kind === 'sin-buried-strip'
+            ? 'buried-wg'
+            : 'upper-wg';
+      return getTflnRoleBoundModel(role) ?? null;
+    }
+    if (activeTab === 'bpm') {
+      return getTflnRoleBoundModel('mmi-1x2') ?? null;
+    }
+    return getTflnRoleBoundModel('emitter-farfield') ?? null;
+  }, [selectedTarget, regVersion, activeTab, fdeConfig.kind]);
 
   // Sync incoming focusNode from 2D Designer
   useEffect(() => {
     if (!focusNode) return;
+    userPinnedTargetRef.current = false;
+    setSelectedTargetId(`node:${focusNode.id}`);
     const mapped = mapNodeToLabConfig(focusNode);
     setActiveTab(mapped.tab);
     const item = getCatalogItem(focusNode.partNumber);
@@ -1177,6 +1578,40 @@ export function PhysicsLabWorkspace({
           );
         }
       }
+      // Publish normalized 3D FDTD slice to live 3D chip emitter-facet overlay (throttled ~8 Hz)
+      const nowMs = performance.now();
+      if (nowMs - lastFdtdOverlayPublishRef.current >= 120 && frame.fieldData.length > 0) {
+        lastFdtdOverlayPublishRef.current = nowMs;
+        let peakAbs = 1e-5;
+        for (let i = 0; i < frame.fieldData.length; i += 1) {
+          const a = Math.abs(frame.fieldData[i]);
+          if (a > peakAbs) peakAbs = a;
+        }
+        const intensity = new Float32Array(frame.fieldData.length);
+        const signed = new Float32Array(frame.fieldData.length);
+        for (let i = 0; i < frame.fieldData.length; i += 1) {
+          const v = frame.fieldData[i] / peakAbs;
+          signed[i] = Math.max(-1, Math.min(1, v));
+          intensity[i] = Math.min(1, v * v);
+        }
+        publishFieldOverlay({
+          id: `lab-fdtd-3d-${fdtdConfig.structure}`,
+          source: 'fdtd-slice',
+          targetSurface: 'emitter-facet',
+          width: frame.width,
+          height: frame.height,
+          intensity,
+          signedFieldOrPhase: signed,
+          wavelengthNm: fdtdConfig.wavelengthNm,
+          nEff: evaluateLayerScalarForPolarization(
+            activeMaterialStack.core,
+            fdtdConfig.wavelengthNm,
+            activeMaterialStack.polarization,
+          ),
+          polarization: activeMaterialStack.polarization,
+          timestamp: Date.now(),
+        });
+      }
       drawNtffCanvas(ntff);
     },
     [
@@ -1186,6 +1621,8 @@ export function PhysicsLabWorkspace({
       isBroadbandPulse,
       activeFreqCount,
       fdtdConfig.wavelengthNm,
+      fdtdConfig.structure,
+      activeMaterialStack,
       effectiveMetalMode,
       drawNtffCanvas,
     ],
@@ -1441,6 +1878,42 @@ export function PhysicsLabWorkspace({
           ctx.fillText(caption, 16, H - 11);
         }
       }
+      // Publish normalized CPU 2D FDTD slice to live 3D chip emitter-facet overlay (throttled ~8 Hz)
+      const nowCpuMs = performance.now();
+      if (nowCpuMs - lastFdtdOverlayPublishRef.current >= 120 && solver.ez.length > 0) {
+        lastFdtdOverlayPublishRef.current = nowCpuMs;
+        let peakEz = 1e-5;
+        let peakI = 1e-5;
+        for (let i = 0; i < solver.ez.length; i += 1) {
+          const a = Math.abs(solver.ez[i]);
+          if (a > peakEz) peakEz = a;
+          const iv = solver.intensityAvg[i];
+          if (iv > peakI) peakI = iv;
+        }
+        const intensity = new Float32Array(solver.ez.length);
+        const signed = new Float32Array(solver.ez.length);
+        for (let i = 0; i < solver.ez.length; i += 1) {
+          signed[i] = Math.max(-1, Math.min(1, solver.ez[i] / peakEz));
+          intensity[i] = Math.min(1, Math.max(0, solver.intensityAvg[i] / peakI));
+        }
+        publishFieldOverlay({
+          id: `lab-fdtd-2d-${fdtdConfig.structure}`,
+          source: 'fdtd-slice',
+          targetSurface: 'emitter-facet',
+          width: solver.nx,
+          height: solver.ny,
+          intensity,
+          signedFieldOrPhase: signed,
+          wavelengthNm: fdtdConfig.wavelengthNm,
+          nEff: evaluateLayerScalarForPolarization(
+            activeMaterialStack.core,
+            fdtdConfig.wavelengthNm,
+            activeMaterialStack.polarization,
+          ),
+          polarization: activeMaterialStack.polarization,
+          timestamp: Date.now(),
+        });
+      }
       drawNtffCanvas(ntff);
     },
     [
@@ -1452,6 +1925,8 @@ export function PhysicsLabWorkspace({
       isBroadbandPulse,
       activeFreqCount,
       fdtdConfig.wavelengthNm,
+      fdtdConfig.structure,
+      activeMaterialStack,
       effectiveMetalMode,
       drawNtffCanvas,
     ],
@@ -1618,7 +2093,12 @@ export function PhysicsLabWorkspace({
 
       if (fdtdEngine === 'webgpu-3d' && webgpuCtx?.available && webgpuCtx.device) {
         try {
-          const gpuSolver = new WebGpuFdtd3dSolver(webgpuCtx, fdtdConfig, gridToRun);
+          const gpuSolver = new WebGpuFdtd3dSolver(
+            webgpuCtx,
+            fdtdConfig,
+            gridToRun,
+            activeMaterialStack,
+          );
           webgpuSolverRef.current = gpuSolver;
           const initSteps = isBroadbandPulse ? 340 : 180;
           syncFdtdTask('running', 0, target, true);
@@ -1689,6 +2169,7 @@ export function PhysicsLabWorkspace({
       activeFreqCount,
       clampedFreqBin,
       courant3d.dtFs,
+      activeMaterialStack,
       draw3dSliceFrame,
       drawFdtdAndNtff,
       flashNotice,
@@ -1727,6 +2208,7 @@ export function PhysicsLabWorkspace({
   };
 
   // Animate active FDTD solver (3D WebGPU or CPU 2D fallback) while tab is active
+  sliceConfigRef.current = { axis: fdtdSliceAxis, sliceIndex: activeSliceIndex, mode: fdtdDisplay };
   useEffect(() => {
     if (activeTab !== 'fdtd') {
       const existing = taskManager.getTask('fdtd-solver');
@@ -1771,59 +2253,59 @@ export function PhysicsLabWorkspace({
       }
 
       let cancelled = false;
-      let raf = 0;
-      let tick = 0;
+      let batchCount = 0;
       syncFdtdTask('running', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
-      const loopGpu = () => {
-        if (cancelled) return;
-        if (!gpuBusyRef.current && !gpuSolver.isDisposed()) {
-          gpuBusyRef.current = true;
+      gpuSolver.startAsyncLoop({
+        targetSteps: fdtdTargetStepsRef.current,
+        batchSize: WebGpuFdtd3dSolver.STEPS_PER_SUBMIT,
+        getSliceConfig: () => sliceConfigRef.current,
+        onSliceReady: (sliceFrame) => {
+          if (cancelled || fdtdCancelledRef.current) return;
+          if (fdtdNtffRef.current) {
+            draw3dSliceFrame(sliceFrame, fdtdNtffRef.current);
+          }
+        },
+        onBatchSubmitted: (stepCount) => {
+          if (cancelled || fdtdCancelledRef.current) return;
+          batchCount += 1;
+          if (batchCount % 2 === 0) {
+            syncFdtdTask('running', stepCount, fdtdTargetStepsRef.current, false);
+          }
+        },
+        onDiverged: () => {
+          if (cancelled) return;
+          setGpuRecoveryBanner(
+            'On-GPU field-energy stability guard detected numerical divergence and freed VRAM.',
+          );
+          setFdtdPlaying(false);
+          syncFdtdTask('cancelled', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
+        },
+        onComplete: (stepCount) => {
+          if (cancelled || fdtdCancelledRef.current || gpuSolver.isDisposed()) return;
           void (async () => {
+            if (gpuBusyRef.current || gpuSolver.isDisposed()) return;
+            gpuBusyRef.current = true;
             try {
-              const res = await gpuSolver.stepBatch(8, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+              const { axis, sliceIndex, mode } = sliceConfigRef.current;
+              const [sliceFrame, ntff] = await Promise.all([
+                gpuSolver.extractLiveSlice(axis, sliceIndex, mode),
+                gpuSolver.readDftAndExtractNtff(clampedFreqBin),
+              ]);
               if (cancelled || fdtdCancelledRef.current) return;
-              if (res.diverged) {
-                setGpuRecoveryBanner(
-                  'On-GPU field-energy stability guard detected numerical divergence and freed VRAM.',
-                );
-                setFdtdPlaying(false);
-                syncFdtdTask('cancelled', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
-                return;
-              }
-              tick += 1;
-              const sliceFrame = await gpuSolver.extractLiveSlice(
-                fdtdSliceAxis,
-                activeSliceIndex,
-                fdtdDisplay,
-              );
-              const reachedTarget = gpuSolver.stepCount >= fdtdTargetStepsRef.current;
-              const ntff =
-                tick % 6 === 0 || reachedTarget || !fdtdNtff
-                  ? await gpuSolver.readDftAndExtractNtff(clampedFreqBin)
-                  : fdtdNtff;
-              if (!cancelled) {
-                if (tick % 6 === 0 || reachedTarget) setFdtdNtff(ntff);
-                if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
-                if (reachedTarget) {
-                  setFdtdPlaying(false);
-                  syncFdtdTask('completed', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
-                  return;
-                }
-                if (tick % 4 === 0) {
-                  syncFdtdTask('running', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
-                }
-              }
+              setFdtdNtff(ntff);
+              if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+              setFdtdPlaying(false);
+              syncFdtdTask('completed', stepCount, fdtdTargetStepsRef.current, false);
+              setStoreModalOpen(true);
             } finally {
               gpuBusyRef.current = false;
             }
           })();
-        }
-        raf = requestAnimationFrame(loopGpu);
-      };
-      raf = requestAnimationFrame(loopGpu);
+        },
+      });
       return () => {
         cancelled = true;
-        cancelAnimationFrame(raf);
+        gpuSolver.stopAsyncLoop();
       };
     }
 
@@ -1858,6 +2340,7 @@ export function PhysicsLabWorkspace({
       if (reachedTarget) {
         setFdtdPlaying(false);
         syncFdtdTask('completed', solver.stepCount, fdtdTargetStepsRef.current, false);
+        setStoreModalOpen(true);
         return;
       }
       if (frame % 6 === 0) {
@@ -2125,6 +2608,144 @@ export function PhysicsLabWorkspace({
     flashNotice('Reverted Far-Field element envelope to analytical sinc·cos aperture');
   };
 
+  // ── 1-Click Link Result to Selected Target (Registry + Node/Connection/TFLN) ─
+  const handleUnlinkSelectedTarget = () => {
+    if (selectedTarget.kind === 'node') {
+      bindCompactModelToNode(selectedTarget.nodeId, null);
+      flashNotice(`Unlinked simulation model from ${selectedTargetOption.shortLabel} (reverted to Analytic)`);
+    } else if (selectedTarget.kind === 'conn') {
+      unbindCompactModelFromTransition(selectedTarget.connectionId, selectedTarget.end);
+      flashNotice(`Unlinked simulation model from ${selectedTargetOption.shortLabel} (reverted to Analytic)`);
+    } else {
+      const role: Exclude<TflnBindingRole, 'none'> =
+        activeTab === 'fde'
+          ? fdeConfig.kind === 'tfln-hybrid-eo'
+            ? 'tfln-eo'
+            : fdeConfig.kind === 'sin-buried-strip'
+              ? 'buried-wg'
+              : 'upper-wg'
+          : activeTab === 'bpm'
+            ? 'mmi-1x2'
+            : 'emitter-farfield';
+      bindCompactModelToTflnRole(role, null);
+      flashNotice(`Unlinked TFLN role "${role}" model`);
+    }
+  };
+
+  const handleLinkFdeToTarget = () => {
+    const m0 = fdeSolution.modes[0];
+    if (!m0) return;
+    const model = buildFdeLabCompactModel({
+      label: `FDE ${fdeConfig.kind} (${fdeConfig.wavelengthNm.toFixed(0)} nm)`,
+      wavelengthNm: fdeConfig.wavelengthNm,
+      nEff: m0.nEff,
+      nGroup: fdeSolution.nGroup,
+      dispersionPsNmKm: fdeSolution.dispersionPsNmKm,
+      polarization: 'TE',
+      eoVpiVolts: fdeSolution.electrostatic?.vPiVolts,
+      eoVpiLVcm: fdeSolution.electrostatic?.vPiLCm,
+      eoShifterLengthMm: fdeConfig.eoLengthMm,
+      eoElectrodeGapUm: fdeConfig.electrodeGapUm,
+      eoGamma: fdeSolution.electrostatic?.eoOverlapGamma,
+      tflnConfinementPct: m0.confinementTflnPct,
+      fiberOverlap: {
+        couplingLossDb: fdeSolution.fiberOverlap.totalCouplingLossDb,
+        overlapPct: fdeSolution.fiberOverlap.overlapEfficiency * 100,
+        fpMinLossDb: fdeSolution.fiberOverlap.fpMinLossDb,
+        fpMaxLossDb: fdeSolution.fiberOverlap.fpMaxLossDb,
+      },
+    });
+    registerExternalCompactModel(model);
+
+    if (selectedTarget.kind === 'node') {
+      bindCompactModelToNode(selectedTarget.nodeId, model.id);
+      flashNotice(
+        `Linked FDE (n_eff=${m0.nEff.toFixed(4)}, IL=${fdeSolution.fiberOverlap.totalCouplingLossDb.toFixed(2)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else if (selectedTarget.kind === 'conn') {
+      bindCompactModelToTransition(selectedTarget.connectionId, selectedTarget.end, model.id);
+      flashNotice(
+        `Linked FDE Fiber Overlap (${fdeSolution.fiberOverlap.totalCouplingLossDb.toFixed(2)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else {
+      const role: Exclude<TflnBindingRole, 'none'> =
+        fdeConfig.kind === 'tfln-hybrid-eo'
+          ? 'tfln-eo'
+          : fdeConfig.kind === 'sin-buried-strip'
+            ? 'buried-wg'
+            : 'upper-wg';
+      bindCompactModelToTflnRole(role, model.id);
+      handlePushFdeToChip();
+    }
+  };
+
+  const handleLinkBpmToTarget = () => {
+    const is2Port = bpmConfig.device === 'mode-taper';
+    const model = buildBpmLabCompactModel({
+      label: `BPM ${bpmConfig.device} (${bpmConfig.wavelengthNm.toFixed(0)} nm)`,
+      wavelengthNm: bpmConfig.wavelengthNm,
+      excessLossDb: bpmSolution.excessLossDb,
+      splitImbalanceDb: bpmSolution.imbalanceDb,
+      ports: is2Port ? 2 : 3,
+      wavelengthsNm: bpmSolution.sweep.map((s) => s.wavelengthNm),
+      transmissionDbByLambda: bpmSolution.sweep.map((s) => -s.excessLossDb),
+    });
+    registerExternalCompactModel(model);
+
+    if (selectedTarget.kind === 'node') {
+      bindCompactModelToNode(selectedTarget.nodeId, model.id);
+      flashNotice(
+        `Linked BPM ${bpmConfig.device} (IL=${bpmSolution.excessLossDb.toFixed(2)} dB, imb=${bpmSolution.imbalanceDb.toFixed(2)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else if (selectedTarget.kind === 'conn') {
+      bindCompactModelToTransition(selectedTarget.connectionId, selectedTarget.end, model.id);
+      flashNotice(
+        `Linked BPM Loss (${bpmSolution.excessLossDb.toFixed(2)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else {
+      bindCompactModelToTflnRole('mmi-1x2', model.id);
+      handlePushBpmToChip();
+    }
+  };
+
+  const handleLinkFdtdToTarget = () => {
+    if (!fdtdNtff) return;
+    const engineTag = fdtdEngine === 'webgpu-3d' ? '3D FDTD' : '2D FDTD';
+    const opts = {
+      label: `${engineTag} ${fdtdConfig.structure} (${fdtdConfig.wavelengthNm.toFixed(0)} nm)`,
+      structure: fdtdConfig.structure,
+      engine: fdtdEngine,
+      wavelengthNm: fdtdConfig.wavelengthNm,
+      ntff: fdtdNtff,
+      emitterWidthUm: fdtdConfig.emitterWidthUm,
+    };
+    // For connection transitions, always build a 2-port S-matrix so transition loss uses |S21(λ)|^2 directly
+    const model =
+      selectedTarget.kind === 'conn'
+        ? buildFdtdSMatrixModel(opts)
+        : selectedTarget.kind === 'tfln-global'
+          ? buildFdtdFarFieldModel(opts)
+          : buildFdtdLabCompactModel(opts);
+
+    registerExternalCompactModel(model);
+
+    const ilDb = -10 * Math.log10(Math.max(1e-6, fdtdNtff.transmissionFrac));
+    if (selectedTarget.kind === 'node') {
+      bindCompactModelToNode(selectedTarget.nodeId, model.id);
+      flashNotice(
+        `Linked ${engineTag} (IL=${ilDb.toFixed(2)} dB, RL=${fdtdNtff.returnLossDb.toFixed(1)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else if (selectedTarget.kind === 'conn') {
+      bindCompactModelToTransition(selectedTarget.connectionId, selectedTarget.end, model.id);
+      flashNotice(
+        `Linked ${engineTag} Coupling (IL=${ilDb.toFixed(2)} dB, RL=${fdtdNtff.returnLossDb.toFixed(1)} dB) → ${selectedTargetOption.shortLabel}`,
+      );
+    } else {
+      bindCompactModelToTflnRole('emitter-farfield', model.id);
+      handlePushFdtdToFarField();
+    }
+  };
+
   // Editable microstructure nodes in current circuit for Tab 4
   const tunableCircuitNodes = useMemo(() => {
     return activeCircuit.nodes
@@ -2149,6 +2770,13 @@ export function PhysicsLabWorkspace({
           <span className="plab-title">Maxwell &amp; Photonic Solver Suite</span>
           <span className="plab-subtitle">
             2D FDE · Electrostatic Laplace · 2.5D BPM · 3D WebGPU FDTD + NTFF
+          </span>
+          <span
+            className="plab-sim-badge is-sim"
+            title="Active 3D Chip Material Stack & Polarization driving FDE / BPM / 3D FDTD solvers"
+            data-testid="plab-material-stack-pill"
+          >
+            {activeStackSummary}
           </span>
         </div>
 
@@ -2202,6 +2830,85 @@ export function PhysicsLabWorkspace({
           <span>{statusNotice}</span>
         </div>
       )}
+
+      {/* Persistent Target Component / Interface Bar */}
+      <div className="plab-target-bar" data-testid="plab-target-bar">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+          <Target size={13} className="plab-accent-icon" />
+          <span className="plab-card-label" style={{ margin: 0 }}>
+            Target Component / Interface
+          </span>
+        </div>
+        <select
+          className="plab-target-select"
+          aria-label="Target component or interface for simulation linking"
+          data-testid="plab-target-select"
+          value={selectedTargetId}
+          onChange={(e) => {
+            userPinnedTargetRef.current = true;
+            setSelectedTargetId(e.target.value);
+          }}
+        >
+          {linkTargetOptions.some((o) => o.group === 'connections') && (
+            <optgroup label="Fiber → Chip & Optical Links">
+              {linkTargetOptions
+                .filter((o) => o.group === 'connections')
+                .map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+            </optgroup>
+          )}
+          {linkTargetOptions.some((o) => o.group === 'nodes') && (
+            <optgroup label="Circuit Components (Nodes)">
+              {linkTargetOptions
+                .filter((o) => o.group === 'nodes')
+                .map((opt) => (
+                  <option key={opt.id} value={opt.id}>
+                    {opt.label}
+                  </option>
+                ))}
+            </optgroup>
+          )}
+          <optgroup label="Global Chip Calibration">
+            {linkTargetOptions
+              .filter((o) => o.group === 'global')
+              .map((opt) => (
+                <option key={opt.id} value={opt.id}>
+                  {opt.label}
+                </option>
+              ))}
+          </optgroup>
+        </select>
+
+        {selectedTargetBoundModel ? (
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+            <span
+              className={`plab-sim-badge ${
+                selectedTargetBoundModel.source.startsWith('simuview-') ? 'is-sim' : 'is-ext'
+              }`}
+              title={selectedTargetBoundModel.originDetail}
+              data-testid="plab-target-bound-badge"
+            >
+              <Link2 size={11} />
+              <span>Linked: {selectedTargetBoundModel.name}</span>
+            </span>
+            <button
+              type="button"
+              className="plab-mini-btn"
+              onClick={handleUnlinkSelectedTarget}
+              title="Unlink simulation model from this target"
+            >
+              <Unlink size={11} />
+            </button>
+          </div>
+        ) : (
+          <span className="plab-sim-badge is-analytic" data-testid="plab-target-bound-badge">
+            Analytic (Unlinked)
+          </span>
+        )}
+      </div>
 
       {/* ═══════════════════ TAB 1: 2D FDE MODE & TFLN EO ═══════════════════ */}
       {activeTab === 'fde' && (
@@ -2411,19 +3118,49 @@ export function PhysicsLabWorkspace({
               </label>
             </div>
 
-            <button type="button" className="plab-btn-primary" onClick={handlePushFdeToChip}>
-              <Sparkles size={13} />
-              <span>Push FDE & V_π Calibration to TFLN 4×4 Chip</span>
+            {mode0 && (
+              <div className="plab-target-diff hud-mono" data-testid="fde-target-diff">
+                {selectedTarget.kind === 'conn'
+                  ? `Will link IL: ${fdeSolution.fiberOverlap.totalCouplingLossDb.toFixed(2)} dB (η ${(fdeSolution.fiberOverlap.overlapEfficiency * 100).toFixed(1)}%) → ${selectedTargetOption.shortLabel}`
+                  : `Will link n_eff=${mode0.nEff.toFixed(4)}${fdeSolution.electrostatic ? `, V_π=${fdeSolution.electrostatic.vPiVolts.toFixed(2)} V` : ''}, IL=${fdeSolution.fiberOverlap.totalCouplingLossDb.toFixed(2)} dB → ${selectedTargetOption.shortLabel}`}
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="plab-btn-primary"
+              onClick={handleLinkFdeToTarget}
+              disabled={!mode0}
+              data-testid="fde-link-target-btn"
+            >
+              {selectedTarget.kind === 'tfln-global' ? <Sparkles size={13} /> : <Link2 size={13} />}
+              <span>
+                {selectedTarget.kind === 'tfln-global'
+                  ? 'Push FDE & V_π Calibration to TFLN 4×4 Chip'
+                  : `Link FDE Result to ${selectedTargetOption.shortLabel}`}
+              </span>
             </button>
           </aside>
 
           <section className="plab-main">
             <div className="plab-kpi-grid">
               <div className="plab-kpi">
-                <span className="plab-kpi-label">Fundamental n_eff</span>
+                <span className="plab-kpi-label">
+                  Fundamental n_eff ({activeMaterialStack.polarization === 'TM' ? 'TM' : 'TE'})
+                </span>
                 <span className="plab-kpi-val hud-mono">{mode0 ? mode0.nEff.toFixed(4) : '—'}</span>
                 <span className="plab-kpi-sub">
                   n_g = {fdeSolution.nGroup.toFixed(3)} · D = {fdeSolution.dispersionPsNmKm.toFixed(0)} ps/nm·km
+                  {fdeSolution.birefringenceDeltaNEff !== undefined &&
+                    Math.abs(fdeSolution.birefringenceDeltaNEff) > 1e-5 && (
+                      <>
+                        {' · '}
+                        <strong>
+                          Δn_eff (TE−TM) = {fdeSolution.birefringenceDeltaNEff >= 0 ? '+' : ''}
+                          {fdeSolution.birefringenceDeltaNEff.toFixed(4)}
+                        </strong>
+                      </>
+                    )}
                 </span>
               </div>
               <div className="plab-kpi">
@@ -2571,8 +3308,8 @@ export function PhysicsLabWorkspace({
                 <span className="hud-mono">{bpmConfig.nCore.toFixed(3)}</span>
                 <input
                   type="range"
-                  min={1.6}
-                  max={2.4}
+                  min={1.4}
+                  max={3.6}
                   step={0.005}
                   value={bpmConfig.nCore}
                   onChange={(e) =>
@@ -2580,6 +3317,35 @@ export function PhysicsLabWorkspace({
                   }
                 />
               </label>
+              <button
+                type="button"
+                className="plab-btn-ghost"
+                style={{ width: '100%' }}
+                onClick={() => {
+                  const nCoreStack = evaluateLayerScalarForPolarization(
+                    activeMaterialStack.core,
+                    bpmConfig.wavelengthNm,
+                    activeMaterialStack.polarization,
+                  );
+                  const nCladStack = evaluateLayerScalarForPolarization(
+                    activeMaterialStack.box,
+                    bpmConfig.wavelengthNm,
+                    activeMaterialStack.polarization,
+                  );
+                  setBpmConfig((c) => ({
+                    ...c,
+                    nCore: Number(Math.min(3.6, Math.max(1.4, nCoreStack)).toFixed(3)),
+                    nClad: Number(Math.min(2.2, Math.max(1.0, nCladStack)).toFixed(3)),
+                  }));
+                  flashNotice(
+                    `Synced BPM indices from 3D Chip Stack (n_core=${nCoreStack.toFixed(3)}, n_clad=${nCladStack.toFixed(3)})`,
+                  );
+                }}
+                data-testid="bpm-sync-stack-btn"
+              >
+                <Layers size={12} />
+                <span>Sync n_r / n_clad from 3D Chip Stack</span>
+              </button>
               <label className="plab-slider-row">
                 <span>Access WG Width</span>
                 <span className="hud-mono">{bpmConfig.accessWidthUm.toFixed(2)} µm</span>
@@ -2709,9 +3475,23 @@ export function PhysicsLabWorkspace({
               )}
             </div>
 
-            <button type="button" className="plab-btn-primary" onClick={handlePushBpmToChip}>
-              <Sparkles size={13} />
-              <span>Push 1×2 Loss & Imbalance to 1×16 TFLN Tree</span>
+            <div className="plab-target-diff hud-mono" data-testid="bpm-target-diff">
+              Will link IL: {bpmSolution.excessLossDb.toFixed(2)} dB (imb{' '}
+              {bpmSolution.imbalanceDb.toFixed(2)} dB) → {selectedTargetOption.shortLabel}
+            </div>
+
+            <button
+              type="button"
+              className="plab-btn-primary"
+              onClick={handleLinkBpmToTarget}
+              data-testid="bpm-link-target-btn"
+            >
+              {selectedTarget.kind === 'tfln-global' ? <Sparkles size={13} /> : <Link2 size={13} />}
+              <span>
+                {selectedTarget.kind === 'tfln-global'
+                  ? 'Push 1×2 Loss & Imbalance to 1×16 TFLN Tree'
+                  : `Link BPM Result to ${selectedTargetOption.shortLabel}`}
+              </span>
             </button>
           </aside>
 
@@ -3349,15 +4129,37 @@ export function PhysicsLabWorkspace({
               )}
             </div>
 
+            {fdtdNtff && (
+              <div className="plab-target-diff hud-mono" data-testid="fdtd-target-diff">
+                Will link IL:{' '}
+                {(-10 * Math.log10(Math.max(1e-6, fdtdNtff.transmissionFrac))).toFixed(2)} dB · RL:{' '}
+                {fdtdNtff.returnLossDb.toFixed(1)} dB → {selectedTargetOption.shortLabel}
+              </div>
+            )}
+
             <button
               type="button"
               className="plab-btn-primary"
-              onClick={handlePushFdtdToFarField}
+              onClick={handleLinkFdtdToTarget}
               disabled={!fdtdNtff}
               data-testid="fdtd-push-calibration-btn"
             >
-              <Radio size={13} />
-              <span>Push Calibration to TFLN 4×4 OPA &amp; Far-Field</span>
+              {selectedTarget.kind === 'tfln-global' ? <Radio size={13} /> : <Link2 size={13} />}
+              <span>
+                {selectedTarget.kind === 'tfln-global'
+                  ? 'Push Calibration to TFLN 4×4 OPA & Far-Field'
+                  : `Link FDTD Result to ${selectedTargetOption.shortLabel}`}
+              </span>
+            </button>
+            <button
+              type="button"
+              className="plab-btn-amber"
+              onClick={() => setStoreModalOpen(true)}
+              disabled={!fdtdNtff}
+              data-testid="fdtd-open-store-btn"
+            >
+              <Save size={13} />
+              <span>Store / Save Results</span>
             </button>
             {params.tflnConfig.fdtdElementLabel && (
               <button type="button" className="plab-btn-ghost" onClick={handleClearFdtdPattern}>
@@ -3672,6 +4474,22 @@ export function PhysicsLabWorkspace({
             onProceed={handleConfirmProceed}
             onAutoDownscale={handleConfirmAutoDownscale}
             onCancel={() => setConfirmModalOpen(false)}
+          />
+          <FdtdStoreResultsModal
+            open={storeModalOpen}
+            ntff={fdtdNtff}
+            config={fdtdConfig}
+            engine={fdtdEngine}
+            grid={fdtdGrid}
+            stepCount={
+              fdtdEngine === 'webgpu-3d'
+                ? webgpuSolverRef.current?.stepCount ?? fdtdNtff?.steps ?? 0
+                : fdtdSolverRef.current?.stepCount ?? fdtdNtff?.steps ?? 0
+            }
+            targetLabel={selectedTargetOption?.shortLabel}
+            onLinkToTarget={handleLinkFdtdToTarget}
+            onPushCalibration={handlePushFdtdToFarField}
+            onClose={() => setStoreModalOpen(false)}
           />
         </div>
       )}
