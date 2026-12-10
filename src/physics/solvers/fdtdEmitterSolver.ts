@@ -29,7 +29,7 @@ import {
   type BroadbandPulseParams,
   type DispersiveMetalKind,
 } from './dispersiveMaterials';
-import { sellmeierMaterials } from './fdeModeSolver';
+import { sellmeierMaterials, type CrossSectionRoiUm } from './fdeModeSolver';
 
 export type FdtdLabStructure =
   | 'nano-antenna-emitter'
@@ -75,6 +75,16 @@ export interface FdtdLabConfig {
   metalMode?: DispersiveMetalKind;
   /** SiO2 cladding / buffer separation between waveguide core and TiN/Au metal (um, default 0.45) */
   metalCladGapUm?: number;
+  /** Optional Region-of-Interest square window (um) shifting/focusing the FDTD sampling window */
+  roi?: CrossSectionRoiUm;
+  /** Optional custom waveguide overrides from a Generic Waveguide / OPA component */
+  customWaveguide?: {
+    coreWidthUm?: number;
+    coreThicknessUm?: number;
+    claddingThicknessUm?: number;
+    nCore?: number;
+    nClad?: number;
+  };
 }
 
 export interface FdtdNtff2DData {
@@ -383,12 +393,29 @@ export class CalibratedFdtdSolver {
     this.metalMap.fill(MAT_ID_DIELECTRIC);
 
     const { nx, ny, dxUm } = this;
-    const cy = Math.floor(ny / 2);
+    const roiShiftY =
+      config.roi && Number.isFinite(config.roi.centerYUm)
+        ? Math.round(config.roi.centerYUm / dxUm)
+        : 0;
+    const cy = Math.max(
+      PML_CELLS + 10,
+      Math.min(ny - PML_CELLS - 11, Math.floor(ny / 2) - roiShiftY),
+    );
     const sell = sellmeierMaterials(
       sourceMode === 'broadband-pulse' ? this.pulseParams.centerWavelengthNm : config.wavelengthNm,
     );
-    const nCore = Math.max(1.45, sell.nSi3N4);
-    const nClad = Math.max(1.0, sell.nSiO2);
+    const nCore = Math.max(
+      1.05,
+      config.customWaveguide?.nCore !== undefined && Number.isFinite(config.customWaveguide.nCore)
+        ? config.customWaveguide.nCore
+        : sell.nSi3N4,
+    );
+    const nClad = Math.max(
+      1.0,
+      config.customWaveguide?.nClad !== undefined && Number.isFinite(config.customWaveguide.nClad)
+        ? config.customWaveguide.nClad
+        : sell.nSiO2,
+    );
     const nAir = 1.0;
 
     // Position output/NTFF monitor plane close past emitter facet (~0.84 um) for radiating structures
@@ -407,7 +434,8 @@ export class CalibratedFdtdSolver {
       }
     }
 
-    const halfEmit = Math.max(2, Math.round((config.emitterWidthUm * 0.5) / dxUm));
+    const effWidthUm = config.customWaveguide?.coreWidthUm ?? config.emitterWidthUm;
+    const halfEmit = Math.max(2, Math.round((effWidthUm * 0.5) / dxUm));
     const halfFeed = Math.max(2, Math.round(0.45 / dxUm));
     const metalMode = resolveEffectiveMetalMode(config);
     const cladGapCells = Math.max(2, Math.round((config.metalCladGapUm ?? 0.45) / dxUm));

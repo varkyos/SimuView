@@ -19,6 +19,8 @@ import {
   ArrowRight,
   Check,
   Cpu,
+  Crop,
+  Download,
   FastForward,
   FlaskConical,
   Layers,
@@ -80,6 +82,7 @@ import {
   sellmeierMaterials,
   solveFdeCrossSection,
   type CrossSectionKind,
+  type CrossSectionRoiUm,
   type FdeCrossSectionConfig,
   type FiberCouplingPreset,
 } from '../physics/solvers/fdeModeSolver';
@@ -258,6 +261,30 @@ type FdtdDisplayMode = 'ez' | 'intensity';
 type FdtdEngineMode = 'webgpu-3d' | 'cpu-2d';
 type FdtdNtffViewMode = '1d' | '2d' | 'spectrum';
 
+interface RoiDraftNorm {
+  cx: number;
+  cy: number;
+  w: number;
+  h: number;
+}
+
+function readNodeNumericParam(
+  node: CircuitNode,
+  keys: string[],
+  fallback: number,
+): number {
+  const item = getCatalogItem(node.partNumber);
+  const sources = [node.params, node.physics, item?.defaultParams];
+  for (const src of sources) {
+    if (!src) continue;
+    for (const k of keys) {
+      const v = src[k];
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+    }
+  }
+  return fallback;
+}
+
 const FDTD_STRUCTURE_OPTIONS: Array<{ value: FdtdLabStructure; label: string; group: string }> = [
   { value: 'bilevel-endfire-facet', label: 'End-Fire (+X) Bi-Level Cleaved Facet', group: '3D Photonic Structures' },
   { value: 'surface-grating-emitter', label: 'Upward Surface-Grating (+Y) Emitter', group: '3D Photonic Structures' },
@@ -402,6 +429,35 @@ export function PhysicsLabWorkspace({
     wavelengthNm: params.wavelengthNm,
   }));
   const [fdeView, setFdeView] = useState<FdeViewMode>('te0');
+  const [fdeRoiEnabled, setFdeRoiEnabled] = useState(false);
+  const [fdeRoiDraft, setFdeRoiDraft] = useState<RoiDraftNorm>({
+    cx: 0.5,
+    cy: 0.5,
+    w: 0.48,
+    h: 0.48,
+  });
+  const fdeRoiWrapRef = useRef<HTMLDivElement | null>(null);
+  const fdeRoiDragRef = useRef<{
+    mode: 'move' | 'resize';
+    startX: number;
+    startY: number;
+    orig: RoiDraftNorm;
+  } | null>(null);
+
+  const [fdtdRoiEnabled, setFdtdRoiEnabled] = useState(false);
+  const [fdtdRoiDraft, setFdtdRoiDraft] = useState<RoiDraftNorm>({
+    cx: 0.5,
+    cy: 0.5,
+    w: 0.48,
+    h: 0.48,
+  });
+  const fdtdRoiWrapRef = useRef<HTMLDivElement | null>(null);
+  const fdtdRoiDragRef = useRef<{
+    mode: 'move' | 'resize';
+    startX: number;
+    startY: number;
+    orig: RoiDraftNorm;
+  } | null>(null);
 
   const fdeSolution = useMemo(() => {
     void matLibVersion;
@@ -2746,6 +2802,230 @@ export function PhysicsLabWorkspace({
     }
   };
 
+  // ── Load Selected Component / Connection Geometry into Physics Lab Solver ─
+  const handleLoadTargetIntoSolver = () => {
+    if (selectedTarget.kind === 'node') {
+      const node = activeCircuit.nodes.find((n) => n.id === selectedTarget.nodeId);
+      if (!node) return;
+      const item = getCatalogItem(node.partNumber);
+      const pType = item ? resolveNodePhysics(node, item).primitiveType : node.primitiveType;
+      const nodeLabel = node.label ?? node.partNumber;
+
+      if (
+        node.partNumber === 'GEN-FIBER' ||
+        pType === 'fiber-coupler' ||
+        pType === 'fiber-port'
+      ) {
+        const coreDiameterUm = readNodeNumericParam(node, ['coreDiameterUm', 'mfdUm', 'fiberMfdUm'], 8.2);
+        const claddingDiameterUm = readNodeNumericParam(node, ['claddingDiameterUm'], 125);
+        const nCore = readNodeNumericParam(node, ['nCore', 'refractiveIndex'], 1.45);
+        const nClad = readNodeNumericParam(node, ['nClad'], 1.444);
+        setActiveTab('fde');
+        setFdeRoiEnabled(false);
+        setFdeConfig({
+          ...createDefaultFdeConfig('custom-fiber'),
+          wavelengthNm: params.wavelengthNm,
+          roi: undefined,
+          customFiber: { coreDiameterUm, claddingDiameterUm, nCore, nClad },
+        });
+        flashNotice(
+          `Loaded ${nodeLabel} into 2D FDE Fiber Solver (core ${coreDiameterUm.toFixed(1)} µm, clad ${claddingDiameterUm.toFixed(0)} µm, n=${nCore.toFixed(3)}/${nClad.toFixed(3)})`,
+        );
+        return;
+      }
+
+      if (node.partNumber === 'GEN-WAVEGUIDE' || pType === 'waveguide') {
+        const coreWidthUm = readNodeNumericParam(node, ['coreWidthUm', 'widthUm'], 0.8);
+        const coreThicknessUm = readNodeNumericParam(node, ['coreThicknessUm', 'thicknessUm', 'heightUm'], 0.4);
+        const claddingThicknessUm = readNodeNumericParam(node, ['claddingThicknessUm'], 2.0);
+        const nCore = readNodeNumericParam(node, ['nCore'], 1.996);
+        const nClad = readNodeNumericParam(node, ['nClad'], 1.444);
+        const birefringenceDeltaN = readNodeNumericParam(node, ['birefringenceDeltaN'], 0);
+        setActiveTab('fde');
+        setFdeRoiEnabled(false);
+        setFdeConfig({
+          ...createDefaultFdeConfig('custom-waveguide'),
+          wavelengthNm: params.wavelengthNm,
+          coreWidthUm,
+          coreHeightUm: coreThicknessUm,
+          roi: undefined,
+          customWaveguide: {
+            coreWidthUm,
+            coreThicknessUm,
+            claddingThicknessUm,
+            nCore,
+            nClad,
+            birefringenceDeltaN,
+          },
+        });
+        flashNotice(
+          `Loaded ${nodeLabel} into 2D FDE Waveguide Solver (${coreWidthUm.toFixed(2)}×${coreThicknessUm.toFixed(2)} µm, n=${nCore.toFixed(3)}/${nClad.toFixed(3)})`,
+        );
+        return;
+      }
+
+      if (node.partNumber === 'GEN-EO-SHIFTER' || pType === 'eo-phase-shifter') {
+        const electrodeGapUm = readNodeNumericParam(node, ['electrodeGapUm'], 6.5);
+        const eoLengthMm = readNodeNumericParam(node, ['lengthMm'], 3.6);
+        const coreWidthUm = readNodeNumericParam(node, ['coreWidthUm', 'widthUm'], 1.0);
+        setActiveTab('fde');
+        setFdeRoiEnabled(false);
+        setFdeConfig({
+          ...createDefaultFdeConfig('tfln-hybrid-eo'),
+          wavelengthNm: params.wavelengthNm,
+          roi: undefined,
+          coreWidthUm: Math.min(2.2, Math.max(0.35, coreWidthUm)),
+          electrodeGapUm: Math.min(12.0, Math.max(3.5, electrodeGapUm)),
+          eoLengthMm: Math.min(8.0, Math.max(0.8, eoLengthMm)),
+        });
+        flashNotice(
+          `Loaded ${nodeLabel} into 2D FDE + Laplace EO Solver (gap ${electrodeGapUm.toFixed(1)} µm, L=${eoLengthMm.toFixed(1)} mm)`,
+        );
+        return;
+      }
+
+      if (
+        node.partNumber === 'GEN-MMI' ||
+        pType === 'mmi-splitter' ||
+        pType === 'y-junction'
+      ) {
+        const dev: BpmDeviceKind = pType === 'y-junction' ? 'y-junction' : 'mmi-1x2';
+        const mmiWidthUm = readNodeNumericParam(node, ['mmiWidthUm'], 6.0);
+        const mmiLengthUm = readNodeNumericParam(node, ['mmiLengthUm'], 38.5);
+        const nCore = readNodeNumericParam(node, ['nCore'], 1.996);
+        const nClad = readNodeNumericParam(node, ['nClad'], 1.444);
+        setActiveTab('bpm');
+        setBpmConfig({
+          ...createDefaultBpmConfig(dev),
+          wavelengthNm: params.wavelengthNm,
+          mmiWidthUm: Math.min(12, Math.max(3.0, mmiWidthUm)),
+          mmiLengthUm: Math.min(80, Math.max(8.0, mmiLengthUm)),
+          nCore: Math.min(3.6, Math.max(1.4, nCore)),
+          nClad: Math.min(2.2, Math.max(1.0, nClad)),
+        });
+        flashNotice(
+          `Loaded ${nodeLabel} into 2.5D BPM Solver (W=${mmiWidthUm.toFixed(1)} µm, L=${mmiLengthUm.toFixed(1)} µm, n=${nCore.toFixed(3)})`,
+        );
+        return;
+      }
+
+      if (node.partNumber === 'GEN-OPA-CHIP' || pType === 'opa-array') {
+        const coreWidthUm = readNodeNumericParam(node, ['coreWidthUm', 'widthUm'], 0.8);
+        const coreThicknessUm = readNodeNumericParam(node, ['coreThicknessUm'], 0.4);
+        const claddingThicknessUm = readNodeNumericParam(node, ['claddingThicknessUm'], 2.0);
+        const nCore = readNodeNumericParam(node, ['nCore'], 1.996);
+        const nClad = readNodeNumericParam(node, ['nClad'], 1.444);
+        const pitchUm = readNodeNumericParam(node, ['emitterPitchUm'], params.emitterPitchUm);
+        setActiveTab('fdtd');
+        setFdtdRoiEnabled(false);
+        setFdtdConfig({
+          ...createDefaultFdtdLabConfig('nano-antenna-emitter'),
+          wavelengthNm: params.wavelengthNm,
+          emitterWidthUm: Math.min(2.4, Math.max(0.45, coreWidthUm)),
+          pitchUm,
+          nCore,
+          nClad,
+          roi: undefined,
+          customWaveguide: {
+            coreWidthUm,
+            coreThicknessUm,
+            claddingThicknessUm,
+            nCore,
+            nClad,
+          },
+        });
+        flashNotice(
+          `Loaded ${nodeLabel} into 3D FDTD Solver (aperture ${coreWidthUm.toFixed(2)} µm, pitch ${pitchUm.toFixed(2)} µm, n=${nCore.toFixed(3)})`,
+        );
+        return;
+      }
+
+      setActiveTab('circuit');
+      flashNotice(`Loaded ${nodeLabel} in Circuit S-Matrix Workbench`);
+      return;
+    }
+
+    if (selectedTarget.kind === 'conn') {
+      const conn = activeCircuit.connections.find((c) => c.id === selectedTarget.connectionId);
+      if (!conn) return;
+      const trans = selectedTarget.end === 'start' ? conn.transitionStart : conn.transitionEnd;
+      const gapZUm = trans?.analytic?.gapZUm ?? trans?.numerical?.gapZUm ?? 1.2;
+      const offsetYUm = trans?.analytic?.dyUm ?? trans?.numerical?.dyUm ?? 0;
+      setActiveTab('fdtd');
+      setFdtdRoiEnabled(false);
+      setFdtdConfig({
+        ...createDefaultFdtdLabConfig('edge-coupler'),
+        wavelengthNm: params.wavelengthNm,
+        gapZUm: Math.min(3.6, Math.max(0.1, gapZUm)),
+        offsetYUm: Math.min(1.8, Math.max(-1.8, offsetYUm)),
+        roi: undefined,
+      });
+      flashNotice(
+        `Loaded Link ${selectedTargetOption.shortLabel} into FDTD Edge-Coupler Solver (gap ${gapZUm.toFixed(1)} µm, Δy ${offsetYUm.toFixed(1)} µm)`,
+      );
+    }
+  };
+
+  // ── ROI Square Physical Mappers & Pointer Drag/Resize Helpers ────────────
+  const fdeRoiPhysical = useMemo<CrossSectionRoiUm>(() => {
+    const b = fdeSolution.domainBoundsUm;
+    const spanX = Math.max(0.6, b.xMaxUm - b.xMinUm);
+    const spanY = Math.max(0.6, b.yMaxUm - b.yMinUm);
+    return {
+      centerXUm: b.xMinUm + fdeRoiDraft.cx * spanX,
+      centerYUm: b.yMaxUm - fdeRoiDraft.cy * spanY,
+      widthUm: Math.max(0.6, fdeRoiDraft.w * spanX),
+      heightUm: Math.max(0.6, fdeRoiDraft.h * spanY),
+    };
+  }, [fdeSolution.domainBoundsUm, fdeRoiDraft]);
+
+  const fdtdRoiPhysical = useMemo<CrossSectionRoiUm>(() => {
+    const physW = Math.max(1.2, fdtdGrid.nx * fdtdGrid.dxUm);
+    const physH = Math.max(1.2, fdtdGrid.ny * fdtdGrid.dyUm);
+    const baseCx = fdtdConfig.roi?.centerXUm ?? 0;
+    const baseCy = fdtdConfig.roi?.centerYUm ?? 0;
+    return {
+      centerXUm: baseCx + (fdtdRoiDraft.cx - 0.5) * physW,
+      centerYUm: baseCy + (0.5 - fdtdRoiDraft.cy) * physH,
+      widthUm: Math.max(0.8, fdtdRoiDraft.w * physW),
+      heightUm: Math.max(0.8, fdtdRoiDraft.h * physH),
+    };
+  }, [fdtdGrid.nx, fdtdGrid.ny, fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdConfig.roi, fdtdRoiDraft]);
+
+  const applyRoiPointerMove = (
+    e: React.PointerEvent<HTMLDivElement>,
+    wrapEl: HTMLDivElement | null,
+    dragState: { mode: 'move' | 'resize'; startX: number; startY: number; orig: RoiDraftNorm } | null,
+    setter: React.Dispatch<React.SetStateAction<RoiDraftNorm>>,
+  ) => {
+    if (!dragState || !wrapEl) return;
+    const rect = wrapEl.getBoundingClientRect();
+    if (rect.width <= 1 || rect.height <= 1) return;
+    const dx = (e.clientX - dragState.startX) / rect.width;
+    const dy = (e.clientY - dragState.startY) / rect.height;
+
+    if (dragState.mode === 'move') {
+      const hw = dragState.orig.w * 0.5;
+      const hh = dragState.orig.h * 0.5;
+      setter({
+        ...dragState.orig,
+        cx: Math.max(hw, Math.min(1 - hw, dragState.orig.cx + dx)),
+        cy: Math.max(hh, Math.min(1 - hh, dragState.orig.cy + dy)),
+      });
+    } else {
+      const left = dragState.orig.cx - dragState.orig.w * 0.5;
+      const top = dragState.orig.cy - dragState.orig.h * 0.5;
+      const nextW = Math.max(0.12, Math.min(1 - left, dragState.orig.w + dx));
+      const nextH = Math.max(0.12, Math.min(1 - top, dragState.orig.h + dy));
+      setter({
+        cx: left + nextW * 0.5,
+        cy: top + nextH * 0.5,
+        w: nextW,
+        h: nextH,
+      });
+    }
+  };
+
   // Editable microstructure nodes in current circuit for Tab 4
   const tunableCircuitNodes = useMemo(() => {
     return activeCircuit.nodes
@@ -2882,6 +3162,19 @@ export function PhysicsLabWorkspace({
           </optgroup>
         </select>
 
+        {selectedTarget.kind !== 'tfln-global' && (
+          <button
+            type="button"
+            className="plab-load-comp-btn"
+            onClick={handleLoadTargetIntoSolver}
+            data-testid="plab-load-component-btn"
+            title="Load this component's physical geometry & refractive indices into the active solver"
+          >
+            <Download size={12} />
+            <span>Load Component Geometry &amp; Simulate</span>
+          </button>
+        )}
+
         {selectedTargetBoundModel ? (
           <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
             <span
@@ -2924,6 +3217,8 @@ export function PhysicsLabWorkspace({
                     ['sin-buried-strip', 'Buried 0.5µm Si₃N₄'],
                     ['bilevel-crosstalk', 'Bi-Level Crosstalk'],
                     ['soi-strip', 'SOI 220×450nm'],
+                    ['custom-fiber', 'Custom Fiber'],
+                    ['custom-waveguide', 'Custom Waveguide'],
                   ] as Array<[CrossSectionKind, string]>
                 ).map(([kind, label]) => (
                   <button
@@ -3061,6 +3356,197 @@ export function PhysicsLabWorkspace({
                     }
                   />
                 </label>
+              )}
+
+              {fdeConfig.kind === 'custom-fiber' && (
+                <>
+                  <label className="plab-slider-row">
+                    <span>Fiber Core Diameter</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customFiber?.coreDiameterUm ?? 8.2).toFixed(1)} µm
+                    </span>
+                    <input
+                      type="range"
+                      min={2.0}
+                      max={62.5}
+                      step={0.2}
+                      value={fdeConfig.customFiber?.coreDiameterUm ?? 8.2}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customFiber: {
+                            coreDiameterUm: v,
+                            claddingDiameterUm: c.customFiber?.claddingDiameterUm ?? 125,
+                            nCore: c.customFiber?.nCore ?? 1.45,
+                            nClad: c.customFiber?.nClad ?? 1.444,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="plab-slider-row">
+                    <span>Fiber Cladding Diameter</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customFiber?.claddingDiameterUm ?? 125).toFixed(0)} µm
+                    </span>
+                    <input
+                      type="range"
+                      min={40}
+                      max={250}
+                      step={5}
+                      value={fdeConfig.customFiber?.claddingDiameterUm ?? 125}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customFiber: {
+                            coreDiameterUm: c.customFiber?.coreDiameterUm ?? 8.2,
+                            claddingDiameterUm: v,
+                            nCore: c.customFiber?.nCore ?? 1.45,
+                            nClad: c.customFiber?.nClad ?? 1.444,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="plab-slider-row">
+                    <span>Core Index n_core</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customFiber?.nCore ?? 1.45).toFixed(4)}
+                    </span>
+                    <input
+                      type="range"
+                      min={1.4}
+                      max={2.2}
+                      step={0.002}
+                      value={fdeConfig.customFiber?.nCore ?? 1.45}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customFiber: {
+                            coreDiameterUm: c.customFiber?.coreDiameterUm ?? 8.2,
+                            claddingDiameterUm: c.customFiber?.claddingDiameterUm ?? 125,
+                            nCore: v,
+                            nClad: c.customFiber?.nClad ?? 1.444,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="plab-slider-row">
+                    <span>Cladding Index n_clad</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customFiber?.nClad ?? 1.444).toFixed(4)}
+                    </span>
+                    <input
+                      type="range"
+                      min={1.35}
+                      max={2.1}
+                      step={0.002}
+                      value={fdeConfig.customFiber?.nClad ?? 1.444}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customFiber: {
+                            coreDiameterUm: c.customFiber?.coreDiameterUm ?? 8.2,
+                            claddingDiameterUm: c.customFiber?.claddingDiameterUm ?? 125,
+                            nCore: c.customFiber?.nCore ?? 1.45,
+                            nClad: v,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                </>
+              )}
+
+              {fdeConfig.kind === 'custom-waveguide' && (
+                <>
+                  <label className="plab-slider-row">
+                    <span>Cladding Thickness</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customWaveguide?.claddingThicknessUm ?? 2.0).toFixed(2)} µm
+                    </span>
+                    <input
+                      type="range"
+                      min={0.5}
+                      max={6.0}
+                      step={0.1}
+                      value={fdeConfig.customWaveguide?.claddingThicknessUm ?? 2.0}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customWaveguide: {
+                            coreWidthUm: c.customWaveguide?.coreWidthUm ?? c.coreWidthUm,
+                            coreThicknessUm: c.customWaveguide?.coreThicknessUm ?? c.coreHeightUm,
+                            claddingThicknessUm: v,
+                            nCore: c.customWaveguide?.nCore ?? 1.996,
+                            nClad: c.customWaveguide?.nClad ?? 1.444,
+                            birefringenceDeltaN: c.customWaveguide?.birefringenceDeltaN ?? 0,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="plab-slider-row">
+                    <span>Core Index n_core</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customWaveguide?.nCore ?? 1.996).toFixed(3)}
+                    </span>
+                    <input
+                      type="range"
+                      min={1.5}
+                      max={3.6}
+                      step={0.01}
+                      value={fdeConfig.customWaveguide?.nCore ?? 1.996}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customWaveguide: {
+                            coreWidthUm: c.customWaveguide?.coreWidthUm ?? c.coreWidthUm,
+                            coreThicknessUm: c.customWaveguide?.coreThicknessUm ?? c.coreHeightUm,
+                            claddingThicknessUm: c.customWaveguide?.claddingThicknessUm ?? 2.0,
+                            nCore: v,
+                            nClad: c.customWaveguide?.nClad ?? 1.444,
+                            birefringenceDeltaN: c.customWaveguide?.birefringenceDeltaN ?? 0,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                  <label className="plab-slider-row">
+                    <span>Cladding Index n_clad</span>
+                    <span className="hud-mono">
+                      {(fdeConfig.customWaveguide?.nClad ?? 1.444).toFixed(3)}
+                    </span>
+                    <input
+                      type="range"
+                      min={1.0}
+                      max={2.2}
+                      step={0.01}
+                      value={fdeConfig.customWaveguide?.nClad ?? 1.444}
+                      onChange={(e) => {
+                        const v = parseFloat(e.target.value);
+                        setFdeConfig((c) => ({
+                          ...c,
+                          customWaveguide: {
+                            coreWidthUm: c.customWaveguide?.coreWidthUm ?? c.coreWidthUm,
+                            coreThicknessUm: c.customWaveguide?.coreThicknessUm ?? c.coreHeightUm,
+                            claddingThicknessUm: c.customWaveguide?.claddingThicknessUm ?? 2.0,
+                            nCore: c.customWaveguide?.nCore ?? 1.996,
+                            nClad: v,
+                            birefringenceDeltaN: c.customWaveguide?.birefringenceDeltaN ?? 0,
+                          },
+                        }));
+                      }}
+                    />
+                  </label>
+                </>
               )}
             </div>
 
@@ -3244,12 +3730,115 @@ export function PhysicsLabWorkspace({
                   ))}
                 </div>
               </div>
-              <canvas
-                ref={fdeCanvasRef}
-                width={680}
-                height={430}
-                className="plab-canvas"
-              />
+              <div className="plab-roi-toolbar">
+                <button
+                  type="button"
+                  className={`plab-mini-btn${fdeRoiEnabled ? ' is-active' : ''}`}
+                  onClick={() => setFdeRoiEnabled((v) => !v)}
+                  data-testid="fde-roi-toggle-btn"
+                >
+                  <Crop size={11} />
+                  <span>{fdeRoiEnabled ? 'Hide ROI Square' : 'Select ROI Square'}</span>
+                </button>
+                {fdeRoiEnabled && (
+                  <>
+                    <span className="plab-roi-readout hud-mono" data-testid="fde-roi-readout">
+                      ROI: ({fdeRoiPhysical.centerXUm.toFixed(2)}, {fdeRoiPhysical.centerYUm.toFixed(2)}) µm ·{' '}
+                      {fdeRoiPhysical.widthUm.toFixed(2)} × {fdeRoiPhysical.heightUm.toFixed(2)} µm
+                    </span>
+                    <button
+                      type="button"
+                      className="plab-mini-btn is-active"
+                      onClick={() => {
+                        setFdeConfig((c) => ({ ...c, roi: fdeRoiPhysical }));
+                        setFdeRoiDraft({ cx: 0.5, cy: 0.5, w: 0.6, h: 0.6 });
+                        flashNotice(
+                          `Solved 2D FDE inside ROI (${fdeRoiPhysical.widthUm.toFixed(2)} × ${fdeRoiPhysical.heightUm.toFixed(2)} µm)`,
+                        );
+                      }}
+                      data-testid="fde-roi-apply-btn"
+                    >
+                      Simulate Selected Square
+                    </button>
+                  </>
+                )}
+                {(fdeConfig.roi || fdeRoiEnabled) && (
+                  <button
+                    type="button"
+                    className="plab-mini-btn"
+                    onClick={() => {
+                      setFdeConfig((c) => ({ ...c, roi: undefined }));
+                      setFdeRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
+                      flashNotice('Reset 2D FDE to full cross-section domain');
+                    }}
+                    data-testid="fde-roi-reset-btn"
+                  >
+                    Reset Full Cross-Section
+                  </button>
+                )}
+              </div>
+              <div
+                ref={fdeRoiWrapRef}
+                className="plab-canvas-roi-wrap"
+                onPointerMove={(e) =>
+                  applyRoiPointerMove(e, fdeRoiWrapRef.current, fdeRoiDragRef.current, setFdeRoiDraft)
+                }
+                onPointerUp={() => {
+                  fdeRoiDragRef.current = null;
+                }}
+                onPointerCancel={() => {
+                  fdeRoiDragRef.current = null;
+                }}
+              >
+                <canvas
+                  ref={fdeCanvasRef}
+                  width={680}
+                  height={430}
+                  className="plab-canvas"
+                />
+                {fdeRoiEnabled && (
+                  <div
+                    className="plab-roi-box"
+                    data-testid="fde-roi-box"
+                    style={{
+                      left: `${(fdeRoiDraft.cx - fdeRoiDraft.w * 0.5) * 100}%`,
+                      top: `${(fdeRoiDraft.cy - fdeRoiDraft.h * 0.5) * 100}%`,
+                      width: `${fdeRoiDraft.w * 100}%`,
+                      height: `${fdeRoiDraft.h * 100}%`,
+                    }}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      fdeRoiWrapRef.current?.setPointerCapture(e.pointerId);
+                      fdeRoiDragRef.current = {
+                        mode: 'move',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        orig: { ...fdeRoiDraft },
+                      };
+                    }}
+                  >
+                    <span className="plab-roi-tag hud-mono">
+                      {fdeRoiPhysical.widthUm.toFixed(1)}×{fdeRoiPhysical.heightUm.toFixed(1)} µm
+                    </span>
+                    <div
+                      className="plab-roi-handle"
+                      data-testid="fde-roi-handle"
+                      title="Drag to resize ROI square"
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        fdeRoiWrapRef.current?.setPointerCapture(e.pointerId);
+                        fdeRoiDragRef.current = {
+                          mode: 'resize',
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          orig: { ...fdeRoiDraft },
+                        };
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
           </section>
         </div>
@@ -4340,12 +4929,115 @@ export function PhysicsLabWorkspace({
                   </button>
                 </div>
               </div>
-              <canvas
-                ref={fdtdCanvasRef}
-                width={840}
-                height={240}
-                className="plab-canvas"
-              />
+              <div className="plab-roi-toolbar">
+                <button
+                  type="button"
+                  className={`plab-mini-btn${fdtdRoiEnabled ? ' is-active' : ''}`}
+                  onClick={() => setFdtdRoiEnabled((v) => !v)}
+                  data-testid="fdtd-roi-toggle-btn"
+                >
+                  <Crop size={11} />
+                  <span>{fdtdRoiEnabled ? 'Hide ROI Square' : 'Select ROI Square'}</span>
+                </button>
+                {fdtdRoiEnabled && (
+                  <>
+                    <span className="plab-roi-readout hud-mono" data-testid="fdtd-roi-readout">
+                      ROI: ({fdtdRoiPhysical.centerXUm.toFixed(2)}, {fdtdRoiPhysical.centerYUm.toFixed(2)}) µm ·{' '}
+                      {fdtdRoiPhysical.widthUm.toFixed(2)} × {fdtdRoiPhysical.heightUm.toFixed(2)} µm
+                    </span>
+                    <button
+                      type="button"
+                      className="plab-mini-btn is-active"
+                      onClick={() => {
+                        setFdtdConfig((c) => ({ ...c, roi: fdtdRoiPhysical }));
+                        setFdtdRoiDraft({ cx: 0.5, cy: 0.5, w: 0.6, h: 0.6 });
+                        flashNotice(
+                          `Recentered FDTD on ROI (${fdtdRoiPhysical.centerXUm.toFixed(2)}, ${fdtdRoiPhysical.centerYUm.toFixed(2)}) µm`,
+                        );
+                      }}
+                      data-testid="fdtd-roi-apply-btn"
+                    >
+                      Simulate Selected Square
+                    </button>
+                  </>
+                )}
+                {(fdtdConfig.roi || fdtdRoiEnabled) && (
+                  <button
+                    type="button"
+                    className="plab-mini-btn"
+                    onClick={() => {
+                      setFdtdConfig((c) => ({ ...c, roi: undefined }));
+                      setFdtdRoiDraft({ cx: 0.5, cy: 0.5, w: 0.48, h: 0.48 });
+                      flashNotice('Reset FDTD to full cross-section domain');
+                    }}
+                    data-testid="fdtd-roi-reset-btn"
+                  >
+                    Reset Full Cross-Section
+                  </button>
+                )}
+              </div>
+              <div
+                ref={fdtdRoiWrapRef}
+                className="plab-canvas-roi-wrap"
+                onPointerMove={(e) =>
+                  applyRoiPointerMove(e, fdtdRoiWrapRef.current, fdtdRoiDragRef.current, setFdtdRoiDraft)
+                }
+                onPointerUp={() => {
+                  fdtdRoiDragRef.current = null;
+                }}
+                onPointerCancel={() => {
+                  fdtdRoiDragRef.current = null;
+                }}
+              >
+                <canvas
+                  ref={fdtdCanvasRef}
+                  width={840}
+                  height={240}
+                  className="plab-canvas"
+                />
+                {fdtdRoiEnabled && (
+                  <div
+                    className="plab-roi-box"
+                    data-testid="fdtd-roi-box"
+                    style={{
+                      left: `${(fdtdRoiDraft.cx - fdtdRoiDraft.w * 0.5) * 100}%`,
+                      top: `${(fdtdRoiDraft.cy - fdtdRoiDraft.h * 0.5) * 100}%`,
+                      width: `${fdtdRoiDraft.w * 100}%`,
+                      height: `${fdtdRoiDraft.h * 100}%`,
+                    }}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      fdtdRoiWrapRef.current?.setPointerCapture(e.pointerId);
+                      fdtdRoiDragRef.current = {
+                        mode: 'move',
+                        startX: e.clientX,
+                        startY: e.clientY,
+                        orig: { ...fdtdRoiDraft },
+                      };
+                    }}
+                  >
+                    <span className="plab-roi-tag hud-mono">
+                      {fdtdRoiPhysical.widthUm.toFixed(1)}×{fdtdRoiPhysical.heightUm.toFixed(1)} µm
+                    </span>
+                    <div
+                      className="plab-roi-handle"
+                      data-testid="fdtd-roi-handle"
+                      title="Drag to resize ROI square"
+                      onPointerDown={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        fdtdRoiWrapRef.current?.setPointerCapture(e.pointerId);
+                        fdtdRoiDragRef.current = {
+                          mode: 'resize',
+                          startX: e.clientX,
+                          startY: e.clientY,
+                          orig: { ...fdtdRoiDraft },
+                        };
+                      }}
+                    />
+                  </div>
+                )}
+              </div>
             </div>
 
             <div className="plab-canvas-card">

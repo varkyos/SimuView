@@ -484,13 +484,30 @@ export function buildFdtd3dGeometry(
   const eoTensor = materialStack ? evaluateLayerIndex(materialStack.eoFilm, config.wavelengthNm) : null;
   const mats = materialStack
     ? {
-        nSi3N4: evaluateLayerScalarForPolarization(materialStack.core, config.wavelengthNm, pol),
-        nSiO2: evaluateLayerScalarForPolarization(materialStack.box, config.wavelengthNm, pol),
+        nSi3N4:
+          config.customWaveguide?.nCore !== undefined && Number.isFinite(config.customWaveguide.nCore)
+            ? config.customWaveguide.nCore
+            : evaluateLayerScalarForPolarization(materialStack.core, config.wavelengthNm, pol),
+        nSiO2:
+          config.customWaveguide?.nClad !== undefined && Number.isFinite(config.customWaveguide.nClad)
+            ? config.customWaveguide.nClad
+            : evaluateLayerScalarForPolarization(materialStack.box, config.wavelengthNm, pol),
         nSi: evaluateLayerScalarForPolarization(materialStack.substrate, config.wavelengthNm, pol),
         nTflnE: evaluateLayerScalarForPolarization(materialStack.eoFilm, config.wavelengthNm, pol),
         nAir: 1.0,
       }
-    : { ...sell, nAir: 1.0 };
+    : {
+        ...sell,
+        nSi3N4:
+          config.customWaveguide?.nCore !== undefined && Number.isFinite(config.customWaveguide.nCore)
+            ? config.customWaveguide.nCore
+            : sell.nSi3N4,
+        nSiO2:
+          config.customWaveguide?.nClad !== undefined && Number.isFinite(config.customWaveguide.nClad)
+            ? config.customWaveguide.nClad
+            : sell.nSiO2,
+        nAir: 1.0,
+      };
 
   const ca = new Float32Array(totalCells);
   const cb = new Float32Array(totalCells);
@@ -519,6 +536,18 @@ export function buildFdtd3dGeometry(
   const yCenterIdx = (ny - 1) * 0.5;
   const zCenterIdx = (nz - 1) * 0.5;
 
+  // Optional ROI offset shifts the physical sampling window (clamped safely inside non-PML interior)
+  const maxSafeShiftX = Math.max(0, (nx - 2 * pml) * dxUm * 0.25);
+  const maxSafeShiftY = Math.max(0, (ny - 2 * pml) * dyUm * 0.3);
+  const roiOffsetX =
+    config.roi && Number.isFinite(config.roi.centerXUm)
+      ? Math.max(-maxSafeShiftX, Math.min(maxSafeShiftX, config.roi.centerXUm))
+      : 0;
+  const roiOffsetY =
+    config.roi && Number.isFinite(config.roi.centerYUm)
+      ? Math.max(-maxSafeShiftY, Math.min(maxSafeShiftY, config.roi.centerYUm))
+      : 0;
+
   // Fast coarse pass + 2x2x2 subpixel permittivity / metal fill-fraction averaging on boundary cells
   const coarseN = new Float32Array(totalCells);
   const coarseMetal = new Uint8Array(totalCells);
@@ -526,10 +555,10 @@ export function buildFdtd3dGeometry(
     const zUm = (z - zCenterIdx) * dzUm;
     const zOff = z * ny * nx;
     for (let y = 0; y < ny; y += 1) {
-      const yUm = (y - yCenterIdx) * dyUm;
+      const yUm = (y - yCenterIdx) * dyUm + roiOffsetY;
       const rowOff = zOff + y * nx;
       for (let x = 0; x < nx; x += 1) {
-        const xUm = x * dxUm;
+        const xUm = x * dxUm + roiOffsetX;
         const idx = rowOff + x;
         coarseN[idx] = sampleStructureIndex3D(config, xUm, yUm, zUm, xLenUm, mats);
         if (metalMode !== 'none') {
@@ -550,7 +579,7 @@ export function buildFdtd3dGeometry(
     const zOff = z * ny * nx;
     const inInteriorZ = z >= pml && z < nz - pml;
     for (let y = 0; y < ny; y += 1) {
-      const yUm = (y - yCenterIdx) * dyUm;
+      const yUm = (y - yCenterIdx) * dyUm + roiOffsetY;
       const rowOff = zOff + y * nx;
       const inInteriorYZ = inInteriorZ && y >= pml && y < ny - pml;
       for (let x = 0; x < nx; x += 1) {
@@ -586,7 +615,7 @@ export function buildFdtd3dGeometry(
           let hostCount = 0;
           let tinHits = 0;
           let auHits = 0;
-          const xUm = x * dxUm;
+          const xUm = x * dxUm + roiOffsetX;
           for (let sz = 0; sz < 2; sz += 1) {
             const zs = zUm + subOffsets[sz] * dzUm;
             for (let sy = 0; sy < 2; sy += 1) {

@@ -84,6 +84,17 @@ export type OpticalBehavior =
   | 'screen'
   | 'passive-mount';
 
+export interface CatalogParamSpec {
+  key: string;
+  label: string;
+  unit?: string;
+  min: number;
+  max: number;
+  step: number;
+  defaultValue: number;
+  description?: string;
+}
+
 export interface ThorlabsCatalogItem {
   partNumber: string;
   name: string;
@@ -102,6 +113,8 @@ export interface ThorlabsCatalogItem {
   accentColor: string;
   mountParts?: string[]; // e.g. ['BA1S', 'PH3', 'TR3']
   defaultParams?: Record<string, number | string | boolean>;
+  isGeneric?: boolean;
+  paramSpecs?: CatalogParamSpec[];
 }
 
 export interface CategoryMetadata {

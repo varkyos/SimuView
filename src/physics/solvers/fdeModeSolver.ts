@@ -25,7 +25,16 @@ export type CrossSectionKind =
   | 'sin-upper-strip'
   | 'sin-buried-strip'
   | 'bilevel-crosstalk'
-  | 'soi-strip';
+  | 'soi-strip'
+  | 'custom-fiber'
+  | 'custom-waveguide';
+
+export interface CrossSectionRoiUm {
+  centerXUm: number;
+  centerYUm: number;
+  widthUm: number;
+  heightUm: number;
+}
 
 export type FiberCouplingPreset = 'uhna3' | 'smf28' | 'lensed';
 
@@ -58,6 +67,24 @@ export interface FdeCrossSectionConfig {
   indexMatchGel: boolean;
   /** Optional foundry material & birefringence stack overriding built-in Sellmeier layers */
   materialStack?: ChipMaterialStack;
+  /** Optional Region-of-Interest square window (um) restricting the FDE simulation domain */
+  roi?: CrossSectionRoiUm;
+  /** Optional custom circular step-index fiber parameters (when kind === 'custom-fiber') */
+  customFiber?: {
+    coreDiameterUm: number;
+    claddingDiameterUm: number;
+    nCore: number;
+    nClad: number;
+  };
+  /** Optional custom rectangular waveguide parameters (when kind === 'custom-waveguide') */
+  customWaveguide?: {
+    coreWidthUm: number;
+    coreThicknessUm: number;
+    claddingThicknessUm: number;
+    nCore: number;
+    nClad: number;
+    birefringenceDeltaN?: number;
+  };
 }
 
 export interface FdeSolvedMode {
@@ -117,6 +144,13 @@ export interface FdeSolution {
   xMaxUm: number;
   yMinUm: number;
   yMaxUm: number;
+  /** Physical coordinate frame of the solved cross-section domain (um) */
+  domainBoundsUm: {
+    xMinUm: number;
+    xMaxUm: number;
+    yMinUm: number;
+    yMaxUm: number;
+  };
   dxUm: number;
   dyUm: number;
   /** Refractive index map n(x,y) */
@@ -215,6 +249,54 @@ export function createDefaultFdeConfig(
         fiberDyUm: 0,
         fiberGapZUm: 0,
         indexMatchGel: false,
+      };
+    case 'custom-fiber':
+      return {
+        kind,
+        wavelengthNm: 1550,
+        coreWidthUm: 8.2,
+        coreHeightUm: 8.2,
+        tflnThicknessUm: 0.3,
+        electrodeGapUm: 6.5,
+        eoLengthMm: 3.6,
+        crosstalkSepUm: 1.0,
+        crosstalkLengthUm: 220,
+        fiberPreset: 'smf28',
+        fiberDxUm: 0,
+        fiberDyUm: 0,
+        fiberGapZUm: 0,
+        indexMatchGel: false,
+        customFiber: {
+          coreDiameterUm: 8.2,
+          claddingDiameterUm: 125.0,
+          nCore: 1.450,
+          nClad: 1.444,
+        },
+      };
+    case 'custom-waveguide':
+      return {
+        kind,
+        wavelengthNm: 1550,
+        coreWidthUm: 0.8,
+        coreHeightUm: 0.4,
+        tflnThicknessUm: 0.3,
+        electrodeGapUm: 6.5,
+        eoLengthMm: 3.6,
+        crosstalkSepUm: 1.0,
+        crosstalkLengthUm: 220,
+        fiberPreset: 'uhna3',
+        fiberDxUm: 0,
+        fiberDyUm: 0,
+        fiberGapZUm: 0,
+        indexMatchGel: false,
+        customWaveguide: {
+          coreWidthUm: 0.8,
+          coreThicknessUm: 0.4,
+          claddingThicknessUm: 2.0,
+          nCore: 1.996,
+          nClad: 1.444,
+          birefringenceDeltaN: 0,
+        },
       };
     case 'tfln-hybrid-eo':
     default:
@@ -325,18 +407,38 @@ function buildCrossSectionGrid(
   const nx = isHybrid ? 76 : 64;
   const ny = 56;
 
-  // Wider window for hybrid TFLN (to capture 6.5 um electrode gap cleanly)
-  const xHalf = isHybrid
+  // Wider window for hybrid TFLN (to capture 6.5 um electrode gap cleanly) or custom fiber
+  const defaultXHalf = isHybrid
     ? Math.max(4.8, config.electrodeGapUm * 0.72)
-    : config.kind === 'bilevel-crosstalk'
-      ? Math.max(2.6, config.crosstalkSepUm + 1.8)
-      : Math.max(2.4, config.coreWidthUm * 1.8);
-  const yHalf = isHybrid ? 1.8 : 1.7;
+    : config.kind === 'custom-fiber'
+      ? Math.max(4.0, (config.customFiber?.coreDiameterUm ?? 8.2) * 1.35)
+      : config.kind === 'custom-waveguide'
+        ? Math.max(2.4, (config.customWaveguide?.coreWidthUm ?? config.coreWidthUm) * 2.0)
+        : config.kind === 'bilevel-crosstalk'
+          ? Math.max(2.6, config.crosstalkSepUm + 1.8)
+          : Math.max(2.4, config.coreWidthUm * 1.8);
+  const defaultYHalf =
+    config.kind === 'custom-fiber'
+      ? defaultXHalf
+      : config.kind === 'custom-waveguide'
+        ? Math.max(1.7, (config.customWaveguide?.claddingThicknessUm ?? 2.0) * 0.85)
+        : isHybrid
+          ? 1.8
+          : 1.7;
 
-  const xMinUm = -xHalf;
-  const xMaxUm = xHalf;
-  const yMinUm = -yHalf;
-  const yMaxUm = yHalf;
+  const hasRoi =
+    config.roi !== undefined &&
+    Number.isFinite(config.roi.centerXUm) &&
+    Number.isFinite(config.roi.centerYUm) &&
+    Number.isFinite(config.roi.widthUm) &&
+    Number.isFinite(config.roi.heightUm);
+  const roiW = hasRoi ? Math.max(0.6, config.roi!.widthUm) : defaultXHalf * 2;
+  const roiH = hasRoi ? Math.max(0.6, config.roi!.heightUm) : defaultYHalf * 2;
+
+  const xMinUm = hasRoi ? config.roi!.centerXUm - roiW * 0.5 : -defaultXHalf;
+  const xMaxUm = hasRoi ? config.roi!.centerXUm + roiW * 0.5 : defaultXHalf;
+  const yMinUm = hasRoi ? config.roi!.centerYUm - roiH * 0.5 : -defaultYHalf;
+  const yMaxUm = hasRoi ? config.roi!.centerYUm + roiH * 0.5 : defaultYHalf;
   const dxUm = (xMaxUm - xMinUm) / (nx - 1);
   const dyUm = (yMaxUm - yMinUm) / (ny - 1);
 
@@ -408,6 +510,92 @@ function buildCrossSectionGrid(
       { label: `Buried ${wBuried.toFixed(2)} µm`, x0Um: x1 - wBuried * 0.5, x1Um: x1 + wBuried * 0.5, y0Um: yBuried - h * 0.5, y1Um: yBuried + h * 0.5, color: '#f59e0b' },
       { label: `Upper ${wUpper.toFixed(2)} µm`, x0Um: x2 - wUpper * 0.5, x1Um: x2 + wUpper * 0.5, y0Um: yUpper - h * 0.5, y1Um: yUpper + h * 0.5, color: '#38bdf8' },
     );
+  } else if (config.kind === 'custom-fiber') {
+    const cf = config.customFiber ?? {
+      coreDiameterUm: 8.2,
+      claddingDiameterUm: 125.0,
+      nCore: 1.450,
+      nClad: 1.444,
+    };
+    const rCore = Math.max(0.4, cf.coreDiameterUm * 0.5);
+    const rClad = Math.max(rCore + 0.5, cf.claddingDiameterUm * 0.5);
+    const nCoreFib = Math.max(1.01, cf.nCore);
+    const nCladFib = Math.max(1.0, cf.nClad);
+    for (let j = 0; j < ny; j += 1) {
+      const y = yMinUm + j * dyUm;
+      for (let i = 0; i < nx; i += 1) {
+        const x = xMinUm + i * dxUm;
+        const idx = j * nx + i;
+        const r = Math.hypot(x, y);
+        if (r <= rCore) {
+          nMap[idx] = nCoreFib;
+          coreMask[idx] = 1;
+        } else if (r <= rClad) {
+          nMap[idx] = nCladFib;
+        } else {
+          nMap[idx] = 1.0;
+        }
+      }
+    }
+    nMax = Math.max(nCoreFib, nCladFib);
+    regions.push(
+      {
+        label: `Fiber Core Ø${cf.coreDiameterUm.toFixed(1)} µm`,
+        x0Um: -rCore,
+        x1Um: rCore,
+        y0Um: -rCore,
+        y1Um: rCore,
+        color: '#38bdf8',
+      },
+      {
+        label: `Cladding Ø${cf.claddingDiameterUm.toFixed(0)} µm`,
+        x0Um: Math.max(xMinUm, -rClad),
+        x1Um: Math.min(xMaxUm, rClad),
+        y0Um: Math.max(yMinUm, -rClad),
+        y1Um: Math.min(yMaxUm, rClad),
+        color: '#64748b',
+      },
+    );
+  } else if (config.kind === 'custom-waveguide') {
+    const cw = config.customWaveguide ?? {
+      coreWidthUm: w,
+      coreThicknessUm: h,
+      claddingThicknessUm: 2.0,
+      nCore: nSi3N4,
+      nClad: nSiO2,
+      birefringenceDeltaN: 0,
+    };
+    const wC = Math.max(0.15, cw.coreWidthUm);
+    const hC = Math.max(0.08, cw.coreThicknessUm);
+    const hClad = Math.max(hC + 0.2, cw.claddingThicknessUm);
+    const deltaN = cw.birefringenceDeltaN ?? 0;
+    const nCoreActive =
+      activePol === 'TM' ? Math.max(1.01, cw.nCore - deltaN) : Math.max(1.01, cw.nCore);
+    const nCladActive = Math.max(1.0, cw.nClad);
+    for (let j = 0; j < ny; j += 1) {
+      const y = yMinUm + j * dyUm;
+      for (let i = 0; i < nx; i += 1) {
+        const x = xMinUm + i * dxUm;
+        const idx = j * nx + i;
+        if (Math.abs(x) <= wC * 0.5 && Math.abs(y) <= hC * 0.5) {
+          nMap[idx] = nCoreActive;
+          coreMask[idx] = 1;
+        } else if (y > hClad * 0.5) {
+          nMap[idx] = 1.0;
+        } else {
+          nMap[idx] = nCladActive;
+        }
+      }
+    }
+    nMax = Math.max(nCoreActive, nCladActive);
+    regions.push({
+      label: `Custom Core (${wC.toFixed(2)}×${hC.toFixed(2)} µm)`,
+      x0Um: -wC * 0.5,
+      x1Um: wC * 0.5,
+      y0Um: -hC * 0.5,
+      y1Um: hC * 0.5,
+      color: '#38bdf8',
+    });
   } else {
     const nCore = config.kind === 'soi-strip' ? nSi : nSi3N4;
     for (let j = 0; j < ny; j += 1) {
@@ -986,11 +1174,18 @@ export function solveFdeCrossSection(config: FdeCrossSectionConfig): FdeSolution
   }
 
   let birefringenceDeltaNEff: number | undefined;
-  if (config.materialStack) {
-    const coreIdx = evaluateLayerIndex(config.materialStack.core, config.wavelengthNm);
-    const eoIdx = evaluateLayerIndex(config.materialStack.eoFilm, config.wavelengthNm);
-    if (coreIdx.isBirefringent || eoIdx.isBirefringent) {
-      const activePol = config.materialStack.polarization;
+  const hasCustomBiref =
+    config.kind === 'custom-waveguide' &&
+    Math.abs(config.customWaveguide?.birefringenceDeltaN ?? 0) > 1e-5;
+  if (config.materialStack || hasCustomBiref) {
+    const coreIdx = config.materialStack
+      ? evaluateLayerIndex(config.materialStack.core, config.wavelengthNm)
+      : null;
+    const eoIdx = config.materialStack
+      ? evaluateLayerIndex(config.materialStack.eoFilm, config.wavelengthNm)
+      : null;
+    if (hasCustomBiref || coreIdx?.isBirefringent || eoIdx?.isBirefringent) {
+      const activePol = config.materialStack?.polarization ?? 'TE';
       if (activePol === 'TM') {
         const gTe = buildCrossSectionGrid(config, 'TE');
         const nTe = solveShiftedHelmholtzMode(gTe, config.wavelengthNm, [], 'symmetric', 7, 24).nEff;
@@ -1013,6 +1208,12 @@ export function solveFdeCrossSection(config: FdeCrossSectionConfig): FdeSolution
     xMaxUm: grid.xMaxUm,
     yMinUm: grid.yMinUm,
     yMaxUm: grid.yMaxUm,
+    domainBoundsUm: {
+      xMinUm: grid.xMinUm,
+      xMaxUm: grid.xMaxUm,
+      yMinUm: grid.yMinUm,
+      yMaxUm: grid.yMaxUm,
+    },
     dxUm: grid.dxUm,
     dyUm: grid.dyUm,
     nMap: grid.nMap,

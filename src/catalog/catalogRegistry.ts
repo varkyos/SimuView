@@ -2,6 +2,7 @@ import { BREADBOARD_ITEMS } from './items/breadboards';
 import { CHIP_ITEMS } from './items/chips';
 import { DETECTOR_ITEMS } from './items/detectors';
 import { FIBER_ITEMS } from './items/fiber';
+import { GENERIC_CATALOG_ITEMS } from './items/generics';
 import { OPTICS_ITEMS } from './items/optics';
 import { OPTOMECHANICS_ITEMS } from './items/optomechanics';
 import { SOURCE_ITEMS } from './items/sources';
@@ -9,6 +10,7 @@ import { STAGE_ITEMS } from './items/stages';
 import type { CatalogCategory, ThorlabsCatalogItem } from './schema';
 
 export const THORLABS_CATALOG: readonly ThorlabsCatalogItem[] = [
+  ...GENERIC_CATALOG_ITEMS,
   ...BREADBOARD_ITEMS,
   ...SOURCE_ITEMS,
   ...OPTICS_ITEMS,
@@ -43,6 +45,13 @@ export function getCatalogItem(partNumber: string): ThorlabsCatalogItem | undefi
     ITEM_BY_PART_NUMBER.get(partNumber) ??
     ITEM_BY_UPPER_PART.get(partNumber.trim().toUpperCase())
   );
+}
+
+/**
+ * Return all generic customizable catalog items.
+ */
+export function getGenericCatalogItems(): ThorlabsCatalogItem[] {
+  return [...GENERIC_CATALOG_ITEMS];
 }
 
 /**

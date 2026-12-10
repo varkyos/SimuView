@@ -429,14 +429,22 @@ export function solveOpticalCircuit(
     const item = getCatalogItem(node.partNumber);
     if (!item) continue;
     const resolved = resolveNodePhysics(node, item);
+    let primitiveType = resolved.primitiveType;
+    if (!node.primitiveType) {
+      if (node.partNumber === 'GEN-MMI') {
+        primitiveType = 'mmi-splitter';
+      } else if (node.partNumber === 'GEN-EO-SHIFTER') {
+        primitiveType = 'eo-phase-shifter';
+      }
+    }
     nodeMeta.set(node.id, {
       node,
-      primitiveType: resolved.primitiveType,
+      primitiveType,
       physics: resolved.physics,
       ports: item.ports.map((p) => p.id),
     });
 
-    if (resolved.primitiveType === 'laser-source') {
+    if (primitiveType === 'laser-source') {
       sourceNodes.push(node.id);
       if (sourceNodes.length === 1) {
         wavelengthNm = globalOverrides?.wavelengthNm ?? numParam(resolved.physics, 'wavelengthNm', 1550);
@@ -446,12 +454,12 @@ export function solveOpticalCircuit(
           globalOverrides?.laserLinewidthMhz ??
           numParam(resolved.physics, 'linewidthMhz', 0.1);
       }
-    } else if (resolved.primitiveType === 'polarizer' && !primaryPolarizerId) {
+    } else if (primitiveType === 'polarizer' && !primaryPolarizerId) {
       primaryPolarizerId = node.id;
     } else if (
-      (resolved.primitiveType === 'detector' ||
-        resolved.primitiveType === 'beam-profiler' ||
-        resolved.primitiveType === 'farfield-screen') &&
+      (primitiveType === 'detector' ||
+        primitiveType === 'beam-profiler' ||
+        primitiveType === 'farfield-screen') &&
       !primaryDetectorId
     ) {
       primaryDetectorId = node.id;
@@ -538,11 +546,19 @@ export function solveOpticalCircuit(
     const ports = meta.ports;
 
     if (pType === 'laser-source') {
+      const hasExplicitPowerMw =
+        typeof meta.node.params?.powerMw === 'number' ||
+        (meta.node.partNumber === 'GEN-SOURCE' && typeof ph.powerMw === 'number');
       const pMw =
         nodeId === sourceNodes[0] && globalOverrides?.laserPowerMw !== undefined
           ? Math.max(0, globalOverrides.laserPowerMw)
-          : Math.max(0, numParam(ph, 'laserPowerMw', numParam(ph, 'powerMw', 10)));
-      const sopDeg = numParam(ph, 'sopAngleDeg', 0);
+          : hasExplicitPowerMw
+            ? Math.max(0, numParam(ph, 'powerMw', 10))
+            : Math.max(0, numParam(ph, 'laserPowerMw', numParam(ph, 'powerMw', 10)));
+      const sopDeg =
+        typeof ph.polarizationDeg === 'number' && meta.node.params?.sopAngleDeg === undefined
+          ? ph.polarizationDeg
+          : numParam(ph, 'sopAngleDeg', 0);
       const ellDeg = numParam(ph, 'ellipticityDeg', 0);
       const jVec = jonesFromLaser(sopDeg, ellDeg);
       const amp = Math.sqrt(pMw);
@@ -568,11 +584,19 @@ export function solveOpticalCircuit(
     }
 
     if (pType === 'polarizer') {
+      const defaultPolAngle =
+        typeof ph.angleDeg === 'number' && meta.node.params?.polarizerAngleDeg === undefined
+          ? ph.angleDeg
+          : numParam(ph, 'polarizerAngleDeg', 0);
       const angleDeg =
         nodeId === primaryPolarizerId && globalOverrides?.polarizerAngleDeg !== undefined
           ? globalOverrides.polarizerAngleDeg
-          : numParam(ph, 'polarizerAngleDeg', 0);
-      const erDb = isIdeal ? 50 : numParam(ph, 'extinctionRatioDb', 40);
+          : defaultPolAngle;
+      const erDb = isIdeal
+        ? 50
+        : typeof ph.extinctionDb === 'number' && meta.node.params?.extinctionRatioDb === undefined
+          ? ph.extinctionDb
+          : numParam(ph, 'extinctionRatioDb', 40);
       const bound = resolveGenericBoundLoss(nodeId);
       const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.4));
       const J = jonesPolarizer(angleDeg, erDb, ilDb);
@@ -626,11 +650,15 @@ export function solveOpticalCircuit(
 
     if (pType === 'mirror') {
       const bound = resolveGenericBoundLoss(nodeId);
+      const baseRefl =
+        typeof ph.reflectancePct === 'number' && meta.node.params?.reflectivity === undefined
+          ? Math.max(0, Math.min(1, ph.reflectancePct / 100))
+          : numParam(ph, 'reflectivity', 0.995);
       const refl = isIdeal
         ? 1.0
         : bound
           ? Math.pow(10, -bound.lossDb / 10)
-          : numParam(ph, 'reflectivity', 0.995);
+          : baseRefl;
       const J = jonesMirror(refl, Math.PI);
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
@@ -653,7 +681,11 @@ export function solveOpticalCircuit(
     }
 
     if (pType === 'beamsplitter') {
-      const split = Math.max(0.01, Math.min(0.99, numParam(ph, 'splitRatio', 0.5)));
+      const rawSplit =
+        typeof ph.splitRatioPct === 'number' && meta.node.params?.splitRatio === undefined
+          ? ph.splitRatioPct / 100
+          : numParam(ph, 'splitRatio', 0.5);
+      const split = Math.max(0.01, Math.min(0.99, rawSplit));
       const bound = resolveGenericBoundLoss(nodeId);
       const ilDb = isIdeal ? 0 : (bound ? bound.lossDb : numParam(ph, 'insertionLossDb', 0.15));
       const isPbs = boolParam(ph, 'isPolarizing', false);
@@ -804,7 +836,7 @@ export function solveOpticalCircuit(
       const baseElDb = isIdeal ? 0 : Math.max(0, numParam(ph, 'excessLossDb', 0.25));
       const imbDb = isIdeal ? 0 : numParam(ph, 'imbalanceDb', 0.0);
       const lamUm = Math.max(0.5, wavelengthNm * 1e-3);
-      const nClad = 1.444;
+      const nClad = Math.max(1.0, numParam(ph, 'nClad', 1.444));
       const wEff = wUm + (lamUm / Math.PI) / Math.sqrt(Math.max(0.05, nCore * nCore - nClad * nClad));
       const lPiUm = (4 * nCore * wEff * wEff) / (3 * lamUm);
       const lOptUm = 0.375 * lPiUm;
@@ -932,11 +964,17 @@ export function solveOpticalCircuit(
         tflnConfig: globalOverrides?.tflnConfig,
       });
       const resolvedCm = resolveActiveNodeCompactModel(nodeId, geomHash);
-      const driveV = numParam(ph, 'driveVoltageV', 0.0);
+      const driveV =
+        typeof ph.voltageV === 'number' && meta.node.params?.driveVoltageV === undefined
+          ? ph.voltageV
+          : numParam(ph, 'driveVoltageV', 0.0);
       const lenMm = Math.max(0.2, numParam(ph, 'lengthMm', 3.6));
       const gapUm = Math.max(2.0, numParam(ph, 'electrodeGapUm', 4.5));
 
-      let nEff = numParam(ph, 'nEff', 1.897);
+      let nEff =
+        typeof ph.nEff === 'number'
+          ? ph.nEff
+          : numParam(ph, 'nExtraordinary', 1.897);
       let lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', 0.45);
       let vPiEff = Math.max(1.0, numParam(ph, 'vPiVolts', 10.0)) * (wavelengthNm / 1550.0) * (gapUm / 4.5) * (3.6 / lenMm);
 
@@ -949,7 +987,12 @@ export function solveOpticalCircuit(
         }
       }
 
-      const ilDb = (lenMm / 10) * lossCm;
+      const ilDb =
+        isIdeal
+          ? 0
+          : typeof ph.insertionLossDb === 'number' && meta.node.params?.lossDbPerCm === undefined
+            ? Math.max(0, ph.insertionLossDb)
+            : (lenMm / 10) * lossCm;
       const pockelsPhase = (Math.PI * driveV) / Math.max(0.5, vPiEff);
       const extraPhase = globalOverrides?.phaseShiftRad ?? 0;
       const beta = (2 * Math.PI * nEff) / Math.max(0.4e-3, wavelengthNm * 1e-6);
@@ -1010,8 +1053,21 @@ export function solveOpticalCircuit(
       }
 
       const lenMm = numParam(ph, 'lengthMm', 10);
-      let lossCm = isIdeal ? 0 : numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3);
-      let nEff = numParam(ph, 'nEff', 1.62);
+      let lossCm = isIdeal
+        ? 0
+        : numParam(
+            ph,
+            'propagationLossDbPerCm',
+            numParam(ph, 'lossDbPerCm', pType === 'opa-array' ? 1.5 : 0.3)
+          );
+      let nEff =
+        typeof ph.nEff === 'number'
+          ? ph.nEff
+          : typeof ph.nCore === 'number'
+            ? numParam(ph, 'nClad', 1.444) +
+              0.65 * Math.max(0, ph.nCore - numParam(ph, 'nClad', 1.444)) +
+              0.5 * numParam(ph, 'birefringenceDeltaN', 0)
+            : 1.62;
 
       if (resolvedCm.model && resolvedCm.model.kind === 'mode-fde') {
         const ev = evaluateModeFdeAtWavelength(resolvedCm.model as ModeFdeCompactModel, wavelengthNm);
@@ -1052,28 +1108,67 @@ export function solveOpticalCircuit(
       continue;
     }
 
-    // Pass-through: thin-lens, fiber-port, stage-alignment (honors explicit bound compact models)
+    // Pass-through: thin-lens, fiber-port, stage-alignment (honors explicit bound compact models and GEN-FIBER)
     if (
       pType === 'thin-lens' ||
       pType === 'fiber-port' ||
       pType === 'stage-alignment'
     ) {
       const bound = resolveGenericBoundLoss(nodeId);
+      const isGenericFiber =
+        meta.node.partNumber === 'GEN-FIBER' || typeof ph.attenuationDbPerKm === 'number';
       let ilDb = 0;
+      let phaseRad = 0;
       if (!isIdeal) {
         if (bound) {
           ilDb = bound.lossDb;
+        } else if (isGenericFiber) {
+          const lengthM = Math.max(0, numParam(ph, 'lengthM', 2.0));
+          const attenDbPerKm = Math.max(0, numParam(ph, 'attenuationDbPerKm', 0.2));
+          const extraIlDb = Math.max(0, numParam(ph, 'insertionLossDb', 0.15));
+          ilDb = (attenDbPerKm * lengthM) / 1000 + extraIlDb;
         } else if (pType === 'thin-lens') {
-          const r = numParam(ph, 'arCoatingReflectivity', 0.0025);
+          const r =
+            typeof ph.arReflectancePct === 'number' &&
+            meta.node.params?.arCoatingReflectivity === undefined
+              ? Math.max(0, Math.min(0.49, ph.arReflectancePct / 100))
+              : numParam(ph, 'arCoatingReflectivity', 0.0025);
           ilDb = -10 * Math.log10(Math.max(0.5, 1 - 2 * r));
         } else if (pType === 'fiber-port') {
-          ilDb = numParam(ph, 'arLossDb', 0.15);
+          if (
+            meta.node.partNumber === 'GEN-COUPLER' ||
+            typeof ph.offsetXUm === 'number' ||
+            typeof ph.offsetYUm === 'number' ||
+            typeof ph.gapZUm === 'number'
+          ) {
+            const wUm = numParam(ph, 'fiberMfdUm', 4.1) * 0.5;
+            const ev = analyticGaussianCouplingEfficiency({
+              w1Um: wUm,
+              w2Um: wUm,
+              wavelengthNm,
+              dxUm: numParam(ph, 'offsetXUm', 0),
+              dyUm: numParam(ph, 'offsetYUm', 0),
+              gapZUm: numParam(ph, 'gapZUm', 2),
+              tiltMrad: 0,
+              nMedium: numParam(ph, 'gapIndex', 1.0),
+              nFacet: 1.45,
+              arCoated: true,
+            });
+            ilDb = ev.lossDb;
+          } else {
+            ilDb = numParam(ph, 'arLossDb', 0.15);
+          }
         }
+      }
+      if (isGenericFiber) {
+        const lengthM = Math.max(0, numParam(ph, 'lengthM', 2.0));
+        const nCore = numParam(ph, 'nCore', 1.45);
+        phaseRad = (2 * Math.PI * nCore * lengthM * 1e3) / Math.max(0.4e-3, wavelengthNm * 1e-6);
       }
       const J =
         bound?.s21 && !isIdeal
           ? jonesScalar(bound.s21)
-          : jonesScalar(c(Math.pow(10, -ilDb / 20), 0));
+          : jonesScalar(cFromPolar(Math.pow(10, -ilDb / 20), phaseRad));
       const JRev = bound?.s12 && !isIdeal ? jonesScalar(bound.s12) : J;
       if (ports.length >= 2) {
         sBlocks.push({ fromKey: `${nodeId}::${ports[0]}`, toKey: `${nodeId}::${ports[1]}`, J });
@@ -1091,6 +1186,19 @@ export function solveOpticalCircuit(
           summaryValues: {
             Source: bound.label,
             Loss: `${ilDb.toFixed(2)} dB`,
+          },
+        };
+      } else if (isGenericFiber) {
+        nodeSnapshots[nodeId] = {
+          nodeId,
+          label: meta.node.label ?? meta.node.partNumber,
+          primitiveType: pType,
+          jonesMatrix: J,
+          equations: ['\\text{IL} = \\alpha_{\\text{dB/km}} \\frac{L}{1000} + \\text{IL}_{\\text{conn}}'],
+          summaryValues: {
+            Length: `${numParam(ph, 'lengthM', 2.0).toFixed(2)} m`,
+            CoreClad: `${numParam(ph, 'coreDiameterUm', 8.2).toFixed(1)}/${numParam(ph, 'claddingDiameterUm', 125).toFixed(0)} um`,
+            Loss: `${ilDb.toFixed(3)} dB`,
           },
         };
       }
@@ -1501,7 +1609,11 @@ export function solveOpticalCircuit(
   let detectedSpotRadiusMm = 0.45;
   if (sourceNodes.length > 0) {
     const srcMeta = nodeMeta.get(sourceNodes[0]);
-    const w0Mm = srcMeta ? numParam(srcMeta.physics, 'waistMm', 0.45) : 0.45;
+    const w0Mm = srcMeta
+      ? typeof srcMeta.physics.beamWaistMm === 'number' && srcMeta.node.params?.waistMm === undefined
+        ? srcMeta.physics.beamWaistMm
+        : numParam(srcMeta.physics, 'waistMm', 0.45)
+      : 0.45;
     const m2 = srcMeta ? numParam(srcMeta.physics, 'm2', 1.05) : 1.05;
     const qMap = new Map<string, Complex>();
     qMap.set(sourceNodes[0], createWaistQ(w0Mm, wavelengthNm, m2));
@@ -1518,7 +1630,7 @@ export function solveOpticalCircuit(
       const curMeta = nodeMeta.get(curId);
       if (curMeta?.primitiveType === 'thin-lens') {
         const fMm = numParam(curMeta.physics, 'focalLengthMm', 50);
-        const apMm = numParam(curMeta.physics, 'apertureMm', 22.8);
+        const apMm = numParam(curMeta.physics, 'apertureMm', numParam(curMeta.physics, 'diameterMm', 22.8));
         const wAtLens = beamRadiusFromQ(qCur, wavelengthNm, m2);
         const tAp = isIdeal ? 1.0 : apertureClippingTransmission(wAtLens, apMm);
         qCur = abcdApplyQ(abcdThinLens(fMm), qCur);
@@ -1572,9 +1684,12 @@ export function solveOpticalCircuit(
   let polarizerTransmission = 1.0;
   if (primaryPolarizerId) {
     const pMeta = nodeMeta.get(primaryPolarizerId);
-    const ang =
-      globalOverrides?.polarizerAngleDeg ??
-      (pMeta ? numParam(pMeta.physics, 'polarizerAngleDeg', 0) : 0);
+    const defaultPolAngle = pMeta
+      ? typeof pMeta.physics.angleDeg === 'number' && pMeta.node.params?.polarizerAngleDeg === undefined
+        ? pMeta.physics.angleDeg
+        : numParam(pMeta.physics, 'polarizerAngleDeg', 0)
+      : 0;
+    const ang = globalOverrides?.polarizerAngleDeg ?? defaultPolAngle;
     const cosP = Math.cos((ang * Math.PI) / 180);
     polarizerTransmission = Math.max(1e-5, cosP * cosP);
   }

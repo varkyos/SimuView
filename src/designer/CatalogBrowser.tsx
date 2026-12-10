@@ -7,6 +7,7 @@ import {
   type CatalogCategory,
   type ThorlabsCatalogItem,
 } from '../catalog';
+import { getGenericCatalogItems } from '../catalog/catalogRegistry';
 import { renderCatalogIconSVG } from './symbolRenderer2D';
 
 export interface CatalogBrowserProps {
@@ -26,7 +27,15 @@ const FILTER_PILLS: ReadonlyArray<{ id: FilterTab; label: string }> = [
   { id: 'stages', label: 'Stages' },
   { id: 'chips', label: 'PIC Chips' },
   { id: 'detectors', label: 'Detectors' },
+  { id: 'breadboards', label: 'Tables' },
 ];
+
+function getGenericParamHint(item: ThorlabsCatalogItem): string | null {
+  if (!item.paramSpecs || item.paramSpecs.length === 0) return null;
+  const names = item.paramSpecs.slice(0, 3).map((p) => p.label.replace(/\s*\([^)]*\)/g, ''));
+  const suffix = item.paramSpecs.length > 3 ? ` +${item.paramSpecs.length - 3}` : '';
+  return `Custom: ${names.join(' · ')}${suffix}`;
+}
 
 interface ThorlabsManifest {
   availableParts?: string[];
@@ -40,7 +49,17 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
 }) => {
   const [query, setQuery] = useState('');
   const [activeCategory, setActiveCategory] = useState<FilterTab>('all');
+  const [showVendorModels, setShowVendorModels] = useState(false);
   const [availableGlbParts, setAvailableGlbParts] = useState<Set<string>>(() => new Set());
+
+  const genericItems = useMemo(() => getGenericCatalogItems(), []);
+  const vendorCount = THORLABS_CATALOG.length - genericItems.length;
+
+  const visibleFilterPills = useMemo(() => {
+    if (showVendorModels) return FILTER_PILLS;
+    const genericCats = new Set(genericItems.map((i) => i.category));
+    return FILTER_PILLS.filter((p) => p.id === 'all' || genericCats.has(p.id));
+  }, [showVendorModels, genericItems]);
 
   // Fetch ./models/thorlabs/manifest.json once on mount to tag real CAD .GLB vs Procedural items
   useEffect(() => {
@@ -76,8 +95,9 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
   }, []);
 
   const filteredItems = useMemo<ThorlabsCatalogItem[]>(() => {
-    return searchCatalog(query, activeCategory);
-  }, [query, activeCategory]);
+    const base = searchCatalog(query, activeCategory);
+    return showVendorModels ? base : base.filter((item) => item.isGeneric === true);
+  }, [query, activeCategory, showVendorModels]);
 
   const handleCardClick = (item: ThorlabsCatalogItem) => {
     if (item.category === 'breadboards') {
@@ -97,15 +117,38 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
   };
 
   return (
-    <aside className="designer-catalog" aria-label="Thorlabs Hardware Catalog">
+    <aside className="designer-catalog" aria-label="Component Catalog">
       <div className="designer-panel-header">
         <span className="designer-panel-title">
           <Package size={13} />
-          Thorlabs Catalog
+          {showVendorModels ? 'All Components' : 'Generic Parts'}
         </span>
-        <span className="designer-count-pill designer-mono">
-          {filteredItems.length}/{THORLABS_CATALOG.length}
-        </span>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+          <button
+            type="button"
+            className={`dsg-vendor-toggle${showVendorModels ? ' is-active' : ''}`}
+            data-testid="catalog-toggle-vendor"
+            onClick={() => {
+              setShowVendorModels((prev) => {
+                const next = !prev;
+                if (!next && activeCategory === 'optomechanics') {
+                  setActiveCategory('all');
+                }
+                return next;
+              });
+            }}
+            title={
+              showVendorModels
+                ? 'Hide vendor-specific Thorlabs models and show only customizable generic placeholders'
+                : 'Also show vendor-specific Thorlabs hardware models'
+            }
+          >
+            {showVendorModels ? 'Generic Only' : `Show Thorlabs (${vendorCount})`}
+          </button>
+          <span className="designer-count-pill designer-mono">
+            {filteredItems.length}/{showVendorModels ? THORLABS_CATALOG.length : genericItems.length}
+          </span>
+        </div>
       </div>
 
       <div className="designer-search-wrap">
@@ -114,10 +157,14 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
           <input
             type="text"
             className="designer-search-input"
-            placeholder="Search part #, lens, OPA, PM400..."
+            placeholder={
+              showVendorModels
+                ? 'Search generic or Thorlabs part #...'
+                : 'Search fiber, lens, waveguide, OPA...'
+            }
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            aria-label="Search Thorlabs catalog"
+            aria-label="Search component catalog"
           />
           {query.length > 0 && (
             <button
@@ -133,7 +180,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
       </div>
 
       <div className="designer-cat-pills" role="tablist" aria-label="Part categories">
-        {FILTER_PILLS.map((pill) => (
+        {visibleFilterPills.map((pill) => (
           <button
             key={pill.id}
             type="button"
@@ -150,7 +197,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
       <div className="designer-catalog-list">
         {filteredItems.length === 0 ? (
           <div className="designer-catalog-empty">
-            No Thorlabs parts match &ldquo;{query}&rdquo;.
+            No {showVendorModels ? '' : 'generic '}parts match &ldquo;{query}&rdquo;.
           </div>
         ) : (
           filteredItems.map((item) => {
@@ -159,6 +206,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
             const isActiveBreadboard =
               isBreadboard && item.partNumber === activeBreadboardPart;
             const catMeta = CATEGORY_METADATA[item.category];
+            const paramHint = item.isGeneric ? getGenericParamHint(item) : null;
 
             return (
               <button
@@ -190,13 +238,25 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
                     <span className="designer-part-num designer-mono">
                       {item.partNumber}
                     </span>
-                    <span
-                      className={`designer-model-badge ${hasGlb ? 'is-glb' : 'is-proc'}`}
-                    >
-                      {hasGlb ? 'CAD .GLB' : 'Procedural'}
-                    </span>
+                    {item.isGeneric ? (
+                      <span className="dsg-generic-badge">Generic</span>
+                    ) : (
+                      <span
+                        className={`designer-model-badge ${hasGlb ? 'is-glb' : 'is-proc'}`}
+                      >
+                        {hasGlb ? 'CAD .GLB' : 'Procedural'}
+                      </span>
+                    )}
                   </div>
                   <div className="designer-card-name">{item.shortName}</div>
+                  {paramHint && (
+                    <div
+                      className="designer-card-meta"
+                      style={{ color: '#7dd3fc', fontSize: 9.5, marginTop: 1 }}
+                    >
+                      {paramHint}
+                    </div>
+                  )}
                   <div className="designer-card-meta">
                     <span
                       className="designer-card-dot"
@@ -228,7 +288,7 @@ export const CatalogBrowser: React.FC<CatalogBrowserProps> = ({
       </div>
 
       <div className="designer-catalog-hint">
-        Click any part or drag it directly onto the optical breadboard.
+        Click or drag any part onto the bench, then customize its parameters in the Inspector.
       </div>
     </aside>
   );

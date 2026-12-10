@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FlaskConical,
   Link2,
+  RotateCcw,
   RotateCw,
   Sliders,
   Trash2,
@@ -431,6 +432,114 @@ export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
             </div>
           )}
 
+          {/* Generic / Custom Component Parameters Editor */}
+          {selectedItem.paramSpecs && selectedItem.paramSpecs.length > 0 && (() => {
+            const specs = selectedItem.paramSpecs;
+            const handleResetDefaults = () => {
+              const resetParams: Record<string, number | string | boolean> = {
+                ...(selectedNode.params ?? {}),
+              };
+              const resetPhysics: Record<string, number | string | boolean> = {
+                ...(selectedNode.physics ?? {}),
+              };
+              for (const s of specs) {
+                resetParams[s.key] = s.defaultValue;
+                resetPhysics[s.key] = s.defaultValue;
+              }
+              onUpdateNode(selectedNode.id, {
+                params: resetParams,
+                physics: resetPhysics,
+              });
+            };
+
+            return (
+              <div className="designer-insp-card dsg-param-specs-card">
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 4 }}>
+                  <span className="designer-field-label" style={{ marginBottom: 0 }}>
+                    Component Parameters (Customizable)
+                  </span>
+                  <button
+                    type="button"
+                    className="dsg-vendor-toggle"
+                    onClick={handleResetDefaults}
+                    title="Reset all parameters to default values"
+                  >
+                    <RotateCcw size={10} />
+                    Reset Defaults
+                  </button>
+                </div>
+
+                {specs.map((spec) => {
+                  const rawParam = selectedNode.params?.[spec.key];
+                  const rawPhys = selectedNode.physics?.[spec.key];
+                  const val =
+                    typeof rawParam === 'number' && Number.isFinite(rawParam)
+                      ? rawParam
+                      : typeof rawPhys === 'number' && Number.isFinite(rawPhys)
+                        ? rawPhys
+                        : spec.defaultValue;
+
+                  const updateVal = (num: number) => {
+                    if (!Number.isFinite(num)) return;
+                    onUpdateNode(selectedNode.id, {
+                      params: { ...(selectedNode.params ?? {}), [spec.key]: num },
+                      physics: { ...(selectedNode.physics ?? {}), [spec.key]: num },
+                    });
+                  };
+
+                  return (
+                    <div key={spec.key} className="dsg-param-spec-row" title={spec.description}>
+                      <div className="dsg-param-spec-head">
+                        <span className="dsg-param-spec-label">{spec.label}</span>
+                        <div className="dsg-param-spec-input-wrap">
+                          <input
+                            type="number"
+                            className="dsg-param-num-input designer-mono"
+                            min={spec.min}
+                            max={spec.max}
+                            step={spec.step}
+                            value={val}
+                            aria-label={spec.label}
+                            onChange={(e) => {
+                              const parsed = parseFloat(e.target.value);
+                              if (Number.isFinite(parsed)) updateVal(parsed);
+                            }}
+                          />
+                          {spec.unit && (
+                            <span className="dsg-param-spec-unit designer-mono">{spec.unit}</span>
+                          )}
+                        </div>
+                      </div>
+                      <input
+                        type="range"
+                        min={spec.min}
+                        max={spec.max}
+                        step={spec.step}
+                        value={Math.min(spec.max, Math.max(spec.min, val))}
+                        onChange={(e) => {
+                          const parsed = parseFloat(e.target.value);
+                          if (Number.isFinite(parsed)) updateVal(parsed);
+                        }}
+                      />
+                    </div>
+                  );
+                })}
+
+                {onOpenPhysicsLab && selectedItem.opticalBehavior !== 'passive-mount' && (
+                  <button
+                    type="button"
+                    className="designer-btn is-primary"
+                    style={{ width: '100%', marginTop: 4 }}
+                    onClick={() => onOpenPhysicsLab(selectedNode)}
+                  >
+                    <FlaskConical size={12} />
+                    Simulate in Physics Lab
+                  </button>
+                )}
+              </div>
+            );
+          })()}
+
           {/* Physics Source / Simulation Link (ALL Optical Nodes) */}
           {selectedItem.opticalBehavior !== 'passive-mount' && (() => {
             const resolved = resolveNodePhysics(selectedNode, selectedItem);
@@ -605,13 +714,14 @@ export const NodeInspector2D: React.FC<NodeInspector2DProps> = ({
           {(() => {
             const resolved = resolveNodePhysics(selectedNode, selectedItem);
             const spec = PRIMITIVE_SPECS[resolved.primitiveType];
+            const hasCustomSpecs = Boolean(selectedItem.paramSpecs && selectedItem.paramSpecs.length > 0);
             if (!spec || spec.parameters.length === 0) return null;
             return (
               <div className="designer-insp-card">
                 <span className="designer-field-label">
-                  Physics ({spec.title})
+                  {hasCustomSpecs ? `Lumerical Export (${spec.title})` : `Physics (${spec.title})`}
                 </span>
-                {spec.parameters.map((p) => {
+                {!hasCustomSpecs && spec.parameters.map((p) => {
                   const val =
                     typeof resolved.physics[p.key] === 'number'
                       ? (resolved.physics[p.key] as number)
