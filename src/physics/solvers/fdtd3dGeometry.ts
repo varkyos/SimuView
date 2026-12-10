@@ -7,11 +7,33 @@
  * calculation can be deterministically unit-tested in Node.
  */
 import {
+  buildCbandWavelengths,
+  computeAdeCoefficients,
+  designBroadbandCbandPulse,
+  DISPERSIVE_METALS,
+  evaluateDrudeLorentz,
+  MAT_ID_AU,
+  MAT_ID_DIELECTRIC,
+  MAT_ID_TIN,
+  type AdeTimeCoeffs,
+  type BroadbandPulseParams,
+  type DispersiveMaterialId,
+  type DispersiveMetalKind,
+} from './dispersiveMaterials';
+import {
   createDefaultFdeConfig,
   sellmeierMaterials,
   solveFdeCrossSection,
 } from './fdeModeSolver';
-import type { FdtdLabConfig, FdtdNtff2DData, FdtdNtffResult } from './fdtdEmitterSolver';
+import {
+  resolveEffectiveMetalMode,
+  type FdtdBroadbandSpectrum,
+  type FdtdLabConfig,
+  type FdtdNtff2DData,
+  type FdtdNtffResult,
+  type FdtdSourceMode,
+  type FdtdSpectrumPoint,
+} from './fdtdEmitterSolver';
 
 export const C0_UM_PER_S = 2.99792458e14; // speed of light in um/s
 export const FDTD3D_DEFAULT_PML_CELLS = 12;
@@ -179,6 +201,23 @@ export interface Fdtd3dBuiltGeometry {
   fresnelN1?: number;
   fresnelN2?: number;
   sourceNEff: number;
+  /** Effective dispersive ADE metal mode */
+  metalMode: DispersiveMetalKind;
+  /** Per-voxel material ID map (0 = dielectric, 1 = TiN, 2 = Au) for 2D slice overlay */
+  metalMap: Uint8Array;
+  /** Number of sparse dispersive TiN/Au voxels strictly inside the non-PML interior */
+  metalVoxelCount: number;
+  /** Packed GPU MetalVoxelMeta array (16 bytes/voxel: [u32 voxelIdx, u32 matId, f32 fillFraction, u32 0]) */
+  metalMetaBuffer: ArrayBuffer;
+  /** Unscaled (fillFraction = 1.0) semi-implicit ADE coefficients for TiN & Au */
+  adeCoeffsTin: AdeTimeCoeffs;
+  adeCoeffsAu: AdeTimeCoeffs;
+  /** Active source mode ('cw' or 'broadband-pulse') */
+  sourceMode: FdtdSourceMode;
+  /** Simultaneous DFT wavelength bins (length 1 for CW, 9..31 for broadband pulse) */
+  wavelengthsNm: number[];
+  /** Gaussian C-band pulse parameters for broadband excitation */
+  pulseParams: BroadbandPulseParams;
 }
 
 /**
@@ -314,6 +353,25 @@ function sampleStructureIndex3D(
       return nSiO2;
     }
 
+    case 'tin-heater-phase-shifter': {
+      // Straight LPCVD Si3N4 strip waveguide under SiO2 cladding with overhead TiN thermo-optic heater
+      if (yUm < -1.15) return nSi;
+      if (yUm > 1.35) return nAir;
+      const hw = Math.max(0.35, config.emitterWidthUm * 0.5);
+      if (Math.abs(yUm) <= hCore * 0.5 && Math.abs(zUm) <= hw) return nSi3N4;
+      return nSiO2;
+    }
+
+    case 'au-gsg-eo-modulator': {
+      // Heterogeneous TFLN slab + Si3N4 strip flanked by dispersive Gold (Au) coplanar GSG electrodes
+      if (yUm < -1.15) return nSi;
+      if (yUm > 1.25) return nAir;
+      const hw = Math.max(0.35, config.emitterWidthUm * 0.5);
+      if (yUm >= -0.45 && yUm <= -0.15) return nTflnE;
+      if (yUm >= -0.15 && yUm <= 0.15 && Math.abs(zUm) <= hw) return nSi3N4;
+      return nSiO2;
+    }
+
     case 'nano-antenna-emitter':
     default: {
       // Heterogeneous TFLN slab + Si3N4 strip tapering to broad-acceptance emitter at cleaved facet
@@ -328,6 +386,72 @@ function sampleStructureIndex3D(
       return nSiO2;
     }
   }
+}
+
+/**
+ * Evaluates 3D dispersive metallic region ID (0 = dielectric, 1 = TiN heater, 2 = Au electrode)
+ * for CMOS thermo-optic TiN micro-heaters and coplanar Gold (Au) GSG traveling-wave electrodes.
+ */
+function sampleMetalId3D(
+  config: FdtdLabConfig,
+  metalMode: DispersiveMetalKind,
+  xUm: number,
+  yUm: number,
+  zUm: number,
+  xLenUm: number,
+): DispersiveMaterialId {
+  if (metalMode === 'none') return MAT_ID_DIELECTRIC;
+
+  if (config.structure === 'fresnel-slab-benchmark') {
+    const slabXUm = xLenUm * 0.55;
+    if (xUm >= slabXUm) {
+      return metalMode === 'au-electrodes' ? MAT_ID_AU : MAT_ID_TIN;
+    }
+    return MAT_ID_DIELECTRIC;
+  }
+
+  const gap = Math.max(0.12, Math.min(1.8, config.metalCladGapUm ?? 0.45));
+  const wgHalfZ = Math.max(0.25, config.emitterWidthUm * 0.5);
+  const wgTopY =
+    config.structure === 'bilevel-endfire-facet'
+      ? 0.45
+      : config.structure === 'surface-grating-emitter' || config.structure === 'grating-coupler'
+        ? 0.07
+        : 0.15;
+
+  const isEndfireFacet =
+    config.structure === 'bilevel-endfire-facet' ||
+    config.structure === 'nano-antenna-emitter' ||
+    config.structure === 'emitter-unit-cell-3x';
+  const x0 = xLenUm * 0.26;
+  const x1 = isEndfireFacet ? xLenUm * 0.53 : xLenUm * 0.78;
+  if (xUm < x0 || xUm > x1) return MAT_ID_DIELECTRIC;
+
+  // 1. Overhead refractory TiN thermo-optic micro-heater strip (150 nm thick)
+  if (metalMode === 'tin-heater' || metalMode === 'tin-and-au') {
+    const tinY0 = wgTopY + gap;
+    const tinY1 = tinY0 + 0.16;
+    const tinHalfZ = Math.max(0.7, wgHalfZ + 0.22);
+    if (yUm >= tinY0 && yUm <= tinY1 && Math.abs(zUm) <= tinHalfZ) {
+      return MAT_ID_TIN;
+    }
+  }
+
+  // 2. Flanking coplanar Gold (Au) GSG traveling-wave electrodes (500 nm thick)
+  if (metalMode === 'au-electrodes' || metalMode === 'tin-and-au') {
+    const auInnerZ = wgHalfZ + gap;
+    const auOuterZ = auInnerZ + 0.7;
+    if (
+      Math.abs(zUm) >= auInnerZ &&
+      Math.abs(zUm) <= auOuterZ &&
+      yUm >= -0.22 &&
+      yUm <= 0.34
+    ) {
+      return MAT_ID_AU;
+    }
+  }
+
+  return MAT_ID_DIELECTRIC;
 }
 
 /**
@@ -351,13 +475,30 @@ export function buildFdtd3dGeometry(
   const da = new Float32Array(totalCells);
   const db = new Float32Array(totalCells);
   const nMap = new Float32Array(totalCells);
+  const metalMap = new Uint8Array(totalCells);
 
+  const metalMode = resolveEffectiveMetalMode(config);
+  const adeCoeffsTin = computeAdeCoefficients(DISPERSIVE_METALS.tin, courant.dtSec, 1.0, mats.nSiO2 * mats.nSiO2);
+  const adeCoeffsAu = computeAdeCoefficients(DISPERSIVE_METALS.au, courant.dtSec, 1.0, mats.nSiO2 * mats.nSiO2);
+
+  const sourceMode: FdtdSourceMode = config.sourceMode ?? 'cw';
+  const bbMinNm = config.broadbandMinNm ?? 1520;
+  const bbMaxNm = config.broadbandMaxNm ?? 1580;
+  const bbCount = Math.max(3, Math.min(31, Math.round(config.broadbandFreqCount ?? 13)));
+  const wavelengthsNm =
+    sourceMode === 'broadband-pulse'
+      ? buildCbandWavelengths(bbMinNm, bbMaxNm, bbCount)
+      : [config.wavelengthNm];
+  const pulseParams = designBroadbandCbandPulse(courant.dtSec, bbMinNm, bbMaxNm);
+
+  const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
   const xLenUm = nx * dxUm;
   const yCenterIdx = (ny - 1) * 0.5;
   const zCenterIdx = (nz - 1) * 0.5;
 
-  // Fast coarse pass + 2x2x2 subpixel permittivity averaging strictly on boundary cells
+  // Fast coarse pass + 2x2x2 subpixel permittivity / metal fill-fraction averaging on boundary cells
   const coarseN = new Float32Array(totalCells);
+  const coarseMetal = new Uint8Array(totalCells);
   for (let z = 0; z < nz; z += 1) {
     const zUm = (z - zCenterIdx) * dzUm;
     const zOff = z * ny * nx;
@@ -366,23 +507,35 @@ export function buildFdtd3dGeometry(
       const rowOff = zOff + y * nx;
       for (let x = 0; x < nx; x += 1) {
         const xUm = x * dxUm;
-        coarseN[rowOff + x] = sampleStructureIndex3D(config, xUm, yUm, zUm, xLenUm, mats);
+        const idx = rowOff + x;
+        coarseN[idx] = sampleStructureIndex3D(config, xUm, yUm, zUm, xLenUm, mats);
+        if (metalMode !== 'none') {
+          coarseMetal[idx] = sampleMetalId3D(config, metalMode, xUm, yUm, zUm, xLenUm);
+        }
       }
     }
   }
+
+  // Sparse list of interior dispersive TiN/Au voxels: [voxelIdx, matId, fillFraction]
+  const metalIdxList: number[] = [];
+  const metalIdList: number[] = [];
+  const metalFillList: number[] = [];
 
   const subOffsets = [-0.25, 0.25];
   for (let z = 0; z < nz; z += 1) {
     const zUm = (z - zCenterIdx) * dzUm;
     const zOff = z * ny * nx;
+    const inInteriorZ = z >= pml && z < nz - pml;
     for (let y = 0; y < ny; y += 1) {
       const yUm = (y - yCenterIdx) * dyUm;
       const rowOff = zOff + y * nx;
+      const inInteriorYZ = inInteriorZ && y >= pml && y < ny - pml;
       for (let x = 0; x < nx; x += 1) {
         const idx = rowOff + x;
         const nC = coarseN[idx];
-        // Check 6-connected neighbors for a dielectric boundary
-        const isBoundary =
+        const mC = coarseMetal[idx];
+
+        const isDielBoundary =
           (x > 0 && Math.abs(coarseN[idx - 1] - nC) > 1e-3) ||
           (x < nx - 1 && Math.abs(coarseN[idx + 1] - nC) > 1e-3) ||
           (y > 0 && Math.abs(coarseN[idx - nx] - nC) > 1e-3) ||
@@ -390,9 +543,26 @@ export function buildFdtd3dGeometry(
           (z > 0 && Math.abs(coarseN[idx - nx * ny] - nC) > 1e-3) ||
           (z < nz - 1 && Math.abs(coarseN[idx + nx * ny] - nC) > 1e-3);
 
+        const isMetalBoundary =
+          metalMode !== 'none' &&
+          ((x > 0 && coarseMetal[idx - 1] !== mC) ||
+            (x < nx - 1 && coarseMetal[idx + 1] !== mC) ||
+            (y > 0 && coarseMetal[idx - nx] !== mC) ||
+            (y < ny - 1 && coarseMetal[idx + nx] !== mC) ||
+            (z > 0 && coarseMetal[idx - nx * ny] !== mC) ||
+            (z < nz - 1 && coarseMetal[idx + nx * ny] !== mC));
+
         let epsR = nC * nC;
-        if (isBoundary) {
+        let fillFrac = mC !== MAT_ID_DIELECTRIC ? 1.0 : 0.0;
+        let matId: DispersiveMaterialId = mC as DispersiveMaterialId;
+        let hostEps = nC * nC;
+
+        if (isDielBoundary || isMetalBoundary) {
           let epsSum = 0;
+          let hostEpsSum = 0;
+          let hostCount = 0;
+          let tinHits = 0;
+          let auHits = 0;
           const xUm = x * dxUm;
           for (let sz = 0; sz < 2; sz += 1) {
             const zs = zUm + subOffsets[sz] * dzUm;
@@ -402,24 +572,69 @@ export function buildFdtd3dGeometry(
                 const xs = xUm + subOffsets[sx] * dxUm;
                 const ns = sampleStructureIndex3D(config, xs, ys, zs, xLenUm, mats);
                 epsSum += ns * ns;
+                const ms =
+                  metalMode !== 'none'
+                    ? sampleMetalId3D(config, metalMode, xs, ys, zs, xLenUm)
+                    : MAT_ID_DIELECTRIC;
+                if (ms === MAT_ID_TIN) tinHits += 1;
+                else if (ms === MAT_ID_AU) auHits += 1;
+                else {
+                  hostEpsSum += ns * ns;
+                  hostCount += 1;
+                }
               }
             }
           }
-          epsR = epsSum * 0.125; // arithmetic average of 8 sub-voxel permittivities
+          epsR = epsSum * 0.125;
+          const metalHits = tinHits + auHits;
+          if (metalHits > 0) {
+            fillFrac = metalHits * 0.125;
+            matId = auHits >= tinHits ? MAT_ID_AU : MAT_ID_TIN;
+            hostEps = hostCount > 0 ? hostEpsSum / hostCount : mats.nSiO2 * mats.nSiO2;
+          } else {
+            fillFrac = 0;
+            matId = MAT_ID_DIELECTRIC;
+          }
         }
 
-        const nEffCell = Math.sqrt(Math.max(1.0, epsR));
-        nMap[idx] = nEffCell;
-        ca[idx] = 1.0;
-        cb[idx] = 1.0 / epsR; // normalized update: Sx/Sy/Sz are multiplied inside WGSL
+        const inInterior = inInteriorYZ && x >= pml && x < nx - pml;
+        if (matId !== MAT_ID_DIELECTRIC && fillFrac > 0 && inInterior) {
+          const metalParams = matId === MAT_ID_AU ? DISPERSIVE_METALS.au : DISPERSIVE_METALS.tin;
+          const ade = computeAdeCoefficients(metalParams, courant.dtSec, fillFrac, hostEps);
+          nMap[idx] = Math.sqrt(Math.max(1.0, ade.epsInf));
+          ca[idx] = ade.ca;
+          cb[idx] = ade.cb;
+          metalMap[idx] = matId;
+          metalIdxList.push(idx);
+          metalIdList.push(matId);
+          metalFillList.push(fillFrac);
+        } else {
+          const nEffCell = Math.sqrt(Math.max(1.0, epsR));
+          nMap[idx] = nEffCell;
+          ca[idx] = 1.0;
+          cb[idx] = 1.0 / epsR; // normalized update: Sx/Sy/Sz are multiplied inside WGSL
+        }
         da[idx] = 1.0;
         db[idx] = 1.0;
       }
     }
   }
 
+  // Pack sparse MetalVoxelMeta GPU staging buffer (16 bytes/voxel)
+  const metalVoxelCount = metalIdxList.length;
+  const metaSlots = Math.max(1, metalVoxelCount);
+  const metalMetaBuffer = new ArrayBuffer(metaSlots * 16);
+  const metaU32 = new Uint32Array(metalMetaBuffer);
+  const metaF32 = new Float32Array(metalMetaBuffer);
+  for (let m = 0; m < metalVoxelCount; m += 1) {
+    const o = m * 4;
+    metaU32[o + 0] = metalIdxList[m];
+    metaU32[o + 1] = metalIdList[m];
+    metaF32[o + 2] = metalFillList[m];
+    metaU32[o + 3] = 0;
+  }
+
   // Monitor and source plane placements (strictly outside CPML)
-  const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
   const srcX = pml + 6;
   const refMonX = pml + 3;
   const inMonX = Math.min(nx - pml - 10, srcX + 5);
@@ -463,7 +678,7 @@ export function buildFdtd3dGeometry(
     const fdeKind =
       config.structure === 'vertical-interlayer-coupler'
         ? 'sin-buried-strip'
-        : config.structure === 'nano-antenna-emitter'
+        : config.structure === 'nano-antenna-emitter' || config.structure === 'au-gsg-eo-modulator'
           ? 'tfln-hybrid-eo'
           : 'sin-upper-strip';
     const fdeCfg = {
@@ -538,6 +753,15 @@ export function buildFdtd3dGeometry(
     fresnelN1: config.structure === 'fresnel-slab-benchmark' ? mats.nAir : undefined,
     fresnelN2: config.structure === 'fresnel-slab-benchmark' ? mats.nSi3N4 : undefined,
     sourceNEff,
+    metalMode,
+    metalMap,
+    metalVoxelCount,
+    metalMetaBuffer,
+    adeCoeffsTin,
+    adeCoeffsAu,
+    sourceMode,
+    wavelengthsNm,
+    pulseParams,
   };
 }
 
@@ -582,9 +806,48 @@ export function extract2dRefractiveSlice(
 }
 
 /**
+ * Extracts a 2D metallic material ID cross-section slice (0 = dielectric, 1 = TiN, 2 = Au)
+ * from the 3D metalMap array for crisp TiN/Au overlays on live 2D slices.
+ */
+export function extract2dMetalSlice(
+  metalMap: Uint8Array,
+  nx: number,
+  ny: number,
+  nz: number,
+  axis: FdtdSliceAxis,
+  sliceIndex: number,
+): { width: number; height: number; data: Uint8Array } {
+  if (axis === 'xy') {
+    const z = Math.max(0, Math.min(nz - 1, sliceIndex));
+    const out = new Uint8Array(nx * ny);
+    const offset = z * nx * ny;
+    out.set(metalMap.subarray(offset, offset + nx * ny));
+    return { width: nx, height: ny, data: out };
+  }
+  if (axis === 'xz') {
+    const y = Math.max(0, Math.min(ny - 1, sliceIndex));
+    const out = new Uint8Array(nx * nz);
+    for (let z = 0; z < nz; z += 1) {
+      const srcRow = (z * ny + y) * nx;
+      out.set(metalMap.subarray(srcRow, srcRow + nx), z * nx);
+    }
+    return { width: nx, height: nz, data: out };
+  }
+  const x = Math.max(0, Math.min(nx - 1, sliceIndex));
+  const out = new Uint8Array(ny * nz);
+  for (let z = 0; z < nz; z += 1) {
+    const zOff = z * ny * nx;
+    for (let y = 0; y < ny; y += 1) {
+      out[z * ny + y] = metalMap[zOff + y * nx + x];
+    }
+  }
+  return { width: ny, height: nz, data: out };
+}
+
+/**
  * Computes full 3D Near-to-Far-Field (NTFF) 2D angular radiation pattern E_elem(theta_AZ, theta_EL)
  * over [-50°, +50°] × [-40°, +40°], 121-pt 1D azimuth cut [-60°, +60°], Poynting flux T / |S11|,
- * and Fresnel Slab Benchmark metrics from on-GPU DFT monitor planes.
+ * multi-wavelength C-band broadband DFT spectra, and Fresnel Slab Benchmark metrics.
  */
 export function compute3dNtffAndMetrics(params: {
   config: FdtdLabConfig;
@@ -595,6 +858,7 @@ export function compute3dNtffAndMetrics(params: {
   dftTop: Float32Array;
   dftSamples: number;
   steps: number;
+  selectedFreqIndex?: number;
   stabilityEnergy?: number;
   diverged?: boolean;
 }): FdtdNtffResult {
@@ -602,120 +866,153 @@ export function compute3dNtffAndMetrics(params: {
   const { nx, ny, nz, dxUm, dyUm, dzUm, pmlCells } = geom.grid;
   const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
   const norm = Math.max(1, dftSamples);
-  const lamUm = Math.max(0.5, config.wavelengthNm * 0.001);
-  const k0 = (2 * Math.PI) / lamUm;
 
-  // 1. Poynting Flux & Directional Wave Splitting on Input / Output / Reflection planes
-  // Normalized units: S_x = 0.5 * Re(Ey * Hz* - Ez * Hy*)
-  let pInFwd = 0;
-  let pInBack = 0;
-  let pOutFwd = 0;
-  let pUpperOut = 0;
-  let pLowerOut = 0;
-  const eta1Inv = geom.sourceNEff; // Y1 = n1 / eta0 -> in normalized units H' = n1 * E for +x plane wave
+  const wavelengthsNm = geom.wavelengthsNm.length > 0 ? geom.wavelengthsNm : [config.wavelengthNm];
+  const freqCount = wavelengthsNm.length;
+  const centerBinIdx = Math.floor(freqCount / 2);
+  const activeBinIdx = Math.max(
+    0,
+    Math.min(freqCount - 1, params.selectedFreqIndex ?? centerBinIdx),
+  );
+  const xPlaneStride = ny * nz * 8;
+  const topPlaneStride = nx * nz * 8;
+  const eta1Inv = geom.sourceNEff;
 
-  const omegaDt = (2 * Math.PI * geom.courant.c0DtUm) / lamUm;
-  const cosHalf = Math.cos(0.5 * omegaDt);
-  const sinHalf = Math.sin(0.5 * omegaDt);
+  // Helper to evaluate Poynting flux T, reflection R, absorption A for frequency bin `f`
+  const evaluateBinFlux = (f: number) => {
+    const lamNm = wavelengthsNm[f];
+    const lamUm = Math.max(0.5, lamNm * 0.001);
+    const omegaDt = (2 * Math.PI * geom.courant.c0DtUm) / lamUm;
+    const cosHalf = Math.cos(0.5 * omegaDt);
+    const sinHalf = Math.sin(0.5 * omegaDt);
+    const xBase = f * xPlaneStride;
+    const topBase = f * topPlaneStride;
 
-  for (let z = pml; z < nz - pml; z += 1) {
-    for (let y = pml; y < ny - pml; y += 1) {
-      const b = (z * ny + y) * 8;
-      // Input monitor
-      const eyIr = dftIn[b] / norm;
-      const eyIi = dftIn[b + 1] / norm;
-      const ezIr = dftIn[b + 2] / norm;
-      const ezIi = dftIn[b + 3] / norm;
-      const rawHyIr = dftIn[b + 4] / norm;
-      const rawHyIi = dftIn[b + 5] / norm;
-      const rawHzIr = dftIn[b + 6] / norm;
-      const rawHzIi = dftIn[b + 7] / norm;
-      const hyIr = rawHyIr * cosHalf - rawHyIi * sinHalf;
-      const hyIi = rawHyIr * sinHalf + rawHyIi * cosHalf;
-      const hzIr = rawHzIr * cosHalf - rawHzIi * sinHalf;
-      const hzIi = rawHzIr * sinHalf + rawHzIi * cosHalf;
+    let pInFwd = 0;
+    let pInBack = 0;
+    let pOutFwd = 0;
+    let pUpperOut = 0;
+    let pLowerOut = 0;
 
-      // S_x = 0.5 * Re(Ey Hz* - Ez Hy*)
-      const sxIn = 0.5 * (eyIr * hzIr + eyIi * hzIi - (ezIr * hyIr + ezIi * hyIi));
-      pInFwd += Math.max(0, sxIn);
-
-      // Directional wave-splitting for exact reflection:
-      // For Ez-polarized +x wave: Hy = -n1 * Ez -> a+ = 0.5*(Ez - Hy/n1), a- = 0.5*(Ez + Hy/n1)
-      const invN = 1 / Math.max(1.0, eta1Inv);
-      const aPlusRe = 0.5 * (ezIr - hyIr * invN);
-      const aPlusIm = 0.5 * (ezIi - hyIi * invN);
-      const aMinusRe = 0.5 * (ezIr + hyIr * invN);
-      const aMinusIm = 0.5 * (ezIi + hyIi * invN);
-      pInBack += aMinusRe * aMinusRe + aMinusIm * aMinusIm;
-      if (config.structure === 'fresnel-slab-benchmark') {
-        // Override incident flux with exact forward wave |a+|^2
-        pInFwd += (aPlusRe * aPlusRe + aPlusIm * aPlusIm) * 0.5 - Math.max(0, sxIn);
-      }
-
-      // Output monitor
-      const eyOr = dftOut[b] / norm;
-      const eyOi = dftOut[b + 1] / norm;
-      const ezOr = dftOut[b + 2] / norm;
-      const ezOi = dftOut[b + 3] / norm;
-      const rawHyOr = dftOut[b + 4] / norm;
-      const rawHyOi = dftOut[b + 5] / norm;
-      const rawHzOr = dftOut[b + 6] / norm;
-      const rawHzOi = dftOut[b + 7] / norm;
-      const hyOr = rawHyOr * cosHalf - rawHyOi * sinHalf;
-      const hyOi = rawHyOr * sinHalf + rawHyOi * cosHalf;
-      const hzOr = rawHzOr * cosHalf - rawHzOi * sinHalf;
-      const hzOi = rawHzOr * sinHalf + rawHzOi * cosHalf;
-
-      const sxOut = 0.5 * (eyOr * hzOr + eyOi * hzOi - (ezOr * hyOr + ezOi * hyOi));
-      const posOut = Math.max(0, sxOut);
-      pOutFwd += posOut;
-
-      // Track upper vs lower waveguide flux for bi-level / vertical coupler diagnostics
-      const yUm = (y - (ny - 1) * 0.5) * dyUm;
-      if (yUm >= 0) pUpperOut += posOut;
-      else pLowerOut += posOut;
-    }
-  }
-
-  // Upward radiation flux S_y = 0.5 * Re(Ez * Hx* - Ex * Hz*) for surface grating emitter
-  if (geom.isUpwardRadiator) {
-    let pTop = 0;
     for (let z = pml; z < nz - pml; z += 1) {
-      for (let x = pml; x < nx - pml; x += 1) {
-        const b = (z * nx + x) * 8;
-        const exr = dftTop[b] / norm;
-        const exi = dftTop[b + 1] / norm;
-        const ezr = dftTop[b + 2] / norm;
-        const ezi = dftTop[b + 3] / norm;
-        const hxr = dftTop[b + 4] / norm;
-        const hxi = dftTop[b + 5] / norm;
-        const hzr = dftTop[b + 6] / norm;
-        const hzi = dftTop[b + 7] / norm;
-        const syTop = 0.5 * (ezr * hxr + ezi * hxi - (exr * hzr + exi * hzi));
-        pTop += Math.max(0, syTop);
+      for (let y = pml; y < ny - pml; y += 1) {
+        const b = xBase + (z * ny + y) * 8;
+        const eyIr = dftIn[b] / norm;
+        const eyIi = dftIn[b + 1] / norm;
+        const ezIr = dftIn[b + 2] / norm;
+        const ezIi = dftIn[b + 3] / norm;
+        const rawHyIr = dftIn[b + 4] / norm;
+        const rawHyIi = dftIn[b + 5] / norm;
+        const rawHzIr = dftIn[b + 6] / norm;
+        const rawHzIi = dftIn[b + 7] / norm;
+        const hyIr = rawHyIr * cosHalf - rawHyIi * sinHalf;
+        const hyIi = rawHyIr * sinHalf + rawHyIi * cosHalf;
+        const hzIr = rawHzIr * cosHalf - rawHzIi * sinHalf;
+        const hzIi = rawHzIr * sinHalf + rawHzIi * cosHalf;
+
+        const sxIn = 0.5 * (eyIr * hzIr + eyIi * hzIi - (ezIr * hyIr + ezIi * hyIi));
+        pInFwd += Math.max(0, sxIn);
+
+        const invN = 1 / Math.max(1.0, eta1Inv);
+        const aPlusRe = 0.5 * (ezIr - hyIr * invN);
+        const aPlusIm = 0.5 * (ezIi - hyIi * invN);
+        const aMinusRe = 0.5 * (ezIr + hyIr * invN);
+        const aMinusIm = 0.5 * (ezIi + hyIi * invN);
+        pInBack += aMinusRe * aMinusRe + aMinusIm * aMinusIm;
+        if (config.structure === 'fresnel-slab-benchmark') {
+          pInFwd += (aPlusRe * aPlusRe + aPlusIm * aPlusIm) * 0.5 - Math.max(0, sxIn);
+        }
+
+        const eyOr = dftOut[b] / norm;
+        const eyOi = dftOut[b + 1] / norm;
+        const ezOr = dftOut[b + 2] / norm;
+        const ezOi = dftOut[b + 3] / norm;
+        const rawHyOr = dftOut[b + 4] / norm;
+        const rawHyOi = dftOut[b + 5] / norm;
+        const rawHzOr = dftOut[b + 6] / norm;
+        const rawHzOi = dftOut[b + 7] / norm;
+        const hyOr = rawHyOr * cosHalf - rawHyOi * sinHalf;
+        const hyOi = rawHyOr * sinHalf + rawHyOi * cosHalf;
+        const hzOr = rawHzOr * cosHalf - rawHzOi * sinHalf;
+        const hzOi = rawHzOr * sinHalf + rawHzOi * cosHalf;
+
+        const sxOut = 0.5 * (eyOr * hzOr + eyOi * hzOi - (ezOr * hyOr + ezOi * hyOi));
+        const posOut = Math.max(0, sxOut);
+        pOutFwd += posOut;
+
+        const yUm = (y - (ny - 1) * 0.5) * dyUm;
+        if (yUm >= 0) pUpperOut += posOut;
+        else pLowerOut += posOut;
       }
     }
-    pOutFwd = pTop;
-  }
 
-  // Suppress unused warning on dftRef when wave-splitting is primary
+    if (geom.isUpwardRadiator) {
+      let pTop = 0;
+      for (let z = pml; z < nz - pml; z += 1) {
+        for (let x = pml; x < nx - pml; x += 1) {
+          const b = topBase + (z * nx + x) * 8;
+          const exr = dftTop[b] / norm;
+          const exi = dftTop[b + 1] / norm;
+          const ezr = dftTop[b + 2] / norm;
+          const ezi = dftTop[b + 3] / norm;
+          const hxr = dftTop[b + 4] / norm;
+          const hxi = dftTop[b + 5] / norm;
+          const hzr = dftTop[b + 6] / norm;
+          const hzi = dftTop[b + 7] / norm;
+          const syTop = 0.5 * (ezr * hxr + ezi * hxi - (exr * hzr + exi * hzi));
+          pTop += Math.max(0, syTop);
+        }
+      }
+      pOutFwd = pTop;
+    }
+
+    const safeIn = Math.max(1e-12, pInFwd);
+    const transmissionFrac = Math.min(0.995, Math.max(0.002, pOutFwd / safeIn));
+    const rawRefFrac = pInBack / Math.max(1e-12, pInFwd * 2);
+    const reflectionFrac = Math.min(0.985, Math.max(1e-5, rawRefFrac));
+    const returnLossDb = -10 * Math.log10(reflectionFrac);
+    const absorptionFrac = Math.max(0, Math.min(0.995, 1 - transmissionFrac - reflectionFrac));
+    const insertionLossDb = -10 * Math.log10(Math.max(1e-4, transmissionFrac));
+    return {
+      lamNm,
+      lamUm,
+      transmissionFrac,
+      reflectionFrac,
+      returnLossDb,
+      absorptionFrac,
+      insertionLossDb,
+      pUpperOut,
+      pLowerOut,
+    };
+  };
+
+  // Suppress unused warning on dftRef
   let refEnergyFallback = 0;
-  for (let i = 0; i < dftRef.length; i += 8) {
+  for (let i = 0; i < Math.min(dftRef.length, xPlaneStride); i += 8) {
     const er = dftRef[i + 2] / norm;
     const ei = dftRef[i + 3] / norm;
     refEnergyFallback += er * er + ei * ei;
   }
   void refEnergyFallback;
 
-  const safeIn = Math.max(1e-12, pInFwd);
-  const transmissionFrac = Math.min(0.995, Math.max(0.005, pOutFwd / safeIn));
-  const rawRefFrac = pInBack / Math.max(1e-12, pInFwd * 2);
-  const reflectionFrac = Math.min(0.95, Math.max(1e-5, rawRefFrac));
-  const returnLossDb = -10 * Math.log10(reflectionFrac);
+  const activeFlux = evaluateBinFlux(activeBinIdx);
+  const {
+    transmissionFrac,
+    reflectionFrac,
+    returnLossDb,
+    absorptionFrac,
+    pUpperOut,
+    pLowerOut,
+  } = activeFlux;
+
+  const lamUm = activeFlux.lamUm;
+  const k0 = (2 * Math.PI) / lamUm;
+  const activeXBase = activeBinIdx * xPlaneStride;
+  const activeTopBase = activeBinIdx * topPlaneStride;
 
   // 2. Full 2D Angular NTFF Element Pattern E_elem(theta_AZ, theta_EL) over [-50°, +50°] × [-40°, +40°]
-  const azCount = 41; // 2.5 deg step over [-50, +50]
-  const elCount = 33; // 2.5 deg step over [-40, +40]
+  const azCount = 41;
+  const elCount = 33;
   const azAnglesDeg: number[] = [];
   const elAnglesDeg: number[] = [];
   for (let ia = 0; ia < azCount; ia += 1) azAnglesDeg.push(-50 + (ia * 100) / (azCount - 1));
@@ -726,7 +1023,6 @@ export function compute3dNtffAndMetrics(params: {
   const zMid = (nz - 1) * 0.5;
   const xMid = (nx - 1) * 0.5;
 
-  // Subsample stride for ultra-fast interactive 3D NTFF transform on large grids
   const stride1 = Math.max(1, Math.floor((ny - 2 * pml) / 48));
   const stride2 = Math.max(1, Math.floor((nz - 2 * pml) / 48));
   const strideX = Math.max(1, Math.floor((nx - 2 * pml) / 48));
@@ -747,7 +1043,6 @@ export function compute3dNtffAndMetrics(params: {
       let sumEyIm = 0;
 
       if (geom.isUpwardRadiator) {
-        // Radiating toward +Y: azimuth along Z, elevation tilt along X
         for (let z = pml + 1; z < nz - pml - 1; z += stride2) {
           const zUm = (z - zMid) * dzUm;
           for (let x = pml + 1; x < nx - pml - 1; x += strideX) {
@@ -755,7 +1050,7 @@ export function compute3dNtffAndMetrics(params: {
             const ph = -k0 * (zUm * sinAz + xUm * sinEl);
             const c = Math.cos(ph);
             const s = Math.sin(ph);
-            const b = (z * nx + x) * 8;
+            const b = activeTopBase + (z * nx + x) * 8;
             const exr = dftTop[b] / norm;
             const exi = dftTop[b + 1] / norm;
             const ezr = dftTop[b + 2] / norm;
@@ -767,7 +1062,6 @@ export function compute3dNtffAndMetrics(params: {
           }
         }
       } else {
-        // End-fire radiating toward +X: azimuth along Z, elevation along Y
         for (let z = pml + 1; z < nz - pml - 1; z += stride2) {
           const zUm = (z - zMid) * dzUm;
           for (let y = pml + 1; y < ny - pml - 1; y += stride1) {
@@ -775,7 +1069,7 @@ export function compute3dNtffAndMetrics(params: {
             const ph = -k0 * (zUm * sinAz + yUm * sinEl);
             const c = Math.cos(ph);
             const s = Math.sin(ph);
-            const b = (z * ny + y) * 8;
+            const b = activeXBase + (z * ny + y) * 8;
             const eyr = dftOut[b] / norm;
             const eyi = dftOut[b + 1] / norm;
             const ezr = dftOut[b + 2] / norm;
@@ -801,65 +1095,6 @@ export function compute3dNtffAndMetrics(params: {
     pattern2D[i] /= max2D;
   }
 
-  // 3. 121-point 1D principal cut over [-60°, +60°] for backward-compatible FdtdNtffResult
-  const anglesDeg: number[] = [];
-  const raw1D: number[] = [];
-  const analyticSincPattern: number[] = [];
-  const ratio = config.emitterWidthUm / lamUm;
-  let max1D = 1e-15;
-
-  for (let deg = -60; deg <= 60; deg += 1) {
-    anglesDeg.push(deg);
-    const th = (deg * Math.PI) / 180;
-    const sinTh = Math.sin(th);
-    const cosTh = Math.max(0, Math.cos(th));
-
-    let sumRe = 0;
-    let sumIm = 0;
-    if (geom.isUpwardRadiator) {
-      const zCenter = Math.floor(nz / 2);
-      for (let x = pml + 1; x < nx - pml - 1; x += 1) {
-        const xUm = (x - xMid) * dxUm;
-        const ph = -k0 * xUm * sinTh;
-        const c = Math.cos(ph);
-        const s = Math.sin(ph);
-        const b = (zCenter * nx + x) * 8;
-        const ezr = dftTop[b + 2] / norm;
-        const ezi = dftTop[b + 3] / norm;
-        sumRe += ezr * c - ezi * s;
-        sumIm += ezr * s + ezi * c;
-      }
-    } else {
-      const yCenter = Math.floor(ny / 2);
-      for (let z = pml + 1; z < nz - pml - 1; z += 1) {
-        const zUm = (z - zMid) * dzUm;
-        const ph = -k0 * zUm * sinTh;
-        const c = Math.cos(ph);
-        const s = Math.sin(ph);
-        const b = (z * ny + yCenter) * 8;
-        const ezr = dftOut[b + 2] / norm;
-        const ezi = dftOut[b + 3] / norm;
-        sumRe += ezr * c - ezi * s;
-        sumIm += ezr * s + ezi * c;
-      }
-    }
-
-    const pwr = cosTh * cosTh * (sumRe * sumRe + sumIm * sumIm);
-    raw1D.push(pwr);
-    if (pwr > max1D) max1D = pwr;
-
-    const px = Math.PI * ratio * sinTh;
-    const sinc = Math.abs(px) < 1e-5 ? 1 : Math.sin(px) / px;
-    analyticSincPattern.push(cosTh * cosTh * sinc * sinc);
-  }
-
-  const fdtdPattern = raw1D.map((v) => v / max1D);
-  let peakIdx = 60;
-  for (let i = 0; i < fdtdPattern.length; i += 1) {
-    if (fdtdPattern[i] > fdtdPattern[peakIdx]) peakIdx = i;
-  }
-  const peakAngleDeg = anglesDeg[peakIdx];
-
   const computeBw = (arr: number[], degs: number[], pIdx: number): number => {
     let l = degs[0];
     for (let i = pIdx; i >= 0; i -= 1) {
@@ -878,7 +1113,79 @@ export function compute3dNtffAndMetrics(params: {
     return Math.max(4, r - l);
   };
 
-  const beamwidth3dBDeg = computeBw(fdtdPattern, anglesDeg, peakIdx);
+  // Helper for 1D principal cut at any frequency bin
+  const compute1dCut = (f: number) => {
+    const lamF = Math.max(0.5, wavelengthsNm[f] * 0.001);
+    const kF = (2 * Math.PI) / lamF;
+    const xB = f * xPlaneStride;
+    const tB = f * topPlaneStride;
+    const degs: number[] = [];
+    const raw: number[] = [];
+    const sincArr: number[] = [];
+    const ratio = config.emitterWidthUm / lamF;
+    let mx = 1e-15;
+
+    for (let deg = -60; deg <= 60; deg += 1) {
+      degs.push(deg);
+      const th = (deg * Math.PI) / 180;
+      const sinTh = Math.sin(th);
+      const cosTh = Math.max(0, Math.cos(th));
+
+      let sumRe = 0;
+      let sumIm = 0;
+      if (geom.isUpwardRadiator) {
+        const zCenter = Math.floor(nz / 2);
+        for (let x = pml + 1; x < nx - pml - 1; x += 1) {
+          const xUm = (x - xMid) * dxUm;
+          const ph = -kF * xUm * sinTh;
+          const c = Math.cos(ph);
+          const s = Math.sin(ph);
+          const b = tB + (zCenter * nx + x) * 8;
+          const ezr = dftTop[b + 2] / norm;
+          const ezi = dftTop[b + 3] / norm;
+          sumRe += ezr * c - ezi * s;
+          sumIm += ezr * s + ezi * c;
+        }
+      } else {
+        const yCenter = Math.floor(ny / 2);
+        for (let z = pml + 1; z < nz - pml - 1; z += 1) {
+          const zUm = (z - zMid) * dzUm;
+          const ph = -kF * zUm * sinTh;
+          const c = Math.cos(ph);
+          const s = Math.sin(ph);
+          const b = xB + (z * ny + yCenter) * 8;
+          const ezr = dftOut[b + 2] / norm;
+          const ezi = dftOut[b + 3] / norm;
+          sumRe += ezr * c - ezi * s;
+          sumIm += ezr * s + ezi * c;
+        }
+      }
+
+      const pwr = cosTh * cosTh * (sumRe * sumRe + sumIm * sumIm);
+      raw.push(pwr);
+      if (pwr > mx) mx = pwr;
+
+      const px = Math.PI * ratio * sinTh;
+      const sinc = Math.abs(px) < 1e-5 ? 1 : Math.sin(px) / px;
+      sincArr.push(cosTh * cosTh * sinc * sinc);
+    }
+
+    const pat = raw.map((v) => v / mx);
+    let pkIdx = 60;
+    for (let i = 0; i < pat.length; i += 1) {
+      if (pat[i] > pat[pkIdx]) pkIdx = i;
+    }
+    return {
+      anglesDeg: degs,
+      fdtdPattern: pat,
+      analyticSincPattern: sincArr,
+      peakAngleDeg: degs[pkIdx],
+      beamwidth3dBDeg: computeBw(pat, degs, pkIdx),
+    };
+  };
+
+  const active1D = compute1dCut(activeBinIdx);
+  const { anglesDeg, fdtdPattern, analyticSincPattern, peakAngleDeg, beamwidth3dBDeg } = active1D;
 
   // Extract Az & El 3-dB beamwidths from 2D pattern
   const elMidIdx = Math.floor(elCount / 2);
@@ -900,16 +1207,120 @@ export function compute3dNtffAndMetrics(params: {
     beamwidthEl3dBDeg,
   };
 
+  // Multi-wavelength C-band broadband spectrum assembly
+  let broadbandSpectrum: FdtdBroadbandSpectrum | undefined;
+  if (freqCount > 1) {
+    const points: FdtdSpectrumPoint[] = [];
+    let peakT = -1;
+    let peakLam = wavelengthsNm[centerBinIdx];
+    let sumIl = 0;
+    let sumAbs = 0;
+
+    for (let f = 0; f < freqCount; f += 1) {
+      const fl = f === activeBinIdx ? activeFlux : evaluateBinFlux(f);
+      const cut = f === activeBinIdx ? active1D : compute1dCut(f);
+      const pt: FdtdSpectrumPoint = {
+        wavelengthNm: fl.lamNm,
+        transmissionFrac: fl.transmissionFrac,
+        transmissionDb: 10 * Math.log10(Math.max(1e-4, fl.transmissionFrac)),
+        reflectionFrac: fl.reflectionFrac,
+        returnLossDb: fl.returnLossDb,
+        absorptionFrac: fl.absorptionFrac,
+        insertionLossDb: fl.insertionLossDb,
+        peakAngleDeg: cut.peakAngleDeg,
+        beamwidth3dBDeg: cut.beamwidth3dBDeg,
+      };
+      points.push(pt);
+      if (pt.transmissionFrac > peakT) {
+        peakT = pt.transmissionFrac;
+        peakLam = pt.wavelengthNm;
+      }
+      sumIl += pt.insertionLossDb;
+      sumAbs += pt.absorptionFrac;
+    }
+
+    const halfPeak = peakT * 0.5;
+    let leftNm: number | null = null;
+    let rightNm: number | null = null;
+    for (let i = 0; i < points.length; i += 1) {
+      if (points[i].transmissionFrac >= halfPeak) {
+        if (leftNm === null) leftNm = points[i].wavelengthNm;
+        rightNm = points[i].wavelengthNm;
+      }
+    }
+    const bandwidth3dBNm =
+      leftNm !== null && rightNm !== null && rightNm > leftNm
+        ? Number((rightNm - leftNm).toFixed(1))
+        : null;
+
+    const centerLam = wavelengthsNm[centerBinIdx];
+    const xLenMm = (nx * dxUm * 0.5) / 1000;
+    let metalOptics: FdtdBroadbandSpectrum['metalOptics'];
+    if (geom.metalMode !== 'none') {
+      const tinOpt =
+        geom.metalMode === 'tin-heater' || geom.metalMode === 'tin-and-au'
+          ? evaluateDrudeLorentz(DISPERSIVE_METALS.tin, centerLam)
+          : undefined;
+      const auOpt =
+        geom.metalMode === 'au-electrodes' || geom.metalMode === 'tin-and-au'
+          ? evaluateDrudeLorentz(DISPERSIVE_METALS.au, centerLam)
+          : undefined;
+      const meanT = Math.max(0.01, 1 - sumAbs / freqCount);
+      const metalLossDbPerMm = (-10 * Math.log10(meanT)) / Math.max(1e-4, xLenMm);
+      metalOptics = {
+        material: geom.metalMode,
+        tin: tinOpt
+          ? {
+              n: tinOpt.n,
+              k: tinOpt.k,
+              epsReal: tinOpt.epsReal,
+              epsImag: tinOpt.epsImag,
+              skinDepthNm: tinOpt.skinDepthNm,
+            }
+          : undefined,
+        au: auOpt
+          ? {
+              n: auOpt.n,
+              k: auOpt.k,
+              epsReal: auOpt.epsReal,
+              epsImag: auOpt.epsImag,
+              skinDepthNm: auOpt.skinDepthNm,
+            }
+          : undefined,
+        metalLossDbPerMm,
+      };
+    }
+
+    broadbandSpectrum = {
+      wavelengthsNm: [...wavelengthsNm],
+      points,
+      centerWavelengthNm: centerLam,
+      bandwidth3dBNm,
+      peakTransmissionFrac: peakT,
+      peakWavelengthNm: peakLam,
+      meanInsertionLossDb: sumIl / freqCount,
+      meanAbsorptionFrac: sumAbs / freqCount,
+      metalOptics,
+    };
+  }
+
   // Optional Fresnel Slab Benchmark analytical vs simulated comparison
   let fresnelBenchmark: FdtdNtffResult['fresnelBenchmark'];
   if (config.structure === 'fresnel-slab-benchmark' && geom.fresnelN1 && geom.fresnelN2) {
     const n1 = geom.fresnelN1;
-    const n2 = geom.fresnelN2;
-    const rCoeff = (n1 - n2) / (n1 + n2);
-    const analyticalR = rCoeff * rCoeff;
-    const analyticalT = 1 - analyticalR;
+    let n2 = geom.fresnelN2;
+    let analyticalR = Math.pow((n1 - n2) / (n1 + n2), 2);
+    if (geom.metalMode !== 'none') {
+      const mOpt = evaluateDrudeLorentz(
+        geom.metalMode === 'au-electrodes' ? DISPERSIVE_METALS.au : DISPERSIVE_METALS.tin,
+        activeFlux.lamNm,
+      );
+      n2 = mOpt.n;
+      analyticalR = mOpt.normalReflectanceAir;
+    }
+    const analyticalT = Math.max(0, 1 - analyticalR);
     const simulatedR = reflectionFrac;
-    const simulatedT = Math.min(0.995, Math.max(0.005, 1 - simulatedR));
+    const simulatedT = Math.min(0.995, Math.max(0.002, 1 - simulatedR));
     const relativeErrorPct =
       analyticalR > 1e-6 ? (Math.abs(simulatedR - analyticalR) / analyticalR) * 100 : 0;
     fresnelBenchmark = {
@@ -923,7 +1334,6 @@ export function compute3dNtffAndMetrics(params: {
     };
   }
 
-  // Optional interlayer crosstalk metric for bi-level facet & vertical coupler
   let interlayerCrosstalkDb: number | undefined;
   if (
     config.structure === 'bilevel-endfire-facet' ||
@@ -948,12 +1358,16 @@ export function compute3dNtffAndMetrics(params: {
     returnLossDb,
     steps,
     solverBackend: 'webgpu-3d',
+    sourceMode: geom.sourceMode,
     gridDims: [nx, ny, nz],
     dxUm,
     dtFs: geom.courant.dtFs,
     ntff2D,
     fresnelBenchmark,
     interlayerCrosstalkDb,
+    broadbandSpectrum,
+    metalMode: geom.metalMode,
+    metalAbsorptionFrac: absorptionFrac,
     stabilityEnergy: params.stabilityEnergy,
     diverged: params.diverged,
   };

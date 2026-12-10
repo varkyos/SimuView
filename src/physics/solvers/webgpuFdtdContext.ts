@@ -139,6 +139,12 @@ export interface Fdtd3dMemorySpec {
   nz: number;
   pmlCells: number;
   dftMonitorCount: number;
+  /** Number of simultaneous frequency/wavelength DFT bins (1 for CW, 9..31 for broadband pulse) */
+  freqCount?: number;
+  /** True when dispersive ADE/Lorentz TiN or Au electrodes are enabled */
+  hasDispersiveMetal?: boolean;
+  /** Estimated fraction of 3D voxels occupied by dispersive TiN/Au metal (default ~0.06) */
+  metalVoxelFraction?: number;
   targetSteps?: number;
   confirmThresholdMb?: number;
 }
@@ -157,6 +163,7 @@ export interface Fdtd3dMemoryEstimate {
   materialBuffersBytes: number;
   cpmlBuffersBytes: number;
   dftBuffersBytes: number;
+  adeMetalBuffersBytes: number;
   sliceAndStagingBytes: number;
   /** Exact total GPU VRAM required (bytes). */
   totalVramBytes: number;
@@ -164,6 +171,8 @@ export interface Fdtd3dMemoryEstimate {
   estimatedSystemRamBytes: number;
   /** Estimated result export payload size (bytes). */
   estimatedExportBytes: number;
+  /** Active simultaneous DFT wavelength bin count */
+  freqCount: number;
   /** Estimated GPU step time (ms/step) and total run duration (s). */
   estimatedStepMs: number;
   estimatedRunDurationSec: number;
@@ -185,7 +194,8 @@ const BYTES_PER_F32 = 4;
  *   - 6 field storage buffers: Ex, Ey, Ez, Hx, Hy, Hz  (each Nx*Ny*Nz*4 bytes)
  *   - 4 material update coefficient buffers: Ca, Cb, Da, Db (each Nx*Ny*Nz*4 bytes)
  *   - 12 compact CPML auxiliary face-slab buffers (psi_E & psi_H on ±X, ±Y, ±Z faces)
- *   - DFT frequency-domain plane accumulators (Re/Im for 4 tangential fields per monitor plane)
+ *   - Multi-frequency DFT plane accumulators (freqCount × Re/Im for 4 tangential fields per monitor plane)
+ *   - Optional sparse ADE Drude-Lorentz auxiliary state buffers (metalMeta, Eold, JD/JL/PL per metal voxel)
  *   - 2D live slice extraction buffer + CPU staging readback buffer + energy stability buffer
  */
 export function estimateFdtd3dMemory(
@@ -197,17 +207,20 @@ export function estimateFdtd3dMemory(
   const nz = Math.max(16, Math.round(spec.nz));
   const pml = Math.max(4, Math.min(24, Math.round(spec.pmlCells)));
   const dftMonitors = Math.max(1, Math.round(spec.dftMonitorCount));
+  const freqCount = Math.max(1, Math.min(31, Math.round(spec.freqCount ?? 1)));
+  const hasMetal = Boolean(spec.hasDispersiveMetal);
+  const metalFrac = Math.max(0.01, Math.min(0.35, spec.metalVoxelFraction ?? 0.06));
   const targetSteps = Math.max(100, Math.round(spec.targetSteps ?? 1000));
   const confirmThresholdMb = Math.max(64, spec.confirmThresholdMb ?? DEFAULT_VRAM_CONFIRM_THRESHOLD_MB);
 
   const totalCells = nx * ny * nz;
-  const singleLargestBufferBytes = totalCells * BYTES_PER_F32;
+  const fieldSingleBufferBytes = totalCells * BYTES_PER_F32;
 
   // 6 field buffers: Ex, Ey, Ez, Hx, Hy, Hz
-  const fieldBuffersBytes = 6 * singleLargestBufferBytes;
+  const fieldBuffersBytes = 6 * fieldSingleBufferBytes;
 
   // 4 material coefficient buffers: Ca, Cb, Da, Db
-  const materialBuffersBytes = 4 * singleLargestBufferBytes;
+  const materialBuffersBytes = 4 * fieldSingleBufferBytes;
 
   // 12 CPML auxiliary face-slab buffers (2 faces × pml thickness per axis × 4 psi components per axis)
   const cpmlXCells = 2 * Math.min(pml, Math.floor(nx / 2)) * ny * nz;
@@ -216,9 +229,20 @@ export function estimateFdtd3dMemory(
   const cpml1dUniformBytes = 3 * 512 * 6 * BYTES_PER_F32; // invKappa/b/c 1D lookup tables
   const cpmlBuffersBytes = (cpmlXCells + cpmlYCells + cpmlZCells) * 4 * BYTES_PER_F32 + cpml1dUniformBytes;
 
-  // DFT frequency accumulators: each monitor plane stores 8 float32 per 2D cell (Re/Im of 2 E + 2 H tangential)
+  // Multi-frequency DFT accumulators: each monitor plane stores freqCount × 8 float32 per 2D cell
   const maxPlaneCells = Math.max(nx * ny, nx * nz, ny * nz);
-  const dftBuffersBytes = dftMonitors * maxPlaneCells * 8 * BYTES_PER_F32;
+  const singleDftPlaneBytes = freqCount * maxPlaneCells * 8 * BYTES_PER_F32;
+  const dftBuffersBytes = dftMonitors * singleDftPlaneBytes;
+
+  // Sparse ADE Drude-Lorentz auxiliary state buffers for TiN / Au voxels:
+  //   metalMeta: 4 u32/f32 per metal voxel (16 B)
+  //   adeEold:   vec4<f32> per metal voxel (16 B)
+  //   adeState:  3 components × [JD, JL, PL, pad] = 12 f32 per metal voxel (48 B)
+  const estimatedMetalVoxels = hasMetal ? Math.max(64, Math.round(totalCells * metalFrac)) : 0;
+  const adeMetalBuffersBytes = hasMetal ? estimatedMetalVoxels * (16 + 16 + 48) + 256 : 0;
+
+  // Single largest GPUBuffer could be a 3D field OR a dense multi-frequency DFT plane on very high bin counts
+  const singleLargestBufferBytes = Math.max(fieldSingleBufferBytes, singleDftPlaneBytes);
 
   // 2D slice GPU output + staging readback + 2D modal source + DFT readback staging + energy guard
   const sliceBytes = maxPlaneCells * BYTES_PER_F32;
@@ -231,16 +255,19 @@ export function estimateFdtd3dMemory(
       materialBuffersBytes +
       cpmlBuffersBytes +
       dftBuffersBytes +
+      adeMetalBuffersBytes +
       sliceAndStagingBytes,
   );
 
   // CPU System RAM needed for voxelization (Ca, Cb, Da, Db, nMap staging) + export arrays
-  const voxelizationRamBytes = 5 * singleLargestBufferBytes;
-  const estimatedExportBytes = Math.ceil(maxPlaneCells * 12 + 256 * 1024); // DFT + NTFF 2D + metadata JSON
+  const voxelizationRamBytes = 5 * fieldSingleBufferBytes + adeMetalBuffersBytes;
+  const estimatedExportBytes = Math.ceil(maxPlaneCells * 12 + freqCount * 8192 + 256 * 1024);
   const estimatedSystemRamBytes = voxelizationRamBytes + estimatedExportBytes;
 
-  // Conservative WebGPU compute throughput estimate (~650 Mcells/s mid-range GPU)
-  const estimatedThroughputMCellsPerSec = 650;
+  // Conservative WebGPU compute throughput estimate (~650 Mcells/s mid-range GPU, slight cost for ADE + multi-DFT)
+  const freqOverhead = 1 + (freqCount - 1) * 0.015;
+  const adeOverhead = hasMetal ? 1.12 : 1.0;
+  const estimatedThroughputMCellsPerSec = 650 / (freqOverhead * adeOverhead);
   const estimatedStepMs = Math.max(0.05, totalCells / (estimatedThroughputMCellsPerSec * 1e3));
   const estimatedRunDurationSec = (estimatedStepMs * targetSteps) / 1000;
 
@@ -278,10 +305,12 @@ export function estimateFdtd3dMemory(
     materialBuffersBytes,
     cpmlBuffersBytes,
     dftBuffersBytes,
+    adeMetalBuffersBytes,
     sliceAndStagingBytes,
     totalVramBytes,
     estimatedSystemRamBytes,
     estimatedExportBytes,
+    freqCount,
     estimatedStepMs,
     estimatedRunDurationSec,
     estimatedThroughputMCellsPerSec,
@@ -347,11 +376,22 @@ export function autoDownscaleToSafeVram(
   dftMonitorCount = 3,
   targetVramMb = DEFAULT_VRAM_CONFIRM_THRESHOLD_MB,
   limits: FdtdGpuLimits = DEFAULT_FDTD_GPU_LIMITS,
+  freqCount = 1,
+  hasDispersiveMetal = false,
 ): { nx: number; ny: number; nz: number } {
   const targetBytes = targetVramMb * 1024 * 1024 * 0.94;
   let cur = autoFitGridToGpu(nx, ny, nz, limits, 0.88);
   let est = estimateFdtd3dMemory(
-    { nx: cur.nx, ny: cur.ny, nz: cur.nz, pmlCells, dftMonitorCount, confirmThresholdMb: targetVramMb },
+    {
+      nx: cur.nx,
+      ny: cur.ny,
+      nz: cur.nz,
+      pmlCells,
+      dftMonitorCount,
+      freqCount,
+      hasDispersiveMetal,
+      confirmThresholdMb: targetVramMb,
+    },
     limits,
   );
   if (est.totalVramBytes <= targetBytes) {
@@ -367,7 +407,16 @@ export function autoDownscaleToSafeVram(
 
   for (let iter = 0; iter < 64; iter += 1) {
     est = estimateFdtd3dMemory(
-      { nx: cur.nx, ny: cur.ny, nz: cur.nz, pmlCells, dftMonitorCount, confirmThresholdMb: targetVramMb },
+      {
+        nx: cur.nx,
+        ny: cur.ny,
+        nz: cur.nz,
+        pmlCells,
+        dftMonitorCount,
+        freqCount,
+        hasDispersiveMetal,
+        confirmThresholdMb: targetVramMb,
+      },
       limits,
     );
     if (est.totalVramBytes <= targetBytes && est.status !== 'blocked') break;

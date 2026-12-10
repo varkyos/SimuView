@@ -18,6 +18,7 @@ import {
   buildCpml1dProfile,
   buildFdtd3dGeometry,
   compute3dNtffAndMetrics,
+  extract2dMetalSlice,
   extract2dRefractiveSlice,
   type Fdtd3dBuiltGeometry,
   type Fdtd3dGridSpec,
@@ -44,6 +45,7 @@ export interface Fdtd3dSliceFrame {
   height: number;
   fieldData: Float32Array;
   nSlice: Float32Array;
+  metalSlice: Uint8Array;
   stepCount: number;
 }
 
@@ -99,6 +101,13 @@ export class WebGpuFdtd3dSolver {
   private bufSlabX!: FdtdGpuBufferLike;
   private bufSlabY!: FdtdGpuBufferLike;
   private bufSlabZ!: FdtdGpuBufferLike;
+  private bufFreqTable!: FdtdGpuBufferLike;
+  private bufAdeTable!: FdtdGpuBufferLike;
+
+  // Sparse dispersive ADE TiN/Au metal buffers
+  private bufMetalMeta!: FdtdGpuBufferLike;
+  private bufAdeEold!: FdtdGpuBufferLike;
+  private bufAdeState!: FdtdGpuBufferLike;
 
   // Source, DFT, live 2D slice, and energy guard buffers
   private bufModeProfile!: FdtdGpuBufferLike;
@@ -130,6 +139,8 @@ export class WebGpuFdtd3dSolver {
   private pipeDftTopY!: { getBindGroupLayout(i: number): unknown };
   private pipeExtractSlice!: { getBindGroupLayout(i: number): unknown };
   private pipeEnergyGuard!: { getBindGroupLayout(i: number): unknown };
+  private pipeAdePre!: { getBindGroupLayout(i: number): unknown };
+  private pipeAdePost!: { getBindGroupLayout(i: number): unknown };
 
   private bgUpdateH0!: unknown;
   private bgUpdateH1!: unknown;
@@ -143,12 +154,17 @@ export class WebGpuFdtd3dSolver {
   private bgCpmlEZ!: unknown;
   private bgSource!: unknown;
   private bgDftX!: unknown;
+  private bgDftX1!: unknown;
   private bgDftTopY!: unknown;
+  private bgDftTopY1!: unknown;
   private bgSlice!: unknown;
   private bgEnergy!: unknown;
+  private bgAdePre!: unknown;
+  private bgAdePost0!: unknown;
+  private bgAdePost1!: unknown;
 
-  // Uniform CPU staging buffer (20 x 4 = 80 bytes)
-  private readonly paramsData = new ArrayBuffer(80);
+  // Uniform CPU staging buffer (24 x 4 = 96 bytes)
+  private readonly paramsData = new ArrayBuffer(96);
   private readonly paramsU32 = new Uint32Array(this.paramsData);
   private readonly paramsF32 = new Float32Array(this.paramsData);
 
@@ -211,6 +227,8 @@ export class WebGpuFdtd3dSolver {
     this.pipeDftTopY = mk('accumulateDftTopY');
     this.pipeExtractSlice = mk('extractSlice');
     this.pipeEnergyGuard = mk('computeEnergyGuard');
+    this.pipeAdePre = mk('adeSaveOldE');
+    this.pipeAdePost = mk('adeFinalizeAndAdvance');
   }
 
   private allocateAndUpload(): void {
@@ -326,9 +344,69 @@ export class WebGpuFdtd3dSolver {
     });
     this.device.queue.writeBuffer(this.bufModeProfile, 0, this.geom.modeProfile2D);
 
-    // 6. On-GPU DFT monitor plane accumulators + staging readbacks
-    const dftXLen = ny * nz * 8;
-    const dftTopLen = nx * nz * 8;
+    // 5B. Broadband DFT frequency table uniform (144 bytes = u32[4] + f32[32])
+    const freqCount = Math.max(1, Math.min(32, this.geom.wavelengthsNm.length));
+    const freqTableBuf = new ArrayBuffer(144);
+    const freqU32 = new Uint32Array(freqTableBuf);
+    const freqF32 = new Float32Array(freqTableBuf);
+    freqU32[0] = freqCount;
+    for (let f = 0; f < freqCount; f += 1) {
+      const lamUm = Math.max(0.5, this.geom.wavelengthsNm[f] * 0.001);
+      freqF32[4 + f] = (2 * Math.PI * this.geom.courant.c0DtUm) / lamUm;
+    }
+    this.bufFreqTable = this.pool.create(this.device, {
+      label: 'broadbandFreqTable',
+      size: freqTableBuf.byteLength,
+      usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.bufFreqTable, 0, freqU32);
+
+    // 5C. Dispersive ADE Drude-Lorentz material table (64 bytes) & sparse metal buffers
+    const adeTableData = new Float32Array(16);
+    const tin = this.geom.adeCoeffsTin;
+    const au = this.geom.adeCoeffsAu;
+    adeTableData[0] = tin.kD;
+    adeTableData[1] = tin.betaD;
+    adeTableData[2] = tin.aL;
+    adeTableData[3] = tin.cL;
+    adeTableData[4] = tin.betaL;
+    adeTableData[8] = au.kD;
+    adeTableData[9] = au.betaD;
+    adeTableData[10] = au.aL;
+    adeTableData[11] = au.cL;
+    adeTableData[12] = au.betaL;
+    this.bufAdeTable = this.pool.create(this.device, {
+      label: 'adeMaterialTable',
+      size: adeTableData.byteLength,
+      usage: GPU_BUF_UNIFORM | GPU_BUF_COPY_DST,
+    });
+    this.device.queue.writeBuffer(this.bufAdeTable, 0, adeTableData);
+
+    const metalSlots = Math.max(1, this.geom.metalVoxelCount);
+    this.bufMetalMeta = this.pool.create(this.device, {
+      label: 'metalVoxelMeta',
+      size: metalSlots * 16,
+      usage: GPU_BUF_STORAGE | GPU_BUF_COPY_DST,
+    });
+    this.device.queue.writeBuffer(
+      this.bufMetalMeta,
+      0,
+      new Uint32Array(this.geom.metalMetaBuffer),
+    );
+    this.bufAdeEold = this.pool.create(this.device, {
+      label: 'adeEold',
+      size: metalSlots * 16,
+      usage: storageRW,
+    });
+    this.bufAdeState = this.pool.create(this.device, {
+      label: 'adeState',
+      size: metalSlots * 3 * 16,
+      usage: storageRW,
+    });
+
+    // 6. Multi-frequency on-GPU DFT monitor plane accumulators + staging readbacks
+    const dftXLen = freqCount * ny * nz * 8;
+    const dftTopLen = freqCount * nx * nz * 8;
     const dftXBytes = dftXLen * 4;
     const dftTopBytes = dftTopLen * 4;
 
@@ -502,6 +580,8 @@ export class WebGpuFdtd3dSolver {
       this.bufDftRef,
       this.bufDftOut,
     ]);
+    this.bgDftX1 = bg(this.pipeDftX, 1, [this.bufFreqTable]);
+
     this.bgDftTopY = bg(this.pipeDftTopY, 0, [
       this.bufSimParams,
       this.bufEx,
@@ -510,6 +590,7 @@ export class WebGpuFdtd3dSolver {
       this.bufHz,
       this.bufDftTop,
     ]);
+    this.bgDftTopY1 = bg(this.pipeDftTopY, 1, [this.bufFreqTable]);
 
     this.bgSlice = bg(this.pipeExtractSlice, 0, [
       this.bufSimParams,
@@ -526,6 +607,27 @@ export class WebGpuFdtd3dSolver {
       this.bufEz,
       this.bufEnergyBuckets,
     ]);
+
+    this.bgAdePre = bg(this.pipeAdePre, 0, [
+      this.bufSimParams,
+      this.bufEx,
+      this.bufEy,
+      this.bufEz,
+      this.bufMetalMeta,
+      this.bufAdeEold,
+    ]);
+
+    this.bgAdePost0 = bg(this.pipeAdePost, 0, [
+      this.bufSimParams,
+      this.bufAdeTable,
+      this.bufEx,
+      this.bufEy,
+      this.bufEz,
+      this.bufCb,
+      this.bufMetalMeta,
+      this.bufAdeEold,
+    ]);
+    this.bgAdePost1 = bg(this.pipeAdePost, 1, [this.bufAdeState]);
   }
 
   private writeParamsUniform(
@@ -536,8 +638,11 @@ export class WebGpuFdtd3dSolver {
   ): void {
     const { nx, ny, nz, pmlCells } = this.geom.grid;
     const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
+    const isPulse = this.geom.sourceMode === 'broadband-pulse';
     const lamUm = Math.max(0.5, this.config.wavelengthNm * 0.001);
-    const omegaDt = (2 * Math.PI * this.geom.courant.c0DtUm) / lamUm;
+    const omegaDt = isPulse
+      ? this.geom.pulseParams.omega0Dt
+      : (2 * Math.PI * this.geom.courant.c0DtUm) / lamUm;
 
     this.paramsU32[0] = nx;
     this.paramsU32[1] = ny;
@@ -558,7 +663,11 @@ export class WebGpuFdtd3dSolver {
     this.paramsU32[16] = sliceMode === 'ez' ? 0 : 1;
     this.paramsU32[17] = 0; // Ez polarization
     this.paramsF32[18] = 60.0; // smooth raised-cosine ramp steps
-    this.paramsF32[19] = 0.55; // soft source drive amplitude
+    this.paramsF32[19] = isPulse ? 1.15 : 0.55; // soft source drive amplitude
+    this.paramsU32[20] = isPulse ? 1 : 0;
+    this.paramsF32[21] = this.geom.pulseParams.t0Steps;
+    this.paramsF32[22] = this.geom.pulseParams.tauSteps;
+    this.paramsU32[23] = this.geom.metalVoxelCount;
 
     this.device.queue.writeBuffer(this.bufSimParams, 0, this.paramsU32);
   }
@@ -627,8 +736,15 @@ export class WebGpuFdtd3dSolver {
       passH.dispatchWorkgroups(wgX, wgY, wgPml2Z);
       passH.end();
 
-      // 2. Update E + 12-cell CPML E + Modal Source + DFT
+      // 2. Sparse ADE Save E^n -> Update E -> 12-cell CPML E -> Sparse ADE Finalize -> Source -> Multi-Freq DFT
       const passE = enc.beginComputePass();
+      const wgAde = Math.ceil(this.geom.metalVoxelCount / 128);
+      if (this.geom.metalVoxelCount > 0) {
+        passE.setPipeline(this.pipeAdePre);
+        passE.setBindGroup(0, this.bgAdePre);
+        passE.dispatchWorkgroups(wgAde, 1, 1);
+      }
+
       passE.setPipeline(this.pipeUpdateE);
       passE.setBindGroup(0, this.bgUpdateE0);
       passE.setBindGroup(1, this.bgUpdateE1);
@@ -646,18 +762,28 @@ export class WebGpuFdtd3dSolver {
       passE.setBindGroup(0, this.bgCpmlEZ);
       passE.dispatchWorkgroups(wgX, wgY, wgPml2Z);
 
+      if (this.geom.metalVoxelCount > 0) {
+        passE.setPipeline(this.pipeAdePost);
+        passE.setBindGroup(0, this.bgAdePost0);
+        passE.setBindGroup(1, this.bgAdePost1);
+        passE.dispatchWorkgroups(wgAde, 1, 1);
+      }
+
       passE.setPipeline(this.pipeInjectSource);
       passE.setBindGroup(0, this.bgSource);
       passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
 
-      if (curStep >= this.dftStartStep) {
+      const dftStart = this.geom.sourceMode === 'broadband-pulse' ? 0 : this.dftStartStep;
+      if (curStep >= dftStart) {
         passE.setPipeline(this.pipeDftX);
         passE.setBindGroup(0, this.bgDftX);
+        passE.setBindGroup(1, this.bgDftX1);
         passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
 
         if (this.geom.isUpwardRadiator) {
           passE.setPipeline(this.pipeDftTopY);
           passE.setBindGroup(0, this.bgDftTopY);
+          passE.setBindGroup(1, this.bgDftTopY1);
           passE.dispatchWorkgroups(wgTopX, wgTopY, 1);
         }
         this.dftSamples += 1;
@@ -744,6 +870,7 @@ export class WebGpuFdtd3dSolver {
     this.bufSliceRead.unmap();
 
     const nSlice = extract2dRefractiveSlice(this.geom.nMap, nx, ny, nz, axis, clampedIdx).data;
+    const metalSlice = extract2dMetalSlice(this.geom.metalMap, nx, ny, nz, axis, clampedIdx).data;
     return {
       axis,
       sliceIndex: clampedIdx,
@@ -751,15 +878,16 @@ export class WebGpuFdtd3dSolver {
       height,
       fieldData,
       nSlice,
+      metalSlice,
       stepCount: this.stepCount,
     };
   }
 
   /**
-   * Copies accumulated on-GPU 2D DFT planes to CPU and evaluates 3D Poynting flux
-   * and full 2D angular Huygens NTFF pattern E_elem(theta_AZ, theta_EL).
+   * Copies accumulated on-GPU multi-frequency 2D DFT planes to CPU and evaluates 3D Poynting flux,
+   * C-band broadband spectrum, and full 2D angular Huygens NTFF pattern E_elem(theta_AZ, theta_EL).
    */
-  public async readDftAndExtractNtff(): Promise<FdtdNtffResult> {
+  public async readDftAndExtractNtff(selectedFreqIndex?: number): Promise<FdtdNtffResult> {
     if (!this.isDisposed()) {
       const enc = this.device.createCommandEncoder({ label: 'fdtd3d-dft-readback' });
       enc.copyBufferToBuffer(this.bufDftIn, 0, this.bufDftInRead, 0, this.dftInCpu.byteLength);
@@ -794,6 +922,11 @@ export class WebGpuFdtd3dSolver {
       }
     }
 
+    return this.extractCachedNtffForBin(selectedFreqIndex);
+  }
+
+  /** Recomputes NTFF + broadband spectrum at a selected wavelength bin from already-cached DFT planes. */
+  public extractCachedNtffForBin(selectedFreqIndex?: number): FdtdNtffResult {
     return compute3dNtffAndMetrics({
       config: this.config,
       geom: this.geom,
@@ -803,6 +936,7 @@ export class WebGpuFdtd3dSolver {
       dftTop: this.dftTopCpu,
       dftSamples: this.dftSamples,
       steps: this.stepCount,
+      selectedFreqIndex,
       stabilityEnergy: this.lastEnergy,
       diverged: this.diverged,
     });

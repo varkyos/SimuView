@@ -90,7 +90,10 @@ export function FdtdMemoryBar({
       {/* Total Estimated GPU VRAM */}
       <div className="plab-mem-metric">
         <div className="plab-mem-row">
-          <span>Estimated GPU VRAM</span>
+          <span>
+            Estimated GPU VRAM
+            {estimate.freqCount > 1 ? ` (${estimate.freqCount}-λ DFT)` : ''}
+          </span>
           <span className="hud-mono">
             {formatBytes(estimate.totalVramBytes)}
           </span>
@@ -115,8 +118,12 @@ export function FdtdMemoryBar({
           <span className="plab-mem-v">{formatBytes(estimate.estimatedSystemRamBytes)}</span>
         </div>
         <div>
-          <span className="plab-mem-k">Export Size</span>
-          <span className="plab-mem-v">{formatBytes(estimate.estimatedExportBytes)}</span>
+          <span className="plab-mem-k">
+            {estimate.adeMetalBuffersBytes > 0 ? 'ADE Metal + DFT' : 'DFT Planes'}
+          </span>
+          <span className="plab-mem-v">
+            {formatBytes(estimate.dftBuffersBytes + estimate.adeMetalBuffersBytes)}
+          </span>
         </div>
         <div>
           <span className="plab-mem-k">Grid Cells</span>

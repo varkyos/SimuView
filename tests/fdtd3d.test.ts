@@ -13,8 +13,18 @@ import {
   buildCpml1dProfile,
   buildFdtd3dGeometry,
   compute3dCourantStep,
+  extract2dMetalSlice,
   extract2dRefractiveSlice,
 } from '../src/physics/solvers/fdtd3dGeometry';
+import {
+  buildCbandWavelengths,
+  computeAdeCoefficients,
+  designBroadbandCbandPulse,
+  DISPERSIVE_METALS,
+  evaluateDrudeLorentz,
+  MAT_ID_AU,
+  MAT_ID_TIN,
+} from '../src/physics/solvers/dispersiveMaterials';
 import {
   CalibratedFdtdSolver,
   createDefaultFdtdLabConfig,
@@ -232,4 +242,179 @@ test('TFLN 4x4 OPA far-field solver consumes pushed 2D FDTD NTFF pattern and ins
     if (ffGrid[i] > maxVal) maxVal = ffGrid[i];
   }
   assert.ok(maxVal > 0.5, `Expected boresight peak > 0.5, got ${maxVal}`);
+});
+
+test('Drude-Lorentz models for TiN heaters and Au electrodes reproduce published 1550 nm optical constants', () => {
+  const tin1550 = evaluateDrudeLorentz(DISPERSIVE_METALS.tin, 1550);
+  assert.ok(tin1550.epsReal < -15 && tin1550.epsReal > -45, `TiN eps' out of range: ${tin1550.epsReal}`);
+  assert.ok(tin1550.epsImag > 15 && tin1550.epsImag < 45, `TiN eps'' out of range: ${tin1550.epsImag}`);
+  assert.ok(tin1550.n > 1.8 && tin1550.n < 3.4, `TiN n=${tin1550.n}`);
+  assert.ok(tin1550.k > 4.5 && tin1550.k < 7.5, `TiN k=${tin1550.k}`);
+  assert.ok(tin1550.normalReflectanceAir > 0.72 && tin1550.normalReflectanceAir < 0.86);
+  assert.ok(tin1550.skinDepthNm > 15 && tin1550.skinDepthNm < 35);
+
+  const au1550 = evaluateDrudeLorentz(DISPERSIVE_METALS.au, 1550);
+  assert.ok(au1550.epsReal < -85 && au1550.epsReal > -140, `Au eps' out of range: ${au1550.epsReal}`);
+  assert.ok(au1550.epsImag > 4 && au1550.epsImag < 20, `Au eps'' out of range: ${au1550.epsImag}`);
+  assert.ok(au1550.n > 0.2 && au1550.n < 0.9, `Au n=${au1550.n}`);
+  assert.ok(au1550.k > 9.0 && au1550.k < 12.5, `Au k=${au1550.k}`);
+  assert.ok(au1550.normalReflectanceAir > 0.96, `Expected Au R > 96%, got ${au1550.normalReflectanceAir}`);
+
+  // Dispersion across C-band: longer wavelength -> more negative real permittivity for Drude metals
+  const au1520 = evaluateDrudeLorentz(DISPERSIVE_METALS.au, 1520);
+  const au1580 = evaluateDrudeLorentz(DISPERSIVE_METALS.au, 1580);
+  assert.ok(au1580.epsReal < au1520.epsReal);
+
+  // Semi-implicit ADE coefficients must satisfy stability bounds for 3D Courant dt
+  const dt = compute3dCourantStep(0.06, 0.06, 0.06).dtSec;
+  for (const metal of [DISPERSIVE_METALS.tin, DISPERSIVE_METALS.au]) {
+    for (const f of [0.25, 0.5, 1.0]) {
+      const c = computeAdeCoefficients(metal, dt, f, 2.085);
+      assert.ok(c.kD > 0 && c.kD < 1);
+      assert.ok(c.aL > 0 && c.aL < 1);
+      assert.ok(c.betaD > 0 && c.betaL > 0);
+      assert.ok(c.cb > 0 && Number.isFinite(c.ca));
+      assert.ok(Math.abs(c.ca) <= 1.0);
+    }
+  }
+});
+
+test('Broadband pulsed C-band FDTD sweep extracts full 1520-1580 nm spectrum in a single run', () => {
+  const waves = buildCbandWavelengths(1520, 1580, 13);
+  assert.equal(waves.length, 13);
+  assert.equal(waves[0], 1520);
+  assert.equal(waves[12], 1580);
+
+  const pulse = designBroadbandCbandPulse(compute3dCourantStep(0.06, 0.06, 0.06).dtSec, 1520, 1580);
+  assert.ok(pulse.tauFs >= 6 && pulse.tauFs <= 14);
+  assert.ok(pulse.recommendedSteps >= 600);
+
+  const cfg = {
+    ...createDefaultFdtdLabConfig('bilevel-endfire-facet'),
+    sourceMode: 'broadband-pulse' as const,
+    broadbandMinNm: 1520,
+    broadbandMaxNm: 1580,
+    broadbandFreqCount: 13,
+  };
+  const solver = new CalibratedFdtdSolver(cfg);
+  solver.step(640);
+  const res = solver.extractNtffAndMetrics(6);
+
+  assert.equal(res.sourceMode, 'broadband-pulse');
+  assert.ok(res.broadbandSpectrum, 'Expected broadbandSpectrum from broadband-pulse run');
+  const spec = res.broadbandSpectrum!;
+  assert.equal(spec.wavelengthsNm.length, 13);
+  assert.equal(spec.points.length, 13);
+
+  for (const pt of spec.points) {
+    assert.ok(Number.isFinite(pt.transmissionFrac) && pt.transmissionFrac > 0.01 && pt.transmissionFrac <= 1);
+    assert.ok(Number.isFinite(pt.reflectionFrac) && pt.reflectionFrac >= 0 && pt.reflectionFrac < 1);
+    assert.ok(Number.isFinite(pt.absorptionFrac) && pt.absorptionFrac >= 0 && pt.absorptionFrac <= 1);
+    assert.ok(pt.transmissionFrac + pt.reflectionFrac + pt.absorptionFrac <= 1.02);
+  }
+  assert.ok(spec.peakTransmissionFrac > 0.15);
+  assert.ok(spec.peakWavelengthNm >= 1520 && spec.peakWavelengthNm <= 1580);
+});
+
+test('Dispersive ADE TiN and Au metallic interfaces remain stable and match metallic reflectance regimes', () => {
+  const auSlabCfg = {
+    ...createDefaultFdtdLabConfig('fresnel-slab-benchmark'),
+    metalMode: 'au-electrodes' as const,
+  };
+  const auSolver = new CalibratedFdtdSolver(auSlabCfg);
+  auSolver.step(640);
+  const auRes = auSolver.extractNtffAndMetrics();
+  assert.ok(auRes.reflectionFrac > 0.85, `Expected high Au mirror reflectance > 85%, got ${(auRes.reflectionFrac * 100).toFixed(1)}%`);
+  for (let i = 0; i < auSolver.ez.length; i += 31) {
+    assert.ok(Number.isFinite(auSolver.ez[i]) && Math.abs(auSolver.ez[i]) < 1e4);
+  }
+
+  const tinSlabCfg = {
+    ...createDefaultFdtdLabConfig('fresnel-slab-benchmark'),
+    metalMode: 'tin-heater' as const,
+  };
+  const tinSolver = new CalibratedFdtdSolver(tinSlabCfg);
+  tinSolver.step(640);
+  const tinRes = tinSolver.extractNtffAndMetrics();
+  assert.ok(
+    tinRes.reflectionFrac > 0.55 && tinRes.reflectionFrac < 0.96,
+    `Expected TiN reflectance in [55%, 96%], got ${(tinRes.reflectionFrac * 100).toFixed(1)}%`,
+  );
+  assert.ok(auRes.reflectionFrac > tinRes.reflectionFrac, 'Gold must be more reflective than lossy TiN at 1550 nm');
+});
+
+test('TiN heater cladding buffer gap controls evanescent optical absorption loss', () => {
+  const closeCfg = {
+    ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+    sourceMode: 'broadband-pulse' as const,
+    broadbandFreqCount: 9,
+    metalCladGapUm: 0.18,
+  };
+  const farCfg = {
+    ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+    sourceMode: 'broadband-pulse' as const,
+    broadbandFreqCount: 9,
+    metalCladGapUm: 1.15,
+  };
+
+  const closeSolver = new CalibratedFdtdSolver(closeCfg);
+  closeSolver.step(640);
+  const closeRes = closeSolver.extractNtffAndMetrics(4);
+
+  const farSolver = new CalibratedFdtdSolver(farCfg);
+  farSolver.step(640);
+  const farRes = farSolver.extractNtffAndMetrics(4);
+
+  assert.ok(closeRes.broadbandSpectrum?.metalOptics?.tin);
+  assert.ok(
+    closeRes.broadbandSpectrum!.meanInsertionLossDb > farRes.broadbandSpectrum!.meanInsertionLossDb,
+    `Expected closer TiN heater (0.18 um) IL (${closeRes.broadbandSpectrum!.meanInsertionLossDb.toFixed(2)} dB) > far heater (1.15 um) IL (${farRes.broadbandSpectrum!.meanInsertionLossDb.toFixed(2)} dB)`,
+  );
+});
+
+test('3D voxelizer builds sparse TiN/Au ADE structures and VRAM estimator scales with broadband DFT bins', () => {
+  const grid = { nx: 64, ny: 48, nz: 48, dxUm: 0.08, dyUm: 0.08, dzUm: 0.08, pmlCells: 12 };
+
+  const tinGeom = buildFdtd3dGeometry(
+    {
+      ...createDefaultFdtdLabConfig('tin-heater-phase-shifter'),
+      sourceMode: 'broadband-pulse',
+      broadbandFreqCount: 13,
+      metalCladGapUm: 0.35,
+    },
+    grid,
+  );
+  assert.equal(tinGeom.metalMode, 'tin-heater');
+  assert.equal(tinGeom.wavelengthsNm.length, 13);
+  assert.ok(tinGeom.metalVoxelCount > 0, 'Expected interior TiN voxels in 3D grid');
+  const tinSliceXY = extract2dMetalSlice(tinGeom.metalMap, 64, 48, 48, 'xy', 24);
+  assert.ok(tinSliceXY.data.includes(MAT_ID_TIN));
+
+  const auGeom = buildFdtd3dGeometry(
+    {
+      ...createDefaultFdtdLabConfig('au-gsg-eo-modulator'),
+      sourceMode: 'broadband-pulse',
+      broadbandFreqCount: 13,
+      metalCladGapUm: 0.35,
+    },
+    grid,
+  );
+  assert.equal(auGeom.metalMode, 'au-electrodes');
+  assert.ok(auGeom.metalVoxelCount > 0, 'Expected interior Au electrode voxels in 3D grid');
+  const auSliceXZ = extract2dMetalSlice(auGeom.metalMap, 64, 48, 48, 'xz', 24);
+  assert.ok(auSliceXZ.data.includes(MAT_ID_AU));
+
+  // Verify VRAM estimator scales with multi-frequency DFT bins & sparse ADE metal buffers
+  const cwEst = estimateFdtd3dMemory(
+    { nx: 128, ny: 96, nz: 64, pmlCells: 12, dftMonitorCount: 3, freqCount: 1, hasDispersiveMetal: false },
+    DEFAULT_FDTD_GPU_LIMITS,
+  );
+  const bbMetalEst = estimateFdtd3dMemory(
+    { nx: 128, ny: 96, nz: 64, pmlCells: 12, dftMonitorCount: 3, freqCount: 21, hasDispersiveMetal: true },
+    DEFAULT_FDTD_GPU_LIMITS,
+  );
+  assert.equal(cwEst.adeMetalBuffersBytes, 0);
+  assert.ok(bbMetalEst.adeMetalBuffersBytes > 0);
+  assert.ok(bbMetalEst.dftBuffersBytes > cwEst.dftBuffersBytes * 15);
+  assert.ok(bbMetalEst.totalVramBytes > cwEst.totalVramBytes);
 });

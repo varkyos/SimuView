@@ -1,4 +1,6 @@
+import { useSyncExternalStore } from 'react';
 import {
+  Activity,
   BookOpen,
   Box,
   Camera,
@@ -8,12 +10,14 @@ import {
   Eye,
   Layers,
   Loader2,
+  Pause,
   PenTool,
   Radio,
   Sigma,
   SlidersHorizontal,
   Zap,
 } from 'lucide-react';
+import { taskManager } from '../utils/taskManager';
 import type {
   CircuitCoSimStatus,
   CoSimProgress,
@@ -56,6 +60,8 @@ export interface WorkspaceSwitcherProps {
   onSelectGpu?: (id: GpuSelectionId) => void;
   onQualityModeChange?: (mode: GpuQualityMode) => void;
   onMaxFpsChange?: (fps: MaxFrameRate) => void;
+  taskManagerOpen?: boolean;
+  onToggleTaskManager?: () => void;
 }
 
 export function WorkspaceSwitcher({
@@ -85,7 +91,17 @@ export function WorkspaceSwitcher({
   onSelectGpu,
   onQualityModeChange,
   onMaxFpsChange,
+  taskManagerOpen = false,
+  onToggleTaskManager,
 }: WorkspaceSwitcherProps) {
+  const managedTasks = useSyncExternalStore(
+    taskManager.subscribe,
+    taskManager.getSnapshot,
+    taskManager.getSnapshot,
+  );
+  const runningTaskCount = managedTasks.filter((t) => t.status === 'running').length;
+  const pausedTaskCount = managedTasks.filter((t) => t.status === 'paused').length;
+
   const isDesigner = workspaceMode === 'designer';
   const is3D = workspaceMode === '3d';
   const isFarField = workspaceMode === 'farfield';
@@ -93,6 +109,7 @@ export function WorkspaceSwitcher({
   const partLabel = circuitPartCount === 1 ? 'part' : 'parts';
 
   const isRunning = Boolean(coSimProgress?.running);
+  const isCoSimPaused = Boolean(coSimProgress?.running && coSimProgress?.paused);
   const simState = coSimStatus?.state ?? 'analytic';
   const pct =
     isRunning && coSimProgress && coSimProgress.total > 0
@@ -284,6 +301,22 @@ export function WorkspaceSwitcher({
           </button>
         )}
 
+        {onToggleTaskManager && (
+          <button
+            type="button"
+            className={`app-tool-btn${taskManagerOpen ? ' is-active' : ''}`}
+            onClick={onToggleTaskManager}
+            title={`Task Manager (${runningTaskCount} running, ${pausedTaskCount} paused)`}
+            aria-label="Toggle Task Manager"
+            aria-pressed={taskManagerOpen}
+            data-testid="task-manager-toggle"
+          >
+            <Activity size={13} strokeWidth={1.9} aria-hidden="true" />
+            <span className="app-tool-label">Tasks</span>
+            <span className="app-tool-count hud-mono">{runningTaskCount}</span>
+          </button>
+        )}
+
         {onSelectGpu && onQualityModeChange && onMaxFpsChange && (
           <SettingsMenu
             gpuStats={gpuStats}
@@ -300,7 +333,7 @@ export function WorkspaceSwitcher({
         {onRunFullCoSim && (
           <>
             <span className="app-topbar-vsep" aria-hidden="true" />
-            {!isRunning && lastCoSimReport && (
+            {!isRunning && lastCoSimReport && !lastCoSimReport.cancelled && (
               <span
                 className="app-cosim-status is-synced hud-mono"
                 title={`Last co-sim: ${lastCoSimReport.solvedCount} Maxwell solved, ${lastCoSimReport.cacheHitCount} cached, ${lastCoSimReport.externalCount} external`}
@@ -315,7 +348,9 @@ export function WorkspaceSwitcher({
               onClick={() => onRunFullCoSim(simState === 'synced')}
               title={simButtonTitle}
             >
-              {isRunning ? (
+              {isCoSimPaused ? (
+                <Pause size={13} strokeWidth={2.2} aria-hidden="true" />
+              ) : isRunning ? (
                 <Loader2 size={13} strokeWidth={2.2} className="hud-spin" aria-hidden="true" />
               ) : simState === 'synced' ? (
                 <CheckCircle2 size={13} strokeWidth={2.2} aria-hidden="true" />
@@ -323,13 +358,15 @@ export function WorkspaceSwitcher({
                 <Zap size={13} strokeWidth={2.2} aria-hidden="true" />
               )}
               <span>
-                {isRunning
-                  ? `Sim ${coSimProgress?.completed ?? 0}/${coSimProgress?.total ?? 1}`
-                  : simState === 'synced'
-                    ? 'Synced'
-                    : simState === 'stale'
-                      ? 'Re-Sim All'
-                      : 'Sim All'}
+                {isCoSimPaused
+                  ? `Paused ${coSimProgress?.completed ?? 0}/${coSimProgress?.total ?? 1}`
+                  : isRunning
+                    ? `Sim ${coSimProgress?.completed ?? 0}/${coSimProgress?.total ?? 1}`
+                    : simState === 'synced'
+                      ? 'Synced'
+                      : simState === 'stale'
+                        ? 'Re-Sim All'
+                        : 'Sim All'}
               </span>
               {isRunning && (
                 <span

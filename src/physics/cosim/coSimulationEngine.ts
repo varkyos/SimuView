@@ -53,10 +53,20 @@ export const TIER1_CHIP_PRIMITIVES: ReadonlySet<PhysicsPrimitiveType> = new Set(
 
 export interface CoSimProgress {
   running: boolean;
+  paused?: boolean;
+  cancelled?: boolean;
   completed: number;
   total: number;
   currentLabel: string;
   elapsedMs: number;
+  estimatedRemainingMs?: number | null;
+}
+
+export interface CoSimControl {
+  isPaused: () => boolean;
+  waitWhilePaused: () => Promise<boolean>;
+  isCancelled: () => boolean;
+  onRegisterAbort?: (abortFn: () => void) => void;
 }
 
 export interface CoSimStageSummary {
@@ -73,6 +83,7 @@ export interface CoSimRunReport {
   solvedCount: number;
   cacheHitCount: number;
   externalCount: number;
+  cancelled?: boolean;
   stages: CoSimStageSummary[];
   tflnConfigPatch: Partial<TflnOpaConfig> | null;
 }
@@ -309,12 +320,29 @@ function getCoSimWorker(): Worker | null {
   return sharedWorker;
 }
 
+function terminateCoSimWorker(): void {
+  if (sharedWorker) {
+    try {
+      sharedWorker.terminate();
+    } catch {
+      // ignore termination errors
+    }
+    sharedWorker = null;
+  }
+}
+
+function priorJobDurationMs(job: CoSimWorkerJob): number {
+  if (job.kind === 'fdtd') return 780;
+  if (job.kind === 'bpm') return 320;
+  return 210;
+}
+
 /**
  * Execute "One Button Sims All" Two-Tier Co-Simulation across the entire active circuit.
  *
  * 1. Scans all Tier-1 on-chip nodes (plus the 4×4 TFLN OPA sub-blocks if present).
  * 2. Deduplicates identical geometries by hash and honors pinned Lumerical/Tidy3D imports.
- * 3. Runs uncached Maxwell jobs in a dedicated Web Worker with live progress callbacks.
+ * 3. Runs uncached Maxwell jobs in a dedicated Web Worker with live progress, ETA, pause, and cancel support.
  * 4. Populates `compactModelRegistry` and returns the TFLN patch + run telemetry report.
  */
 export async function runFullCoSimulation(
@@ -323,9 +351,10 @@ export async function runFullCoSimulation(
   options: {
     forceRecompute?: boolean;
     onProgress?: (progress: CoSimProgress) => void;
+    control?: CoSimControl;
   } = {},
 ): Promise<CoSimRunReport> {
-  const { forceRecompute = false, onProgress } = options;
+  const { forceRecompute = false, onProgress, control } = options;
   const tStart = typeof performance !== 'undefined' ? performance.now() : Date.now();
   const stages: CoSimStageSummary[] = [];
   const jobsByHash = new Map<string, CoSimWorkerJob>();
@@ -593,80 +622,153 @@ export async function runFullCoSimulation(
 
   const jobs = Array.from(jobsByHash.values());
   let solvedCount = 0;
+  let wasCancelled = false;
+
+  const totalPriorMs = jobs.reduce((acc, j) => acc + priorJobDurationMs(j), 0);
+  let completedPriorMs = 0;
+  let observedActualMs = 0;
+
+  const estimateRemaining = (nextIdx: number): number => {
+    let remPrior = 0;
+    for (let k = nextIdx; k < jobs.length; k += 1) {
+      remPrior += priorJobDurationMs(jobs[k]);
+    }
+    if (completedPriorMs > 0 && observedActualMs > 0) {
+      const speedRatio = observedActualMs / completedPriorMs;
+      // Blend prior with observed hardware speed ratio smoothly
+      const w = Math.min(0.85, completedPriorMs / Math.max(1, totalPriorMs) + 0.25);
+      return Math.max(0, remPrior * (1 - w + w * speedRatio));
+    }
+    return remPrior;
+  };
 
   if (jobs.length > 0) {
-    const worker = getCoSimWorker();
-    if (worker) {
-      const runId = `cosim-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      await new Promise<void>((resolve, reject) => {
-        const onMsg = (ev: MessageEvent<CoSimWorkerMessage>) => {
-          const msg = ev.data;
-          if (!msg || msg.runId !== runId) return;
-          if (msg.type === 'progress') {
-            onProgress?.({
-              running: true,
-              completed: msg.completed,
-              total: msg.total,
-              currentLabel: msg.currentLabel,
-              elapsedMs: performance.now() - tStart,
-            });
-          } else if (msg.type === 'job-done') {
-            storeCompiledCompactModel(msg.geometryHash, msg.model, msg.associatedNodeIds);
-            if (msg.tflnRole) {
-              compiledRoleModels[msg.tflnRole as keyof typeof compiledRoleModels] = msg.model;
-            }
-            solvedCount += 1;
-            stages.push({
-              label: msg.model.name,
-              source: 'solved',
-              modelKind: msg.model.kind,
-              elapsedMs: msg.elapsedMs,
-              summaryMetric: summarizeModelMetric(msg.model),
-            });
-          } else if (msg.type === 'done') {
-            worker.removeEventListener('message', onMsg);
-            worker.removeEventListener('error', onErr);
-            resolve();
-          } else if (msg.type === 'error') {
-            worker.removeEventListener('message', onMsg);
-            worker.removeEventListener('error', onErr);
-            reject(new Error(msg.message));
-          }
-        };
-        const onErr = (err: ErrorEvent) => {
-          worker.removeEventListener('message', onMsg);
-          worker.removeEventListener('error', onErr);
-          reject(new Error(err.message || 'Co-Simulation Worker error'));
-        };
-        worker.addEventListener('message', onMsg);
-        worker.addEventListener('error', onErr);
-        worker.postMessage({ runId, jobs });
-      });
-    } else {
-      // Synchronous fallback (Bun / Node / non-Worker environments)
-      for (let i = 0; i < jobs.length; i += 1) {
-        const job = jobs[i];
+    const canUseWorker = getCoSimWorker() !== null;
+
+    for (let i = 0; i < jobs.length; i += 1) {
+      if (control?.isCancelled()) {
+        wasCancelled = true;
+        break;
+      }
+
+      if (control?.isPaused()) {
         onProgress?.({
           running: true,
+          paused: true,
           completed: i,
           total: jobs.length,
-          currentLabel: job.label,
+          currentLabel: `Paused before ${jobs[i].label}`,
           elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStart,
+          estimatedRemainingMs: estimateRemaining(i),
         });
-        const { model, elapsedMs } = executeTier1MaxwellJob(job);
-        storeCompiledCompactModel(job.geometryHash, model, job.associatedNodeIds);
-        if (job.tflnRole) {
-          compiledRoleModels[job.tflnRole] = model;
+        const keepGoing = await control.waitWhilePaused();
+        if (!keepGoing || control.isCancelled()) {
+          wasCancelled = true;
+          break;
         }
-        solvedCount += 1;
-        stages.push({
-          label: model.name,
-          source: 'solved',
-          modelKind: model.kind,
-          elapsedMs,
-          summaryMetric: summarizeModelMetric(model),
-        });
       }
+
+      const job = jobs[i];
+      const remMs = estimateRemaining(i);
+      onProgress?.({
+        running: true,
+        paused: false,
+        completed: i,
+        total: jobs.length,
+        currentLabel: job.label,
+        elapsedMs: (typeof performance !== 'undefined' ? performance.now() : Date.now()) - tStart,
+        estimatedRemainingMs: remMs,
+      });
+
+      if (canUseWorker) {
+        const worker = getCoSimWorker();
+        if (worker) {
+          const runId = `cosim-${Date.now()}-${i}-${Math.random().toString(36).slice(2, 6)}`;
+          const outcome = await new Promise<
+            | { cancelled: true }
+            | { cancelled: false; model: CanonicalCompactModel; elapsedMs: number }
+          >((resolve, reject) => {
+            let settled = false;
+            const cleanup = () => {
+              worker.removeEventListener('message', onMsg);
+              worker.removeEventListener('error', onErr);
+            };
+            const abortNow = () => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              terminateCoSimWorker();
+              resolve({ cancelled: true });
+            };
+            control?.onRegisterAbort?.(abortNow);
+
+            const onMsg = (ev: MessageEvent<CoSimWorkerMessage>) => {
+              const msg = ev.data;
+              if (!msg || msg.runId !== runId || settled) return;
+              if (msg.type === 'job-done') {
+                settled = true;
+                cleanup();
+                resolve({ cancelled: false, model: msg.model, elapsedMs: msg.elapsedMs });
+              } else if (msg.type === 'error') {
+                settled = true;
+                cleanup();
+                reject(new Error(msg.message));
+              }
+            };
+            const onErr = (err: ErrorEvent) => {
+              if (settled) return;
+              settled = true;
+              cleanup();
+              reject(new Error(err.message || 'Co-Simulation Worker error'));
+            };
+            worker.addEventListener('message', onMsg);
+            worker.addEventListener('error', onErr);
+            worker.postMessage({ runId, jobs: [job] });
+          });
+
+          if (outcome.cancelled || control?.isCancelled()) {
+            wasCancelled = true;
+            break;
+          }
+
+          storeCompiledCompactModel(job.geometryHash, outcome.model, job.associatedNodeIds);
+          if (job.tflnRole) {
+            compiledRoleModels[job.tflnRole] = outcome.model;
+          }
+          solvedCount += 1;
+          completedPriorMs += priorJobDurationMs(job);
+          observedActualMs += outcome.elapsedMs;
+          stages.push({
+            label: outcome.model.name,
+            source: 'solved',
+            modelKind: outcome.model.kind,
+            elapsedMs: outcome.elapsedMs,
+            summaryMetric: summarizeModelMetric(outcome.model),
+          });
+          continue;
+        }
+      }
+
+      // Synchronous fallback (Node / non-Worker environments)
+      const { model, elapsedMs } = executeTier1MaxwellJob(job);
+      if (control?.isCancelled()) {
+        wasCancelled = true;
+        break;
+      }
+      storeCompiledCompactModel(job.geometryHash, model, job.associatedNodeIds);
+      if (job.tflnRole) {
+        compiledRoleModels[job.tflnRole] = model;
+      }
+      solvedCount += 1;
+      completedPriorMs += priorJobDurationMs(job);
+      observedActualMs += elapsedMs;
+      stages.push({
+        label: model.name,
+        source: 'solved',
+        modelKind: model.kind,
+        elapsedMs,
+        summaryMetric: summarizeModelMetric(model),
+      });
     }
   }
 
@@ -678,10 +780,13 @@ export async function runFullCoSimulation(
 
   onProgress?.({
     running: false,
-    completed: jobs.length,
+    paused: false,
+    cancelled: wasCancelled,
+    completed: solvedCount,
     total: jobs.length,
-    currentLabel: 'Complete',
+    currentLabel: wasCancelled ? 'Cancelled' : 'Complete',
     elapsedMs: totalElapsedMs,
+    estimatedRemainingMs: 0,
   });
 
   return {
@@ -690,6 +795,7 @@ export async function runFullCoSimulation(
     solvedCount,
     cacheHitCount,
     externalCount,
+    cancelled: wasCancelled,
     stages,
     tflnConfigPatch: hasTflnUpdates ? tflnPatch : null,
   };

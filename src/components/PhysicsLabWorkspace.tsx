@@ -55,15 +55,25 @@ import {
   type BpmDeviceKind,
 } from '../physics/solvers/bpmMmiSolver';
 import {
+  DISPERSIVE_METALS,
+  evaluateDrudeLorentz,
+  MAT_ID_AU,
+  MAT_ID_TIN,
+  type DispersiveMetalKind,
+} from '../physics/solvers/dispersiveMaterials';
+import {
   CalibratedFdtdSolver,
   createDefaultFdtdLabConfig,
+  resolveEffectiveMetalMode,
   type FdtdLabConfig,
   type FdtdLabStructure,
   type FdtdNtffResult,
+  type FdtdSourceMode,
 } from '../physics/solvers/fdtdEmitterSolver';
 import {
   buildFdtd3dGeometry,
   compute3dCourantStep,
+  extract2dMetalSlice,
   extract2dRefractiveSlice,
   type Fdtd3dGridSpec,
   type FdtdSliceAxis,
@@ -83,6 +93,7 @@ import {
 } from '../physics/solvers/webgpuFdtdSolver';
 import type { OpticalParams, OpticalTelemetry } from '../types/optics';
 import { sampleColormapRgb } from '../utils/farFieldRenderer';
+import { formatEta, taskManager } from '../utils/taskManager';
 import { FdtdConfirmModal } from './FdtdConfirmModal';
 import { FdtdMemoryBar } from './FdtdMemoryBar';
 
@@ -105,12 +116,14 @@ export interface PhysicsLabWorkspaceProps {
 type FdeViewMode = 'te0' | 'te1' | 'rf-ex' | 'fiber' | 'index';
 type FdtdDisplayMode = 'ez' | 'intensity';
 type FdtdEngineMode = 'webgpu-3d' | 'cpu-2d';
-type FdtdNtffViewMode = '1d' | '2d';
+type FdtdNtffViewMode = '1d' | '2d' | 'spectrum';
 
 const FDTD_STRUCTURE_OPTIONS: Array<{ value: FdtdLabStructure; label: string; group: string }> = [
   { value: 'bilevel-endfire-facet', label: 'End-Fire (+X) Bi-Level Cleaved Facet', group: '3D Photonic Structures' },
   { value: 'surface-grating-emitter', label: 'Upward Surface-Grating (+Y) Emitter', group: '3D Photonic Structures' },
   { value: 'vertical-interlayer-coupler', label: '3D Vertical Interlayer Coupler / Taper', group: '3D Photonic Structures' },
+  { value: 'tin-heater-phase-shifter', label: 'TiN Thermo-Optic Phase Shifter (ADE)', group: 'Dispersive Metal & EO' },
+  { value: 'au-gsg-eo-modulator', label: 'TFLN Au GSG Coplanar Modulator (ADE)', group: 'Dispersive Metal & EO' },
   { value: 'fresnel-slab-benchmark', label: 'Fresnel Slab Benchmark (Analytical Validation)', group: 'Benchmarks' },
   { value: 'nano-antenna-emitter', label: '1.2 µm Nano-Antenna Emitter', group: 'Standard Emitters & PICs' },
   { value: 'emitter-unit-cell-3x', label: '3× Unit Cell Mutual Coupling (2.0 µm)', group: 'Standard Emitters & PICs' },
@@ -233,7 +246,21 @@ export function PhysicsLabWorkspace({
   const [fdtdSliceAxis, setFdtdSliceAxis] = useState<FdtdSliceAxis>('xy');
   const [fdtdSliceFrac, setFdtdSliceFrac] = useState<number>(0.5);
   const [fdtdNtffView, setFdtdNtffView] = useState<FdtdNtffViewMode>('1d');
+  const [selectedFreqBin, setSelectedFreqBin] = useState<number>(6);
+  const [spectrumUnits, setSpectrumUnits] = useState<'pct' | 'db'>('pct');
   const [fdtdPlaying, setFdtdPlaying] = useState(true);
+  const [fdtdTargetSteps, setFdtdTargetSteps] = useState<number>(1200);
+  const [fdtdRunHud, setFdtdRunHud] = useState<{
+    step: number;
+    target: number;
+    etaText: string;
+    status: 'running' | 'paused' | 'completed' | 'cancelled';
+  }>({
+    step: 360,
+    target: 1200,
+    etaText: '~3.5 s left',
+    status: 'running',
+  });
   const [fdtdNtff, setFdtdNtff] = useState<FdtdNtffResult | null>(null);
   const [confirmModalOpen, setConfirmModalOpen] = useState(false);
   const [gpuRecoveryBanner, setGpuRecoveryBanner] = useState<string | null>(null);
@@ -242,6 +269,9 @@ export function PhysicsLabWorkspace({
   const fdtdSolverRef = useRef<CalibratedFdtdSolver | null>(null);
   const webgpuSolverRef = useRef<WebGpuFdtd3dSolver | null>(null);
   const gpuBusyRef = useRef(false);
+  const fdtdTargetStepsRef = useRef<number>(1200);
+  fdtdTargetStepsRef.current = fdtdTargetSteps;
+  const fdtdCancelledRef = useRef<boolean>(false);
   const fdtdCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const ntffCanvasRef = useRef<HTMLCanvasElement | null>(null);
 
@@ -280,6 +310,14 @@ export function PhysicsLabWorkspace({
   }, []);
 
   const activeGpuLimits = webgpuCtx?.limits ?? DEFAULT_FDTD_GPU_LIMITS;
+  const effectiveMetalMode = useMemo(() => resolveEffectiveMetalMode(fdtdConfig), [fdtdConfig]);
+  const isBroadbandPulse = (fdtdConfig.sourceMode ?? 'cw') === 'broadband-pulse';
+  const activeFreqCount = isBroadbandPulse ? (fdtdConfig.broadbandFreqCount ?? 13) : 1;
+  const clampedFreqBin = Math.max(0, Math.min(Math.max(0, activeFreqCount - 1), selectedFreqBin));
+  const dftMonitorCount =
+    fdtdConfig.structure === 'surface-grating-emitter' || fdtdConfig.structure === 'grating-coupler'
+      ? 4
+      : 3;
 
   const fdtdMemoryEstimate = useMemo(
     () =>
@@ -289,17 +327,23 @@ export function PhysicsLabWorkspace({
           ny: fdtdGrid.ny,
           nz: fdtdGrid.nz,
           pmlCells: fdtdGrid.pmlCells,
-          dftMonitorCount:
-            fdtdConfig.structure === 'surface-grating-emitter' ||
-            fdtdConfig.structure === 'grating-coupler'
-              ? 4
-              : 3,
-          targetSteps: 1000,
+          dftMonitorCount,
+          freqCount: activeFreqCount,
+          hasDispersiveMetal: effectiveMetalMode !== 'none',
+          targetSteps: isBroadbandPulse ? 750 : 1000,
           confirmThresholdMb: vramThresholdMb,
         },
         activeGpuLimits,
       ),
-    [fdtdGrid, fdtdConfig.structure, vramThresholdMb, activeGpuLimits],
+    [
+      fdtdGrid,
+      dftMonitorCount,
+      activeFreqCount,
+      effectiveMetalMode,
+      isBroadbandPulse,
+      vramThresholdMb,
+      activeGpuLimits,
+    ],
   );
 
   const safePresetDims = useMemo(
@@ -309,11 +353,23 @@ export function PhysicsLabWorkspace({
         fdtdGrid.ny,
         fdtdGrid.nz,
         fdtdGrid.pmlCells,
-        3,
+        dftMonitorCount,
         vramThresholdMb,
         activeGpuLimits,
+        activeFreqCount,
+        effectiveMetalMode !== 'none',
       ),
-    [fdtdGrid.nx, fdtdGrid.ny, fdtdGrid.nz, fdtdGrid.pmlCells, vramThresholdMb, activeGpuLimits],
+    [
+      fdtdGrid.nx,
+      fdtdGrid.ny,
+      fdtdGrid.nz,
+      fdtdGrid.pmlCells,
+      dftMonitorCount,
+      vramThresholdMb,
+      activeGpuLimits,
+      activeFreqCount,
+      effectiveMetalMode,
+    ],
   );
 
   const courant3d = useMemo(
@@ -321,9 +377,24 @@ export function PhysicsLabWorkspace({
     [fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm],
   );
 
+  const inspectedWavelengthNm =
+    isBroadbandPulse && fdtdNtff?.broadbandSpectrum?.wavelengthsNm[clampedFreqBin]
+      ? fdtdNtff.broadbandSpectrum.wavelengthsNm[clampedFreqBin]
+      : fdtdConfig.wavelengthNm;
+
   const sellmeierAtLambda = useMemo(
-    () => sellmeierMaterials(fdtdConfig.wavelengthNm),
-    [fdtdConfig.wavelengthNm],
+    () => sellmeierMaterials(inspectedWavelengthNm),
+    [inspectedWavelengthNm],
+  );
+
+  const tinOpticsAtLambda = useMemo(
+    () => evaluateDrudeLorentz(DISPERSIVE_METALS.tin, inspectedWavelengthNm),
+    [inspectedWavelengthNm],
+  );
+
+  const auOpticsAtLambda = useMemo(
+    () => evaluateDrudeLorentz(DISPERSIVE_METALS.au, inspectedWavelengthNm),
+    [inspectedWavelengthNm],
   );
 
   const maxSliceIndex = useMemo(() => {
@@ -340,11 +411,11 @@ export function PhysicsLabWorkspace({
     const previewGrid: Fdtd3dGridSpec = {
       nx: 96,
       ny: 72,
-      nz: 48,
+      nz: 64,
       dxUm: fdtdGrid.dxUm,
       dyUm: fdtdGrid.dyUm,
       dzUm: fdtdGrid.dzUm,
-      pmlCells: 12,
+      pmlCells: 8,
     };
     return buildFdtd3dGeometry(fdtdConfig, previewGrid);
   }, [activeTab, fdtdEngine, fdtdSliceAxis, fdtdConfig, fdtdGrid.dxUm, fdtdGrid.dyUm, fdtdGrid.dzUm]);
@@ -401,7 +472,17 @@ export function PhysicsLabWorkspace({
   // ── 4. Circuit C-Band Spectrum Sweep ──────────────────────────────────────
   const circuitSweep = useMemo(() => {
     if (activeTab !== 'circuit') return null;
-    return solveSpectrumSweep(activeCircuit, params, 1520, 1580, 73);
+    const t0 = performance.now();
+    const res = solveSpectrumSweep(activeCircuit, params, 1520, 1580, 73);
+    const dt = performance.now() - t0;
+    taskManager.recordCompletedBurst({
+      id: 'solver-circuit-sweep',
+      name: 'Circuit S-Matrix C-Band Sweep',
+      detail: `${activeCircuit.nodes.length} nodes · 73 λ bins (1520–1580 nm)`,
+      engine: 'Transfer Matrix',
+      elapsedMs: Math.max(1, dt),
+    });
+    return res;
   }, [activeTab, activeCircuit, params]);
 
   // ── Canvas Renderers ──────────────────────────────────────────────────────
@@ -711,6 +792,145 @@ export function PhysicsLabWorkspace({
       ctx.fillStyle = '#070b14';
       ctx.fillRect(0, 0, W, H);
 
+      if (fdtdNtffView === 'spectrum' && ntff.broadbandSpectrum) {
+        const spec = ntff.broadbandSpectrum;
+        const pts = spec.points;
+        const nPts = pts.length;
+        const isDb = spectrumUnits === 'db';
+        const yMin = isDb ? -30 : 0;
+        const yMax = isDb ? 0 : 100;
+        const ySpan = yMax - yMin;
+
+        const mapY = (val: number) => {
+          const clamped = Math.max(yMin, Math.min(yMax, val));
+          return padT + (1 - (clamped - yMin) / ySpan) * pH;
+        };
+
+        // Horizontal grid & Y ticks
+        ctx.strokeStyle = 'rgba(148,163,184,0.14)';
+        ctx.lineWidth = 1;
+        for (let g = 0; g <= 4; g += 1) {
+          const y = padT + (g / 4) * pH;
+          ctx.beginPath();
+          ctx.moveTo(padL, y);
+          ctx.lineTo(padL + pW, y);
+          ctx.stroke();
+          const tickVal = yMax - (g / 4) * ySpan;
+          ctx.fillStyle = '#94a3b8';
+          ctx.font = '9.5px ui-monospace, SFMono-Regular, monospace';
+          ctx.textAlign = 'right';
+          ctx.fillText(isDb ? `${tickVal.toFixed(0)}dB` : `${tickVal.toFixed(0)}%`, padL - 5, y + 3);
+        }
+
+        // Translucent cyan area under T(lambda) in linear % mode
+        if (!isDb && nPts > 1) {
+          ctx.fillStyle = 'rgba(56, 189, 248, 0.11)';
+          ctx.beginPath();
+          pts.forEach((pt, idx) => {
+            const x = padL + (idx / Math.max(1, nPts - 1)) * pW;
+            const y = mapY(pt.transmissionFrac * 100);
+            if (idx === 0) ctx.moveTo(x, padT + pH);
+            ctx.lineTo(x, y);
+          });
+          ctx.lineTo(padL + pW, padT + pH);
+          ctx.closePath();
+          ctx.fill();
+        }
+
+        // 1. Transmission T(lambda) (solid cyan)
+        ctx.strokeStyle = '#38bdf8';
+        ctx.lineWidth = 2.2;
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {
+          const x = padL + (idx / Math.max(1, nPts - 1)) * pW;
+          const y = mapY(isDb ? pt.transmissionDb : pt.transmissionFrac * 100);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // 2. Reflection |S11(lambda)|^2 (dashed amber)
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([4, 3]);
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {
+          const x = padL + (idx / Math.max(1, nPts - 1)) * pW;
+          const rDb = 10 * Math.log10(Math.max(1e-4, pt.reflectionFrac));
+          const y = mapY(isDb ? rDb : pt.reflectionFrac * 100);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+
+        // 3. Absorption / Radiation Loss A(lambda) (dotted rose)
+        ctx.strokeStyle = '#f43f5e';
+        ctx.lineWidth = 1.6;
+        ctx.setLineDash([2, 3]);
+        ctx.beginPath();
+        pts.forEach((pt, idx) => {
+          const x = padL + (idx / Math.max(1, nPts - 1)) * pW;
+          const aDb = 10 * Math.log10(Math.max(1e-4, pt.absorptionFrac));
+          const y = mapY(isDb ? aDb : pt.absorptionFrac * 100);
+          if (idx === 0) ctx.moveTo(x, y);
+          else ctx.lineTo(x, y);
+        });
+        ctx.stroke();
+        ctx.setLineDash([]);
+
+        // Inspected wavelength bin vertical cursor + markers
+        const binI = Math.max(0, Math.min(nPts - 1, clampedFreqBin));
+        const activePt = pts[binI];
+        if (activePt) {
+          const cx = padL + (binI / Math.max(1, nPts - 1)) * pW;
+          ctx.strokeStyle = 'rgba(226, 232, 240, 0.5)';
+          ctx.lineWidth = 1;
+          ctx.setLineDash([3, 3]);
+          ctx.beginPath();
+          ctx.moveTo(cx, padT);
+          ctx.lineTo(cx, padT + pH);
+          ctx.stroke();
+          ctx.setLineDash([]);
+
+          const ty = mapY(isDb ? activePt.transmissionDb : activePt.transmissionFrac * 100);
+          ctx.fillStyle = '#38bdf8';
+          ctx.beginPath();
+          ctx.arc(cx, ty, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+
+        // X-axis wavelength ticks
+        const minLam = spec.wavelengthsNm[0] ?? 1520;
+        const maxLam = spec.wavelengthsNm[nPts - 1] ?? 1580;
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '9.5px ui-monospace, SFMono-Regular, monospace';
+        ctx.textAlign = 'center';
+        for (let t = 0; t <= 4; t += 1) {
+          const lam = minLam + (t / 4) * (maxLam - minLam);
+          const x = padL + (t / 4) * pW;
+          ctx.fillText(`${lam.toFixed(0)} nm`, Math.max(padL + 16, Math.min(padL + pW - 18, x)), H - 8);
+        }
+
+        // Compact header legend
+        ctx.textAlign = 'left';
+        ctx.fillStyle = '#38bdf8';
+        ctx.fillText('— T(λ)', padL + 6, padT - 6);
+        ctx.fillStyle = '#fbbf24';
+        ctx.fillText('-- |S₁₁(λ)|²', padL + 62, padT - 6);
+        ctx.fillStyle = '#f43f5e';
+        ctx.fillText('··· Loss A(λ)', padL + 148, padT - 6);
+        if (activePt) {
+          ctx.fillStyle = '#e2e8f0';
+          ctx.textAlign = 'right';
+          ctx.fillText(
+            `λ=${activePt.wavelengthNm.toFixed(1)} nm · T=${(activePt.transmissionFrac * 100).toFixed(1)}% · R=${(activePt.reflectionFrac * 100).toFixed(1)}% · A=${(activePt.absorptionFrac * 100).toFixed(1)}%`,
+            padL + pW,
+            padT - 6,
+          );
+        }
+        return;
+      }
+
       if (fdtdNtffView === '2d' && ntff.ntff2D) {
         const { azAnglesDeg, elAnglesDeg, pattern2D, beamwidthAz3dBDeg, beamwidthEl3dBDeg } =
           ntff.ntff2D;
@@ -835,7 +1055,7 @@ export function PhysicsLabWorkspace({
       ctx.fillStyle = '#fbbf24';
       ctx.fillText('-- Analytic sinc·cos', padL + 225, padT - 6);
     },
-    [fdtdNtffView],
+    [fdtdNtffView, spectrumUnits, clampedFreqBin],
   );
 
   const draw3dSliceFrame = useCallback(
@@ -865,10 +1085,22 @@ export function PhysicsLabWorkspace({
               const idx = fy * fw + fx;
               const p = (py * W + px) * 4;
               const nHere = frame.nSlice[idx] ?? 1.0;
+              const mHere = frame.metalSlice?.[idx] ?? 0;
+              const isMetalEdge =
+                mHere > 0 &&
+                ((fx > 0 && (frame.metalSlice?.[idx - 1] ?? 0) !== mHere) ||
+                  (fy > 0 && (frame.metalSlice?.[idx - fw] ?? 0) !== mHere));
               const isEdge =
                 (fx > 0 && Math.abs(nHere - (frame.nSlice[idx - 1] ?? nHere)) > 0.14) ||
                 (fy > 0 && Math.abs(nHere - (frame.nSlice[idx - fw] ?? nHere)) > 0.14);
 
+              if (isMetalEdge) {
+                data[p] = mHere === MAT_ID_AU ? 254 : 251;
+                data[p + 1] = mHere === MAT_ID_AU ? 240 : 191;
+                data[p + 2] = mHere === MAT_ID_AU ? 138 : 36;
+                data[p + 3] = 255;
+                continue;
+              }
               if (isEdge) {
                 data[p] = 226;
                 data[p + 1] = 240;
@@ -879,17 +1111,39 @@ export function PhysicsLabWorkspace({
 
               if (fdtdDisplay === 'ez') {
                 const [r, g, b] = bipolarColor((frame.fieldData[idx] / peak) * 1.45);
-                const tint = nHere > 1.7 ? 16 : nHere > 1.25 ? 6 : 0;
-                data[p] = Math.min(255, r + tint);
-                data[p + 1] = Math.min(255, g + tint);
-                data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 12 : 0));
-                data[p + 3] = 255;
+                if (mHere === MAT_ID_TIN) {
+                  data[p] = Math.min(255, Math.round(r * 0.45 + 152));
+                  data[p + 1] = Math.min(255, Math.round(g * 0.45 + 84));
+                  data[p + 2] = Math.min(255, Math.round(b * 0.45 + 18));
+                  data[p + 3] = 255;
+                } else if (mHere === MAT_ID_AU) {
+                  data[p] = Math.min(255, Math.round(r * 0.4 + 178));
+                  data[p + 1] = Math.min(255, Math.round(g * 0.4 + 142));
+                  data[p + 2] = Math.min(255, Math.round(b * 0.4 + 24));
+                  data[p + 3] = 255;
+                } else {
+                  const tint = nHere > 1.7 ? 16 : nHere > 1.25 ? 6 : 0;
+                  data[p] = Math.min(255, r + tint);
+                  data[p + 1] = Math.min(255, g + tint);
+                  data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 12 : 0));
+                  data[p + 3] = 255;
+                }
               } else {
                 const v = Math.min(1, Math.pow(Math.max(0, frame.fieldData[idx]) / peak, 0.45));
                 sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
-                data[p] = Math.round(rgb[0] * 255);
-                data[p + 1] = Math.round(rgb[1] * 255);
-                data[p + 2] = Math.round(rgb[2] * 255);
+                if (mHere === MAT_ID_TIN) {
+                  data[p] = Math.min(255, Math.round(rgb[0] * 140 + 115));
+                  data[p + 1] = Math.min(255, Math.round(rgb[1] * 140 + 62));
+                  data[p + 2] = Math.min(255, Math.round(rgb[2] * 140 + 14));
+                } else if (mHere === MAT_ID_AU) {
+                  data[p] = Math.min(255, Math.round(rgb[0] * 130 + 145));
+                  data[p + 1] = Math.min(255, Math.round(rgb[1] * 130 + 118));
+                  data[p + 2] = Math.min(255, Math.round(rgb[2] * 130 + 20));
+                } else {
+                  data[p] = Math.round(rgb[0] * 255);
+                  data[p + 1] = Math.round(rgb[1] * 255);
+                  data[p + 2] = Math.round(rgb[2] * 255);
+                }
                 data[p + 3] = 255;
               }
             }
@@ -904,10 +1158,20 @@ export function PhysicsLabWorkspace({
           ctx.strokeRect(pml * sx, pml * sy, (fw - 2 * pml) * sx, (fh - 2 * pml) * sy);
           ctx.setLineDash([]);
 
+          const modeTag = isBroadbandPulse ? `C-Band Pulse (${activeFreqCount}-λ)` : `CW ${fdtdConfig.wavelengthNm.toFixed(0)}nm`;
+          const metalLabel =
+            effectiveMetalMode === 'tin-heater'
+              ? 'TiN Heater'
+              : effectiveMetalMode === 'au-electrodes'
+                ? 'Au GSG'
+                : effectiveMetalMode === 'tin-and-au'
+                  ? 'TiN + Au'
+                  : '';
+          const metalTag = metalLabel ? ` · ADE ${metalLabel}` : '';
           ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
           ctx.fillStyle = '#e2e8f0';
           ctx.fillText(
-            `WebGPU 3D · ${frame.axis.toUpperCase()} slice #${frame.sliceIndex} · Step ${frame.stepCount} · ${fdtdGrid.nx}×${fdtdGrid.ny}×${fdtdGrid.nz} (${(fdtdGrid.dxUm * 1000).toFixed(0)} nm, Δt=${courant3d.dtFs.toFixed(3)} fs)`,
+            `WebGPU 3D · ${frame.axis.toUpperCase()} #${frame.sliceIndex} · ${modeTag}${metalTag} · Step ${frame.stepCount} · Δt=${courant3d.dtFs.toFixed(3)} fs`,
             14,
             H - 11,
           );
@@ -915,7 +1179,16 @@ export function PhysicsLabWorkspace({
       }
       drawNtffCanvas(ntff);
     },
-    [fdtdDisplay, fdtdGrid, courant3d.dtFs, drawNtffCanvas],
+    [
+      fdtdDisplay,
+      fdtdGrid,
+      courant3d.dtFs,
+      isBroadbandPulse,
+      activeFreqCount,
+      fdtdConfig.wavelengthNm,
+      effectiveMetalMode,
+      drawNtffCanvas,
+    ],
   );
 
   const drawFdtdAndNtff = useCallback(
@@ -930,13 +1203,21 @@ export function PhysicsLabWorkspace({
           const data = img.data;
           const rgb: [number, number, number] = [0, 0, 0];
 
-          // When user inspects XZ or YZ plane in CPU 2D fallback, render the exact 3D Sellmeier dielectric slice
+          // When user inspects XZ or YZ plane in CPU 2D fallback, render the exact 3D Sellmeier + ADE metal slice
           if (fdtdSliceAxis !== 'xy' && fallback3dGeomPreview) {
             const pg = fallback3dGeomPreview.grid;
             const maxIdx = fdtdSliceAxis === 'xz' ? pg.ny - 1 : pg.nx - 1;
             const idx3 = Math.round(fdtdSliceFrac * maxIdx);
             const slice = extract2dRefractiveSlice(
               fallback3dGeomPreview.nMap,
+              pg.nx,
+              pg.ny,
+              pg.nz,
+              fdtdSliceAxis,
+              idx3,
+            );
+            const mSlice = extract2dMetalSlice(
+              fallback3dGeomPreview.metalMap,
               pg.nx,
               pg.ny,
               pg.nz,
@@ -951,47 +1232,78 @@ export function PhysicsLabWorkspace({
                 const fx = Math.min(fw - 1, Math.floor((px / W) * fw));
                 const idx = fy * fw + fx;
                 const nHere = slice.data[idx];
+                const mHere = mSlice.data[idx];
+                const isMetalEdge =
+                  mHere > 0 &&
+                  ((fx > 0 && mSlice.data[idx - 1] !== mHere) ||
+                    (fy > 0 && mSlice.data[idx - fw] !== mHere));
                 const isEdge =
                   (fx > 0 && Math.abs(nHere - slice.data[idx - 1]) > 0.14) ||
                   (fy > 0 && Math.abs(nHere - slice.data[idx - fw]) > 0.14);
                 const p = (py * W + px) * 4;
-                if (isEdge) {
+                if (isMetalEdge) {
+                  data[p] = mHere === MAT_ID_AU ? 254 : 251;
+                  data[p + 1] = mHere === MAT_ID_AU ? 240 : 191;
+                  data[p + 2] = mHere === MAT_ID_AU ? 138 : 36;
+                  data[p + 3] = 255;
+                } else if (isEdge) {
                   data[p] = 226;
                   data[p + 1] = 240;
                   data[p + 2] = 255;
                   data[p + 3] = 255;
                 } else {
-                  // Project 2D wavefield envelope onto the 3D cross-section
                   const sx2 = Math.min(solver.nx - 1, Math.floor((fx / fw) * solver.nx));
                   const sy2 = Math.min(solver.ny - 1, Math.floor(solver.ny * 0.5));
                   const fieldVal =
                     fdtdSliceAxis === 'xz'
                       ? solver.ez[sy2 * solver.nx + sx2] *
                         Math.exp(-Math.pow((fy - fh * 0.5) / Math.max(4, fh * 0.2), 2))
-                      : solver.ez[Math.min(solver.ny - 1, Math.floor((fx / fw) * solver.ny)) * solver.nx + Math.min(solver.nx - 1, Math.round(fdtdSliceFrac * (solver.nx - 1)))] *
-                        Math.exp(-Math.pow((fy - fh * 0.5) / Math.max(4, fh * 0.22), 2));
+                      : solver.ez[
+                          Math.min(solver.ny - 1, Math.floor((fx / fw) * solver.ny)) * solver.nx +
+                            Math.min(solver.nx - 1, Math.round(fdtdSliceFrac * (solver.nx - 1)))
+                        ] * Math.exp(-Math.pow((fy - fh * 0.5) / Math.max(4, fh * 0.22), 2));
                   const [r, g, b] = bipolarColor(fieldVal * 2.1);
-                  const tint = nHere > 3.0 ? 34 : nHere > 1.7 ? 20 : nHere > 1.25 ? 8 : 0;
-                  data[p] = Math.min(255, r + tint);
-                  data[p + 1] = Math.min(255, g + tint);
-                  data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 18 : 0));
+                  if (mHere === MAT_ID_TIN) {
+                    data[p] = Math.min(255, Math.round(r * 0.4 + 162));
+                    data[p + 1] = Math.min(255, Math.round(g * 0.4 + 92));
+                    data[p + 2] = Math.min(255, Math.round(b * 0.4 + 20));
+                  } else if (mHere === MAT_ID_AU) {
+                    data[p] = Math.min(255, Math.round(r * 0.35 + 190));
+                    data[p + 1] = Math.min(255, Math.round(g * 0.35 + 154));
+                    data[p + 2] = Math.min(255, Math.round(b * 0.35 + 26));
+                  } else {
+                    const tint = nHere > 3.0 ? 34 : nHere > 1.7 ? 20 : nHere > 1.25 ? 8 : 0;
+                    data[p] = Math.min(255, r + tint);
+                    data[p + 1] = Math.min(255, g + tint);
+                    data[p + 2] = Math.min(255, b + tint + (nHere > 1.7 ? 18 : 0));
+                  }
                   data[p + 3] = 255;
                 }
               }
             }
             ctx.putImageData(img, 0, 0);
             ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
+            const metalLabel3d =
+              effectiveMetalMode === 'tin-heater'
+                ? 'TiN Heater'
+                : effectiveMetalMode === 'au-electrodes'
+                  ? 'Au GSG'
+                  : effectiveMetalMode === 'tin-and-au'
+                    ? 'TiN + Au'
+                    : '';
+            const caption3d = `3D Sellmeier ${fdtdSliceAxis.toUpperCase()} Cross-Section (slice #${activeSliceIndex})${
+              metalLabel3d ? ` · ADE ${metalLabel3d}` : ''
+            } · Step ${solver.stepCount}`;
+            const tw3 = ctx.measureText(caption3d).width;
+            ctx.fillStyle = 'rgba(7, 11, 20, 0.82)';
+            ctx.fillRect(10, H - 23, tw3 + 12, 16);
             ctx.fillStyle = '#e2e8f0';
-            ctx.fillText(
-              `3D Sellmeier ${fdtdSliceAxis.toUpperCase()} Cross-Section (slice #${activeSliceIndex}) · CPU 2D Wavefield Projection · Step ${solver.stepCount}`,
-              14,
-              H - 11,
-            );
+            ctx.fillText(caption3d, 16, H - 11);
             drawNtffCanvas(ntff);
             return;
           }
 
-          const { nx, ny, ez, intensityAvg, nMap } = solver;
+          const { nx, ny, ez, intensityAvg, nMap, metalMap } = solver;
           let maxI = 1e-4;
           if (fdtdDisplay === 'intensity') {
             for (let k = 0; k < intensityAvg.length; k += 1) {
@@ -1007,10 +1319,22 @@ export function PhysicsLabWorkspace({
               const p = (py * W + px) * 4;
 
               const nHere = nMap[idx];
+              const mHere = metalMap[idx];
+              const isMetalEdge =
+                mHere > 0 &&
+                ((ix > 0 && metalMap[idx - 1] !== mHere) ||
+                  (iy > 0 && metalMap[idx - nx] !== mHere));
               const isEdge =
                 (ix > 0 && Math.abs(nHere - nMap[idx - 1]) > 0.14) ||
                 (iy > 0 && Math.abs(nHere - nMap[idx - nx]) > 0.14);
 
+              if (isMetalEdge) {
+                data[p] = mHere === MAT_ID_AU ? 254 : 251;
+                data[p + 1] = mHere === MAT_ID_AU ? 240 : 191;
+                data[p + 2] = mHere === MAT_ID_AU ? 138 : 36;
+                data[p + 3] = 255;
+                continue;
+              }
               if (isEdge) {
                 data[p] = 226;
                 data[p + 1] = 240;
@@ -1021,17 +1345,37 @@ export function PhysicsLabWorkspace({
 
               if (fdtdDisplay === 'ez') {
                 const [r, g, b] = bipolarColor(ez[idx] * 2.2);
-                const tint = nHere > 3.0 ? 28 : nHere > 1.65 ? 16 : nHere > 1.2 ? 6 : 0;
-                data[p] = Math.min(255, r + tint);
-                data[p + 1] = Math.min(255, g + tint);
-                data[p + 2] = Math.min(255, b + tint + (nHere > 1.65 ? 12 : 0));
+                if (mHere === MAT_ID_TIN) {
+                  data[p] = Math.min(255, Math.round(r * 0.4 + 162));
+                  data[p + 1] = Math.min(255, Math.round(g * 0.4 + 92));
+                  data[p + 2] = Math.min(255, Math.round(b * 0.4 + 20));
+                } else if (mHere === MAT_ID_AU) {
+                  data[p] = Math.min(255, Math.round(r * 0.35 + 190));
+                  data[p + 1] = Math.min(255, Math.round(g * 0.35 + 154));
+                  data[p + 2] = Math.min(255, Math.round(b * 0.35 + 26));
+                } else {
+                  const tint = nHere > 3.0 ? 28 : nHere > 1.65 ? 16 : nHere > 1.2 ? 6 : 0;
+                  data[p] = Math.min(255, r + tint);
+                  data[p + 1] = Math.min(255, g + tint);
+                  data[p + 2] = Math.min(255, b + tint + (nHere > 1.65 ? 12 : 0));
+                }
                 data[p + 3] = 255;
               } else {
                 const v = Math.min(1, Math.pow(intensityAvg[idx] / maxI, 0.45));
                 sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
-                data[p] = Math.round(rgb[0] * 255);
-                data[p + 1] = Math.round(rgb[1] * 255);
-                data[p + 2] = Math.round(rgb[2] * 255);
+                if (mHere === MAT_ID_TIN) {
+                  data[p] = Math.min(255, Math.round(rgb[0] * 140 + 115));
+                  data[p + 1] = Math.min(255, Math.round(rgb[1] * 140 + 62));
+                  data[p + 2] = Math.min(255, Math.round(rgb[2] * 140 + 14));
+                } else if (mHere === MAT_ID_AU) {
+                  data[p] = Math.min(255, Math.round(rgb[0] * 130 + 145));
+                  data[p + 1] = Math.min(255, Math.round(rgb[1] * 130 + 118));
+                  data[p + 2] = Math.min(255, Math.round(rgb[2] * 130 + 20));
+                } else {
+                  data[p] = Math.round(rgb[0] * 255);
+                  data[p + 1] = Math.round(rgb[1] * 255);
+                  data[p + 2] = Math.round(rgb[2] * 255);
+                }
                 data[p + 3] = 255;
               }
             }
@@ -1078,7 +1422,17 @@ export function PhysicsLabWorkspace({
             isUpward ? 28 : solver.monX * sx - 56,
             isUpward ? solver.monTopY * sy - 5 : 28,
           );
-          const caption = `CPU 2D Fallback · XY Plane · Step ${solver.stepCount} · Grid ${nx}×${ny} (60 nm/cell)`;
+          const modeTag = isBroadbandPulse ? `C-Band Pulse (${activeFreqCount}-λ)` : `CW ${fdtdConfig.wavelengthNm.toFixed(0)} nm`;
+          const metalLabel2d =
+            effectiveMetalMode === 'tin-heater'
+              ? 'TiN Heater'
+              : effectiveMetalMode === 'au-electrodes'
+                ? 'Au GSG'
+                : effectiveMetalMode === 'tin-and-au'
+                  ? 'TiN + Au'
+                  : '';
+          const metalTag = metalLabel2d ? ` · ADE ${metalLabel2d}` : '';
+          const caption = `CPU 2D Fallback · ${modeTag}${metalTag} · Step ${solver.stepCount} · Grid ${nx}×${ny} (60 nm/cell)`;
           ctx.font = '600 10px ui-monospace, SFMono-Regular, monospace';
           const tw = ctx.measureText(caption).width;
           ctx.fillStyle = 'rgba(7, 11, 20, 0.82)';
@@ -1089,35 +1443,174 @@ export function PhysicsLabWorkspace({
       }
       drawNtffCanvas(ntff);
     },
-    [fdtdDisplay, fdtdSliceAxis, fdtdSliceFrac, activeSliceIndex, fallback3dGeomPreview, drawNtffCanvas],
+    [
+      fdtdDisplay,
+      fdtdSliceAxis,
+      fdtdSliceFrac,
+      activeSliceIndex,
+      fallback3dGeomPreview,
+      isBroadbandPulse,
+      activeFreqCount,
+      fdtdConfig.wavelengthNm,
+      effectiveMetalMode,
+      drawNtffCanvas,
+    ],
+  );
+
+  const handleCancelFdtdFromTaskManager = useCallback(() => {
+    fdtdCancelledRef.current = true;
+    setFdtdPlaying(false);
+    if (webgpuSolverRef.current) {
+      webgpuSolverRef.current.dispose();
+      webgpuSolverRef.current = null;
+    }
+    const stepNow = fdtdSolverRef.current?.stepCount ?? 0;
+    setFdtdRunHud({
+      step: stepNow,
+      target: fdtdTargetStepsRef.current,
+      etaText: 'Cancelled',
+      status: 'cancelled',
+    });
+    flashNotice('Cancelled active Maxwell FDTD simulation');
+  }, [flashNotice]);
+
+  const handleResumeFdtdFromTaskManager = useCallback(() => {
+    fdtdCancelledRef.current = false;
+    const curStep =
+      fdtdEngine === 'webgpu-3d' && webgpuSolverRef.current
+        ? webgpuSolverRef.current.stepCount
+        : (fdtdSolverRef.current?.stepCount ?? 0);
+    if (curStep >= fdtdTargetStepsRef.current) {
+      const nextTarget = curStep + 600;
+      fdtdTargetStepsRef.current = nextTarget;
+      setFdtdTargetSteps(nextTarget);
+    }
+    setFdtdPlaying(true);
+  }, [fdtdEngine]);
+
+  const syncFdtdTask = useCallback(
+    (
+      status: 'running' | 'paused' | 'completed' | 'cancelled',
+      stepCount: number,
+      targetSteps: number,
+      resetClock = false,
+    ) => {
+      const modeLabel = isBroadbandPulse
+        ? `C-Band ${activeFreqCount}-λ Pulse`
+        : `CW ${fdtdConfig.wavelengthNm.toFixed(0)} nm`;
+      const metalSuffix =
+        effectiveMetalMode === 'tin-heater'
+          ? ' · ADE TiN'
+          : effectiveMetalMode === 'au-electrodes'
+            ? ' · ADE Au'
+            : effectiveMetalMode === 'tin-and-au'
+              ? ' · ADE TiN+Au'
+              : '';
+      const engineLabel = fdtdEngine === 'webgpu-3d' ? 'WebGPU 3D WGSL' : 'CPU 2D Fallback';
+      const priorTotalMs =
+        fdtdEngine === 'webgpu-3d'
+          ? Math.max(1200, fdtdMemoryEstimate.estimatedStepMs * targetSteps)
+          : Math.max(2500, targetSteps * 4.5);
+
+      const t = taskManager.upsertTask({
+        id: 'fdtd-solver',
+        name: 'Maxwell FDTD Solver',
+        category: 'simulation',
+        status,
+        detail: `Step ${stepCount.toLocaleString()} / ${targetSteps.toLocaleString()} · ${modeLabel}${metalSuffix}`,
+        engine: engineLabel,
+        canPause: true,
+        canCancel: true,
+        unitsDone: Math.min(stepCount, targetSteps),
+        unitsTotal: targetSteps,
+        unitLabel: 'steps',
+        initialEstimateMs: priorTotalMs,
+        resetClock,
+        handlers: {
+          onPause: () => setFdtdPlaying(false),
+          onResume: handleResumeFdtdFromTaskManager,
+          onCancel: handleCancelFdtdFromTaskManager,
+        },
+      });
+      setFdtdRunHud({
+        step: stepCount,
+        target: targetSteps,
+        etaText: formatEta(t.etaMs, t.status),
+        status: t.status === 'running' || t.status === 'paused' || t.status === 'completed' || t.status === 'cancelled'
+          ? t.status
+          : 'paused',
+      });
+    },
+    [
+      isBroadbandPulse,
+      activeFreqCount,
+      fdtdConfig.wavelengthNm,
+      effectiveMetalMode,
+      fdtdEngine,
+      fdtdMemoryEstimate.estimatedStepMs,
+      handleResumeFdtdFromTaskManager,
+      handleCancelFdtdFromTaskManager,
+    ],
   );
 
   // Rebuild CPU 2D fallback solver whenever config changes
   useEffect(() => {
+    fdtdCancelledRef.current = false;
+    const isBb = (fdtdConfig.sourceMode ?? 'cw') === 'broadband-pulse';
+    const target = isBb ? 1600 : 1200;
+    fdtdTargetStepsRef.current = target;
+    setFdtdTargetSteps(target);
+
     const solver = new CalibratedFdtdSolver(fdtdConfig);
-    const warmup = fdtdConfig.structure === 'fresnel-slab-benchmark' ? 480 : 360;
+    const warmup = isBb
+      ? 640
+      : fdtdConfig.structure === 'fresnel-slab-benchmark'
+        ? 480
+        : 360;
     solver.step(warmup);
     fdtdSolverRef.current = solver;
     if (fdtdEngine === 'cpu-2d') {
-      const ntff = solver.extractNtffAndMetrics();
+      const midBin = Math.floor(((fdtdConfig.broadbandFreqCount ?? 13) - 1) / 2);
+      const ntff = solver.extractNtffAndMetrics(isBb ? midBin : 0);
+      setSelectedFreqBin(midBin);
       setFdtdNtff(ntff);
+      setFdtdPlaying(true);
       if (activeTab === 'fdtd') {
         drawFdtdAndNtff(solver, ntff);
+        syncFdtdTask('running', solver.stepCount, target, true);
       }
     }
   }, [fdtdConfig, fdtdEngine]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Re-draw NTFF canvas when switching 1D/2D view mode
+  // Re-extract NTFF & spectrum immediately when user scrubs inspected wavelength bin
+  useEffect(() => {
+    if (activeTab !== 'fdtd' || !isBroadbandPulse) return;
+    if (fdtdEngine === 'webgpu-3d' && webgpuSolverRef.current && !webgpuSolverRef.current.isDisposed()) {
+      const ntff = webgpuSolverRef.current.extractCachedNtffForBin(clampedFreqBin);
+      setFdtdNtff(ntff);
+      drawNtffCanvas(ntff);
+    } else if (fdtdSolverRef.current) {
+      const ntff = fdtdSolverRef.current.extractNtffAndMetrics(clampedFreqBin);
+      setFdtdNtff(ntff);
+      drawNtffCanvas(ntff);
+    }
+  }, [activeTab, isBroadbandPulse, clampedFreqBin, fdtdEngine]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Re-draw NTFF / C-band spectrum canvas when switching view mode or units
   useEffect(() => {
     if (activeTab === 'fdtd' && fdtdNtff) {
       drawNtffCanvas(fdtdNtff);
     }
-  }, [activeTab, fdtdNtffView, fdtdNtff, drawNtffCanvas]);
+  }, [activeTab, fdtdNtffView, spectrumUnits, fdtdNtff, drawNtffCanvas]);
 
   // Execute a confirmed / safe simulation launch (destroys previous GPUBuffers first)
   const executeSimulationLaunch = useCallback(
     async (gridToRun: Fdtd3dGridSpec) => {
       setGpuRecoveryBanner(null);
+      fdtdCancelledRef.current = false;
+      const target = isBroadbandPulse ? 1600 : 1200;
+      fdtdTargetStepsRef.current = target;
+      setFdtdTargetSteps(target);
 
       // Strictly destroy any previous WebGPU solver buffers before allocating new ones
       webgpuSolverRef.current?.dispose();
@@ -1127,24 +1620,31 @@ export function PhysicsLabWorkspace({
         try {
           const gpuSolver = new WebGpuFdtd3dSolver(webgpuCtx, fdtdConfig, gridToRun);
           webgpuSolverRef.current = gpuSolver;
-          const res = await gpuSolver.stepBatch(180, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+          const initSteps = isBroadbandPulse ? 340 : 180;
+          syncFdtdTask('running', 0, target, true);
+          const res = await gpuSolver.stepBatch(initSteps, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+          if (fdtdCancelledRef.current || gpuSolver.isDisposed()) return;
           if (res.diverged) {
             setGpuRecoveryBanner(
               'On-GPU field-energy stability guard detected numerical divergence and automatically freed all GPU VRAM.',
             );
             setFdtdPlaying(false);
+            syncFdtdTask('cancelled', gpuSolver.stepCount, target, false);
             return;
           }
           const [sliceFrame, ntff] = await Promise.all([
             gpuSolver.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
-            gpuSolver.readDftAndExtractNtff(),
+            gpuSolver.readDftAndExtractNtff(clampedFreqBin),
           ]);
           setFdtdNtff(ntff);
           if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
           setFdtdPlaying(true);
+          syncFdtdTask('running', gpuSolver.stepCount, target, false);
           setGpuRunRevision((r) => r + 1);
           flashNotice(
-            `Started 3D WebGPU WGSL FDTD (${gridToRun.nx}×${gridToRun.ny}×${gridToRun.nz}, Δt=${courant3d.dtFs.toFixed(3)} fs)`,
+            `Started 3D WebGPU WGSL FDTD (${gridToRun.nx}×${gridToRun.ny}×${gridToRun.nz}${
+              isBroadbandPulse ? `, ${activeFreqCount}-λ C-band pulse` : ''
+            }, Δt=${courant3d.dtFs.toFixed(3)} fs)`,
           );
           return;
         } catch (err) {
@@ -1158,16 +1658,24 @@ export function PhysicsLabWorkspace({
 
       // CPU 2D automatic fallback run
       const solver = new CalibratedFdtdSolver(fdtdConfig);
-      solver.step(fdtdConfig.structure === 'fresnel-slab-benchmark' ? 480 : 360);
+      const warmup = isBroadbandPulse
+        ? 480
+        : fdtdConfig.structure === 'fresnel-slab-benchmark'
+          ? 320
+          : 240;
+      solver.step(warmup);
       fdtdSolverRef.current = solver;
-      const ntff = solver.extractNtffAndMetrics();
+      const ntff = solver.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
       setFdtdNtff(ntff);
       drawFdtdAndNtff(solver, ntff);
       setFdtdPlaying(true);
+      syncFdtdTask('running', solver.stepCount, target, true);
       flashNotice(
-        fdtdConfig.structure === 'fresnel-slab-benchmark'
-          ? 'Ran Fresnel Slab Benchmark (CPU 2D Fallback)'
-          : `Running Maxwell FDTD (${fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : 'CPU 2D Fallback'})`,
+        isBroadbandPulse
+          ? `Running Broadband C-Band Pulse DFT Sweep (${activeFreqCount} λ bins, 1520–1580 nm)`
+          : fdtdConfig.structure === 'fresnel-slab-benchmark'
+            ? 'Running Fresnel Slab Benchmark (CPU 2D Fallback)'
+            : `Running Maxwell FDTD (${fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : 'CPU 2D Fallback'})`,
       );
     },
     [
@@ -1177,10 +1685,14 @@ export function PhysicsLabWorkspace({
       fdtdSliceAxis,
       activeSliceIndex,
       fdtdDisplay,
+      isBroadbandPulse,
+      activeFreqCount,
+      clampedFreqBin,
       courant3d.dtFs,
       draw3dSliceFrame,
       drawFdtdAndNtff,
       flashNotice,
+      syncFdtdTask,
     ],
   );
 
@@ -1216,26 +1728,38 @@ export function PhysicsLabWorkspace({
 
   // Animate active FDTD solver (3D WebGPU or CPU 2D fallback) while tab is active
   useEffect(() => {
-    if (activeTab !== 'fdtd') return;
+    if (activeTab !== 'fdtd') {
+      const existing = taskManager.getTask('fdtd-solver');
+      if (existing && existing.status === 'running') {
+        taskManager.upsertTask({ ...existing, status: 'paused' });
+      }
+      return;
+    }
 
     if (fdtdEngine === 'webgpu-3d' && webgpuCtx?.available) {
       const gpuSolver = webgpuSolverRef.current;
       if (!gpuSolver || gpuSolver.isDisposed()) {
-        // Auto-launch safe grids on initial entry into WebGPU 3D mode
-        if (fdtdMemoryEstimate.status === 'ok' && !gpuBusyRef.current) {
+        // Auto-launch safe grids on initial entry into WebGPU 3D mode (unless cancelled by user)
+        if (!fdtdCancelledRef.current && fdtdMemoryEstimate.status === 'ok' && !gpuBusyRef.current) {
           void executeSimulationLaunch(fdtdGrid);
         }
         return;
       }
 
       if (!fdtdPlaying) {
+        const curStatus = fdtdCancelledRef.current
+          ? 'cancelled'
+          : gpuSolver.stepCount >= fdtdTargetStepsRef.current
+            ? 'completed'
+            : 'paused';
+        syncFdtdTask(curStatus, gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
         void (async () => {
           if (gpuBusyRef.current || gpuSolver.isDisposed()) return;
           gpuBusyRef.current = true;
           try {
             const [sliceFrame, ntff] = await Promise.all([
               gpuSolver.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
-              gpuSolver.readDftAndExtractNtff(),
+              gpuSolver.readDftAndExtractNtff(clampedFreqBin),
             ]);
             setFdtdNtff(ntff);
             if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
@@ -1249,19 +1773,21 @@ export function PhysicsLabWorkspace({
       let cancelled = false;
       let raf = 0;
       let tick = 0;
+      syncFdtdTask('running', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
       const loopGpu = () => {
         if (cancelled) return;
         if (!gpuBusyRef.current && !gpuSolver.isDisposed()) {
           gpuBusyRef.current = true;
           void (async () => {
             try {
-              const res = await gpuSolver.stepBatch(6, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
-              if (cancelled) return;
+              const res = await gpuSolver.stepBatch(8, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
+              if (cancelled || fdtdCancelledRef.current) return;
               if (res.diverged) {
                 setGpuRecoveryBanner(
                   'On-GPU field-energy stability guard detected numerical divergence and freed VRAM.',
                 );
                 setFdtdPlaying(false);
+                syncFdtdTask('cancelled', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
                 return;
               }
               tick += 1;
@@ -1270,13 +1796,22 @@ export function PhysicsLabWorkspace({
                 activeSliceIndex,
                 fdtdDisplay,
               );
+              const reachedTarget = gpuSolver.stepCount >= fdtdTargetStepsRef.current;
               const ntff =
-                tick % 6 === 0 || !fdtdNtff
-                  ? await gpuSolver.readDftAndExtractNtff()
+                tick % 6 === 0 || reachedTarget || !fdtdNtff
+                  ? await gpuSolver.readDftAndExtractNtff(clampedFreqBin)
                   : fdtdNtff;
               if (!cancelled) {
-                if (tick % 6 === 0) setFdtdNtff(ntff);
+                if (tick % 6 === 0 || reachedTarget) setFdtdNtff(ntff);
                 if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+                if (reachedTarget) {
+                  setFdtdPlaying(false);
+                  syncFdtdTask('completed', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
+                  return;
+                }
+                if (tick % 4 === 0) {
+                  syncFdtdTask('running', gpuSolver.stepCount, fdtdTargetStepsRef.current, false);
+                }
               }
             } finally {
               gpuBusyRef.current = false;
@@ -1296,7 +1831,13 @@ export function PhysicsLabWorkspace({
     const solver = fdtdSolverRef.current;
     if (!solver) return;
     if (!fdtdPlaying) {
-      const ntff = solver.extractNtffAndMetrics();
+      const curStatus = fdtdCancelledRef.current
+        ? 'cancelled'
+        : solver.stepCount >= fdtdTargetStepsRef.current
+          ? 'completed'
+          : 'paused';
+      syncFdtdTask(curStatus, solver.stepCount, fdtdTargetStepsRef.current, false);
+      const ntff = solver.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
       setFdtdNtff(ntff);
       drawFdtdAndNtff(solver, ntff);
       return;
@@ -1304,14 +1845,24 @@ export function PhysicsLabWorkspace({
 
     let raf = 0;
     let frame = 0;
+    syncFdtdTask('running', solver.stepCount, fdtdTargetStepsRef.current, false);
     const loop = () => {
       solver.step(4);
       frame += 1;
-      const ntff = solver.extractNtffAndMetrics();
-      if (frame % 4 === 0) {
+      const reachedTarget = solver.stepCount >= fdtdTargetStepsRef.current;
+      const ntff = solver.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
+      if (frame % 4 === 0 || reachedTarget) {
         setFdtdNtff(ntff);
       }
       drawFdtdAndNtff(solver, ntff);
+      if (reachedTarget) {
+        setFdtdPlaying(false);
+        syncFdtdTask('completed', solver.stepCount, fdtdTargetStepsRef.current, false);
+        return;
+      }
+      if (frame % 6 === 0) {
+        syncFdtdTask('running', solver.stepCount, fdtdTargetStepsRef.current, false);
+      }
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -1324,8 +1875,11 @@ export function PhysicsLabWorkspace({
     activeSliceIndex,
     fdtdDisplay,
     gpuRunRevision,
+    isBroadbandPulse,
+    clampedFreqBin,
     drawFdtdAndNtff,
     draw3dSliceFrame,
+    syncFdtdTask,
   ]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Draw Circuit C-Band Transfer Function Canvas
@@ -1462,6 +2016,8 @@ export function PhysicsLabWorkspace({
       'bilevel-endfire-facet': `${engineTag} Bi-Level Facet (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
       'surface-grating-emitter': `${engineTag} Surface Grating (Λ=${fdtdConfig.gratingPeriodUm.toFixed(2)} µm)`,
       'vertical-interlayer-coupler': `${engineTag} 3D Vertical Coupler`,
+      'tin-heater-phase-shifter': `${engineTag} TiN Heater Shifter`,
+      'au-gsg-eo-modulator': `${engineTag} TFLN Au GSG Modulator`,
       'fresnel-slab-benchmark': `${engineTag} Fresnel Slab`,
       'nano-antenna-emitter': `${engineTag} Nano-Antenna (${fdtdConfig.emitterWidthUm.toFixed(2)} µm)`,
       'emitter-unit-cell-3x': `${engineTag} 3× Unit Cell (${fdtdConfig.pitchUm.toFixed(2)} µm pitch)`,
@@ -2274,10 +2830,19 @@ export function PhysicsLabWorkspace({
                   data-testid="fdtd-structure-select"
                   onChange={(e) => {
                     const st = e.target.value as FdtdLabStructure;
-                    setFdtdConfig({
-                      ...createDefaultFdtdLabConfig(st),
-                      wavelengthNm: fdtdConfig.wavelengthNm,
-                    });
+                    const next = createDefaultFdtdLabConfig(st);
+                    setFdtdConfig((prev) => ({
+                      ...next,
+                      wavelengthNm: prev.wavelengthNm,
+                      sourceMode:
+                        st === 'tin-heater-phase-shifter' || st === 'au-gsg-eo-modulator'
+                          ? 'broadband-pulse'
+                          : prev.sourceMode ?? 'cw',
+                      broadbandFreqCount: prev.broadbandFreqCount ?? 13,
+                    }));
+                    if (st === 'tin-heater-phase-shifter' || st === 'au-gsg-eo-modulator') {
+                      setFdtdNtffView('spectrum');
+                    }
                   }}
                 >
                   {FDTD_STRUCTURE_OPTIONS.map((opt) => (
@@ -2298,6 +2863,8 @@ export function PhysicsLabWorkspace({
                   setFdtdConfig({
                     ...createDefaultFdtdLabConfig('fresnel-slab-benchmark'),
                     wavelengthNm: fdtdConfig.wavelengthNm,
+                    sourceMode: fdtdConfig.sourceMode ?? 'cw',
+                    broadbandFreqCount: fdtdConfig.broadbandFreqCount ?? 13,
                   });
                   flashNotice('Loaded Fresnel Slab Benchmark (Air → Sellmeier Si₃N₄)');
                 }}
@@ -2312,6 +2879,143 @@ export function PhysicsLabWorkspace({
                 <span>Si {sellmeierAtLambda.nSi.toFixed(3)}</span>
                 <span>LiNbO₃ {sellmeierAtLambda.nTflnE.toFixed(4)}</span>
               </div>
+            </div>
+
+            {/* Broadband C-Band Pulse DFT & Dispersive ADE Metal Controls */}
+            <div className="plab-card" data-testid="fdtd-broadband-ade-card">
+              <div className="plab-card-label">Excitation &amp; Dispersive ADE Metals</div>
+              <div className="plab-seg-row">
+                {(
+                  [
+                    ['cw', 'Single-λ CW', 'fdtd-mode-cw'],
+                    ['broadband-pulse', 'Broadband C-Band', 'fdtd-mode-broadband'],
+                  ] as Array<[FdtdSourceMode, string, string]>
+                ).map(([mode, lbl, tid]) => (
+                  <button
+                    key={mode}
+                    type="button"
+                    data-testid={tid}
+                    className={`plab-chip-btn${(fdtdConfig.sourceMode ?? 'cw') === mode ? ' is-active' : ''}`}
+                    onClick={() => {
+                      setFdtdConfig((c) => ({
+                        ...c,
+                        sourceMode: mode,
+                        broadbandMinNm: 1520,
+                        broadbandMaxNm: 1580,
+                        broadbandFreqCount: c.broadbandFreqCount ?? 13,
+                      }));
+                      if (mode === 'broadband-pulse') {
+                        setFdtdNtffView('spectrum');
+                      } else if (fdtdNtffView === 'spectrum') {
+                        setFdtdNtffView('1d');
+                      }
+                    }}
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              {isBroadbandPulse && (
+                <>
+                  <div className="plab-pulse-meta hud-mono">
+                    <span>1520–1580 nm C-Band</span>
+                    <span>τ ≈ 8.5 fs · 1-run</span>
+                  </div>
+                  <div className="plab-seg-row">
+                    {[9, 13, 21, 31].map((bins) => (
+                      <button
+                        key={bins}
+                        type="button"
+                        data-testid={`fdtd-bins-${bins}`}
+                        className={`plab-chip-btn${(fdtdConfig.broadbandFreqCount ?? 13) === bins ? ' is-active' : ''}`}
+                        onClick={() =>
+                          setFdtdConfig((c) => ({ ...c, broadbandFreqCount: bins }))
+                        }
+                      >
+                        {bins} λ
+                      </button>
+                    ))}
+                  </div>
+                </>
+              )}
+
+              <div className="plab-btn-grid">
+                {(
+                  [
+                    ['none', 'No Metal', 'fdtd-metal-none'],
+                    ['tin-heater', 'TiN Heater', 'fdtd-metal-tin'],
+                    ['au-electrodes', 'Au GSG', 'fdtd-metal-au'],
+                    ['tin-and-au', 'TiN + Au', 'fdtd-metal-both'],
+                  ] as Array<[DispersiveMetalKind, string, string]>
+                ).map(([mk, lbl, tid]) => (
+                  <button
+                    key={mk}
+                    type="button"
+                    data-testid={tid}
+                    className={`plab-chip-btn${effectiveMetalMode === mk ? ' is-active' : ''}`}
+                    onClick={() =>
+                      setFdtdConfig((c) => ({
+                        ...c,
+                        metalMode: mk,
+                        metalCladGapUm: c.metalCladGapUm ?? 0.45,
+                      }))
+                    }
+                  >
+                    {lbl}
+                  </button>
+                ))}
+              </div>
+
+              {effectiveMetalMode !== 'none' && (
+                <>
+                  <label className="plab-slider-row">
+                    <span>SiO₂ Buffer Gap to Metal</span>
+                    <span className="hud-mono">
+                      {(fdtdConfig.metalCladGapUm ?? 0.45).toFixed(2)} µm
+                    </span>
+                    <input
+                      type="range"
+                      min={0.15}
+                      max={1.4}
+                      step={0.05}
+                      data-testid="fdtd-metal-gap-slider"
+                      value={fdtdConfig.metalCladGapUm ?? 0.45}
+                      onChange={(e) =>
+                        setFdtdConfig((c) => ({
+                          ...c,
+                          metalCladGapUm: parseFloat(e.target.value),
+                        }))
+                      }
+                    />
+                  </label>
+
+                  <div className="plab-metal-strip hud-mono" data-testid="fdtd-metal-optics">
+                    {(effectiveMetalMode === 'tin-heater' || effectiveMetalMode === 'tin-and-au') && (
+                      <div className="plab-metal-row">
+                        <span className="plab-metal-tag">
+                          <span className="plab-metal-swatch is-tin" />
+                          TiN ({inspectedWavelengthNm.toFixed(0)}nm)
+                        </span>
+                        <span>
+                          n={tinOpticsAtLambda.n.toFixed(2)}+i{tinOpticsAtLambda.k.toFixed(2)} · δ={tinOpticsAtLambda.skinDepthNm.toFixed(0)}nm
+                        </span>
+                      </div>
+                    )}
+                    {(effectiveMetalMode === 'au-electrodes' || effectiveMetalMode === 'tin-and-au') && (
+                      <div className="plab-metal-row">
+                        <span className="plab-metal-tag">
+                          <span className="plab-metal-swatch is-au" />
+                          Au ({inspectedWavelengthNm.toFixed(0)}nm)
+                        </span>
+                        <span>
+                          n={auOpticsAtLambda.n.toFixed(2)}+i{auOpticsAtLambda.k.toFixed(2)} · δ={auOpticsAtLambda.skinDepthNm.toFixed(0)}nm
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
             </div>
 
             {/* Live Pre-Flight Memory & Storage Footprint Bar */}
@@ -2332,9 +3036,9 @@ export function PhysicsLabWorkspace({
                   type="button"
                   className="plab-chip-btn"
                   data-testid="fdtd-grid-safe-btn"
-                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 96, ny: 72, nz: 48 }))}
+                  onClick={() => setFdtdGrid((g) => ({ ...g, nx: 96, ny: 72, nz: 64 }))}
                 >
-                  Safe 96×72×48
+                  Safe 96×72×64
                 </button>
                 <button
                   type="button"
@@ -2456,7 +3160,13 @@ export function PhysicsLabWorkspace({
                 <button
                   type="button"
                   className={`plab-chip-btn${fdtdPlaying ? ' is-active' : ''}`}
-                  onClick={() => setFdtdPlaying((p) => !p)}
+                  onClick={() => {
+                    if (fdtdPlaying) {
+                      setFdtdPlaying(false);
+                    } else {
+                      handleResumeFdtdFromTaskManager();
+                    }
+                  }}
                 >
                   {fdtdPlaying ? <Pause size={12} /> : <Play size={12} />}
                   <span>{fdtdPlaying ? 'Pause' : 'Resume'}</span>
@@ -2471,7 +3181,7 @@ export function PhysicsLabWorkspace({
                         await gs.stepBatch(200, fdtdSliceAxis, activeSliceIndex, fdtdDisplay);
                         const [sf, ntff] = await Promise.all([
                           gs.extractLiveSlice(fdtdSliceAxis, activeSliceIndex, fdtdDisplay),
-                          gs.readDftAndExtractNtff(),
+                          gs.readDftAndExtractNtff(clampedFreqBin),
                         ]);
                         setFdtdNtff(ntff);
                         if (sf) draw3dSliceFrame(sf, ntff);
@@ -2481,7 +3191,7 @@ export function PhysicsLabWorkspace({
                     const s = fdtdSolverRef.current;
                     if (!s) return;
                     s.step(320);
-                    const ntff = s.extractNtffAndMetrics();
+                    const ntff = s.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
                     setFdtdNtff(ntff);
                     drawFdtdAndNtff(s, ntff);
                   }}
@@ -2499,16 +3209,35 @@ export function PhysicsLabWorkspace({
                     }
                     const s = fdtdSolverRef.current;
                     if (!s) return;
+                    fdtdCancelledRef.current = false;
                     s.resetFields();
-                    s.step(180);
-                    const ntff = s.extractNtffAndMetrics();
+                    s.step(isBroadbandPulse ? 480 : 180);
+                    const ntff = s.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
                     setFdtdNtff(ntff);
                     drawFdtdAndNtff(s, ntff);
+                    setFdtdPlaying(true);
+                    syncFdtdTask('running', s.stepCount, fdtdTargetStepsRef.current, true);
                   }}
                 >
                   <RotateCcw size={12} />
                   <span>Reset</span>
                 </button>
+              </div>
+              <div className="plab-eta-strip hud-mono" data-testid="fdtd-inline-eta">
+                <div className="plab-eta-head">
+                  <span>
+                    Step {fdtdRunHud.step.toLocaleString()} / {fdtdRunHud.target.toLocaleString()}
+                  </span>
+                  <span>{fdtdRunHud.etaText}</span>
+                </div>
+                <div className="plab-eta-track" aria-hidden="true">
+                  <div
+                    className={`plab-eta-fill is-${fdtdRunHud.status}`}
+                    style={{
+                      width: `${Math.min(100, Math.round((fdtdRunHud.step / Math.max(1, fdtdRunHud.target)) * 100))}%`,
+                    }}
+                  />
+                </div>
               </div>
             </div>
 
@@ -2678,22 +3407,43 @@ export function PhysicsLabWorkspace({
                 </span>
               </div>
               <div className="plab-kpi">
-                <span className="plab-kpi-label">Facet Return Loss |S₁₁|</span>
+                <span className="plab-kpi-label">
+                  {effectiveMetalMode !== 'none'
+                    ? 'ADE Metal / Radiation Loss'
+                    : 'Facet Return Loss |S₁₁|'}
+                </span>
                 <span className="plab-kpi-val hud-mono">
-                  {fdtdNtff ? `${fdtdNtff.returnLossDb.toFixed(1)} dB` : '—'}
+                  {effectiveMetalMode !== 'none' && fdtdNtff?.metalAbsorptionFrac !== undefined
+                    ? `${(fdtdNtff.metalAbsorptionFrac * 100).toFixed(1)}%`
+                    : fdtdNtff
+                      ? `${fdtdNtff.returnLossDb.toFixed(1)} dB`
+                      : '—'}
                 </span>
                 <span className="plab-kpi-sub">
-                  R = {fdtdNtff ? `${(fdtdNtff.reflectionFrac * 100).toFixed(2)}%` : '—'}
+                  {effectiveMetalMode !== 'none' && fdtdNtff
+                    ? `|S₁₁| ${fdtdNtff.returnLossDb.toFixed(1)} dB · R=${(fdtdNtff.reflectionFrac * 100).toFixed(1)}%`
+                    : `R = ${fdtdNtff ? `${(fdtdNtff.reflectionFrac * 100).toFixed(2)}%` : '—'}`}
                 </span>
               </div>
               <div className="plab-kpi">
-                <span className="plab-kpi-label">Active Backend &amp; Envelope</span>
+                <span className="plab-kpi-label">
+                  {isBroadbandPulse ? 'C-Band Sweep Summary' : 'Active Backend & Envelope'}
+                </span>
                 <span className="plab-kpi-val hud-mono" style={{ fontSize: 13 }}>
-                  {fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : '2D CPU'} ·{' '}
-                  {params.tflnConfig.fdtdElementLabel ? 'Calibrated' : 'Analytic'}
+                  {isBroadbandPulse && fdtdNtff?.broadbandSpectrum
+                    ? `${fdtdNtff.broadbandSpectrum.wavelengthsNm.length}-λ · Peak ${fdtdNtff.broadbandSpectrum.peakWavelengthNm.toFixed(0)}nm`
+                    : `${fdtdEngine === 'webgpu-3d' ? '3D WebGPU' : '2D CPU'} · ${
+                        params.tflnConfig.fdtdElementLabel ? 'Calibrated' : 'Analytic'
+                      }`}
                 </span>
                 <span className="plab-kpi-sub">
-                  {params.tflnConfig.fdtdElementLabel ?? 'Click Push to couple into 4×4 OPA'}
+                  {isBroadbandPulse && fdtdNtff?.broadbandSpectrum
+                    ? `Mean IL ${fdtdNtff.broadbandSpectrum.meanInsertionLossDb.toFixed(2)} dB · ${
+                        fdtdNtff.broadbandSpectrum.bandwidth3dBNm
+                          ? `3-dB BW ${fdtdNtff.broadbandSpectrum.bandwidth3dBNm.toFixed(0)} nm`
+                          : 'Broadband >60 nm'
+                      }`
+                    : params.tflnConfig.fdtdElementLabel ?? 'Click Push to couple into 4×4 OPA'}
                 </span>
               </div>
             </div>
@@ -2790,8 +3540,8 @@ export function PhysicsLabWorkspace({
               </div>
               <canvas
                 ref={fdtdCanvasRef}
-                width={680}
-                height={275}
+                width={840}
+                height={240}
                 className="plab-canvas"
               />
             </div>
@@ -2799,7 +3549,9 @@ export function PhysicsLabWorkspace({
             <div className="plab-canvas-card">
               <div className="plab-canvas-head">
                 <div className="plab-card-label">
-                  Huygens Near-to-Far-Field (NTFF) Element Radiation Pattern
+                  {fdtdNtffView === 'spectrum'
+                    ? 'Broadband C-Band DFT Spectrum (1520 – 1580 nm · Single-Run Pulse)'
+                    : 'Huygens Near-to-Far-Field (NTFF) Element Radiation Pattern'}
                 </div>
                 <div className="plab-seg-inline">
                   <button
@@ -2807,7 +3559,7 @@ export function PhysicsLabWorkspace({
                     className={`plab-mini-btn${fdtdNtffView === '1d' ? ' is-active' : ''}`}
                     onClick={() => setFdtdNtffView('1d')}
                   >
-                    1D Cut (−60°..+60°)
+                    1D Cut
                   </button>
                   <button
                     type="button"
@@ -2815,16 +3567,101 @@ export function PhysicsLabWorkspace({
                     onClick={() => setFdtdNtffView('2d')}
                     data-testid="fdtd-ntff-2d-btn"
                   >
-                    2D Pattern (AZ×EL)
+                    2D Pattern
                   </button>
+                  <button
+                    type="button"
+                    className={`plab-mini-btn${fdtdNtffView === 'spectrum' ? ' is-active' : ''}`}
+                    data-testid="fdtd-spectrum-tab-btn"
+                    onClick={() => {
+                      if (!isBroadbandPulse) {
+                        setFdtdConfig((c) => ({
+                          ...c,
+                          sourceMode: 'broadband-pulse',
+                          broadbandMinNm: 1520,
+                          broadbandMaxNm: 1580,
+                          broadbandFreqCount: c.broadbandFreqCount ?? 13,
+                        }));
+                      }
+                      setFdtdNtffView('spectrum');
+                    }}
+                  >
+                    C-Band Spectrum
+                  </button>
+                  {fdtdNtffView === 'spectrum' && (
+                    <button
+                      type="button"
+                      className="plab-mini-btn"
+                      data-testid="fdtd-spectrum-units-btn"
+                      onClick={() => setSpectrumUnits((u) => (u === 'pct' ? 'db' : 'pct'))}
+                    >
+                      {spectrumUnits === 'pct' ? '% Lin' : 'dB Log'}
+                    </button>
+                  )}
                 </div>
               </div>
               <canvas
                 ref={ntffCanvasRef}
-                width={680}
-                height={165}
+                width={840}
+                height={155}
                 className="plab-canvas"
+                data-testid="fdtd-analysis-canvas"
               />
+              {isBroadbandPulse && fdtdNtff?.broadbandSpectrum && (
+                <>
+                  <div className="plab-spectrum-inspect hud-mono">
+                    <span>
+                      Inspect DFT Bin #{clampedFreqBin + 1}/{fdtdNtff.broadbandSpectrum.wavelengthsNm.length}:{' '}
+                      <strong>{inspectedWavelengthNm.toFixed(1)} nm</strong>
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={Math.max(0, fdtdNtff.broadbandSpectrum.wavelengthsNm.length - 1)}
+                      step={1}
+                      aria-label="Inspect C-band wavelength bin"
+                      data-testid="fdtd-spectrum-bin-slider"
+                      value={clampedFreqBin}
+                      onChange={(e) => setSelectedFreqBin(parseInt(e.target.value, 10))}
+                    />
+                  </div>
+                  <div className="plab-spectrum-bar hud-mono" data-testid="fdtd-spectrum-summary">
+                    <div>
+                      <span className="plab-mem-k">Peak T @ λ</span>
+                      <span className="plab-mem-v">
+                        {(fdtdNtff.broadbandSpectrum.peakTransmissionFrac * 100).toFixed(1)}% @{' '}
+                        {fdtdNtff.broadbandSpectrum.peakWavelengthNm.toFixed(0)}nm
+                      </span>
+                    </div>
+                    <div>
+                      <span className="plab-mem-k">Mean C-Band IL</span>
+                      <span className="plab-mem-v">
+                        {fdtdNtff.broadbandSpectrum.meanInsertionLossDb.toFixed(2)} dB
+                      </span>
+                    </div>
+                    <div>
+                      <span className="plab-mem-k">3-dB Passband</span>
+                      <span className="plab-mem-v">
+                        {fdtdNtff.broadbandSpectrum.bandwidth3dBNm
+                          ? `${fdtdNtff.broadbandSpectrum.bandwidth3dBNm.toFixed(0)} nm`
+                          : '>60 nm'}
+                      </span>
+                    </div>
+                    <div>
+                      <span className="plab-mem-k">
+                        {fdtdNtff.broadbandSpectrum.metalOptics
+                          ? 'ADE Metal Loss'
+                          : 'Mean Loss A(λ)'}
+                      </span>
+                      <span className="plab-mem-v">
+                        {fdtdNtff.broadbandSpectrum.metalOptics
+                          ? `${fdtdNtff.broadbandSpectrum.metalOptics.metalLossDbPerMm.toFixed(1)} dB/mm`
+                          : `${(fdtdNtff.broadbandSpectrum.meanAbsorptionFrac * 100).toFixed(1)}%`}
+                      </span>
+                    </div>
+                  </div>
+                </>
+              )}
             </div>
           </section>
 

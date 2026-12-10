@@ -30,6 +30,42 @@ struct SimParams {
   sourcePol: u32, // 0 = Ez (TE/TMz), 1 = Ey
   rampSteps: f32,
   sourceAmp: f32,
+  sourceMode: u32,      // 0 = single-wavelength CW, 1 = broadband C-band Gaussian pulse
+  pulseT0: f32,         // pulse peak delay (time steps)
+  pulseTau: f32,        // pulse Gaussian width sigma (time steps)
+  metalVoxelCount: u32, // sparse count of dispersive TiN/Au ADE voxels
+}
+
+// Multi-frequency table for single-run broadband C-band DFT sweeps (up to 32 frequencies)
+struct BroadbandFreqTable {
+  freqCount: u32,
+  pad0: u32,
+  pad1: u32,
+  pad2: u32,
+  omegaDt: array<vec4<f32>, 8>,
+}
+
+// Unconditionally stable semi-implicit Drude-Lorentz ADE parameters (TiN & Au)
+struct AdeMatCoeffs {
+  kD: f32,
+  betaD: f32,
+  aL: f32,
+  cL: f32,
+  betaL: f32,
+  pad0: f32,
+  pad1: f32,
+  pad2: f32,
+}
+
+struct AdeMaterialTable {
+  mats: array<AdeMatCoeffs, 2>, // [0] = TiN (matId 1), [1] = Au (matId 2)
+}
+
+struct MetalVoxelMeta {
+  voxelIdx: u32,
+  matId: u32,        // 1 = TiN, 2 = Au
+  fillFraction: f32, // subpixel metal fill fraction in (0, 1]
+  pad: u32,
 }
 
 // 1D CPML grading profiles packed into vec4 arrays (supports up to 512 cells per axis)
@@ -455,10 +491,21 @@ fn injectSource(@builtin(global_invocation_id) gid: vec3<u32>) {
   }
 
   let t = f32(simSrc.step);
-  let u = clamp(t / max(1.0, simSrc.rampSteps), 0.0, 1.0);
-  // Raised-cosine smooth turn-on ramp suppresses spurious DC / broadband ringing
-  let ramp = 0.5 * (1.0 - cos(3.14159265 * u));
-  let drive = simSrc.sourceAmp * ramp * sin(simSrc.omegaDt * t);
+  var drive: f32 = 0.0;
+  if (simSrc.sourceMode == 1u) {
+    // Broadband Gaussian-modulated C-band wavepacket: exp(-0.5*((t-t0)/tau)^2) * sin(omega0*(t-t0))
+    let dt = t - simSrc.pulseT0;
+    let u = dt / max(1.0, simSrc.pulseTau);
+    let u2 = u * u;
+    if (u2 < 36.0) {
+      drive = simSrc.sourceAmp * exp(-0.5 * u2) * sin(simSrc.omegaDt * dt);
+    }
+  } else {
+    let u = clamp(t / max(1.0, simSrc.rampSteps), 0.0, 1.0);
+    // Raised-cosine smooth turn-on ramp suppresses spurious DC / broadband ringing
+    let ramp = 0.5 * (1.0 - cos(3.14159265 * u));
+    drive = simSrc.sourceAmp * ramp * sin(simSrc.omegaDt * t);
+  }
   let prof = modeProfile2D[z * ny + y];
 
   let idx = idx3(simSrc.srcX, y, z, nx, ny);
@@ -470,8 +517,10 @@ fn injectSource(@builtin(global_invocation_id) gid: vec3<u32>) {
 }
 
 // ============================================================================
-// PASS 4: On-GPU Complex DFT Monitor Plane Accumulators
-// Each plane stores 8 floats per 2D cell:
+// PASS 4: Multi-Frequency On-GPU Complex DFT Monitor Plane Accumulators
+// Each frequency bin f in 0..freqCount-1 occupies a contiguous 2D plane slice:
+//   planeStride = ny * nz * 8u (for X-planes) or nx * nz * 8u (for top Y-plane)
+// Each 2D cell stores 8 floats:
 //   [EyRe, EyIm, EzRe, EzIm, HyRe, HyIm, HzRe, HzIm] for X-planes
 //   [ExRe, ExIm, EzRe, EzIm, HxRe, HxIm, HzRe, HzIm] for Y-plane (grating top)
 // ============================================================================
@@ -483,6 +532,7 @@ fn injectSource(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(5) var<storage, read_write> dftPlaneIn: array<f32>;
 @group(0) @binding(6) var<storage, read_write> dftPlaneRef: array<f32>;
 @group(0) @binding(7) var<storage, read_write> dftPlaneOut: array<f32>;
+@group(1) @binding(0) var<uniform> freqTableX: BroadbandFreqTable;
 
 @compute @workgroup_size(8, 8, 1)
 fn accumulateDftX(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -496,43 +546,65 @@ fn accumulateDftX(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let phase = simDft.omegaDt * f32(simDft.step);
-  let cosW = cos(phase);
-  let sinW = -sin(phase);
-  let base = (z * ny + y) * 8u;
+  let planeStride = ny * nz * 8u;
+  let cellOffset = (z * ny + y) * 8u;
+  let tStep = f32(simDft.step);
 
-  // Input port plane
   let iIn = idx3(simDft.inMonX, y, z, nx, ny);
-  dftPlaneIn[base + 0u] += e1_dft[iIn] * cosW;
-  dftPlaneIn[base + 1u] += e1_dft[iIn] * sinW;
-  dftPlaneIn[base + 2u] += e2_dft[iIn] * cosW;
-  dftPlaneIn[base + 3u] += e2_dft[iIn] * sinW;
-  dftPlaneIn[base + 4u] += h1_dft[iIn] * cosW;
-  dftPlaneIn[base + 5u] += h1_dft[iIn] * sinW;
-  dftPlaneIn[base + 6u] += h2_dft[iIn] * cosW;
-  dftPlaneIn[base + 7u] += h2_dft[iIn] * sinW;
-
-  // Reflection plane
   let iRef = idx3(simDft.refMonX, y, z, nx, ny);
-  dftPlaneRef[base + 0u] += e1_dft[iRef] * cosW;
-  dftPlaneRef[base + 1u] += e1_dft[iRef] * sinW;
-  dftPlaneRef[base + 2u] += e2_dft[iRef] * cosW;
-  dftPlaneRef[base + 3u] += e2_dft[iRef] * sinW;
-  dftPlaneRef[base + 4u] += h1_dft[iRef] * cosW;
-  dftPlaneRef[base + 5u] += h1_dft[iRef] * sinW;
-  dftPlaneRef[base + 6u] += h2_dft[iRef] * cosW;
-  dftPlaneRef[base + 7u] += h2_dft[iRef] * sinW;
-
-  // Output / Huygens NTFF aperture plane
   let iOut = idx3(simDft.outMonX, y, z, nx, ny);
-  dftPlaneOut[base + 0u] += e1_dft[iOut] * cosW;
-  dftPlaneOut[base + 1u] += e1_dft[iOut] * sinW;
-  dftPlaneOut[base + 2u] += e2_dft[iOut] * cosW;
-  dftPlaneOut[base + 3u] += e2_dft[iOut] * sinW;
-  dftPlaneOut[base + 4u] += h1_dft[iOut] * cosW;
-  dftPlaneOut[base + 5u] += h1_dft[iOut] * sinW;
-  dftPlaneOut[base + 6u] += h2_dft[iOut] * cosW;
-  dftPlaneOut[base + 7u] += h2_dft[iOut] * sinW;
+
+  let e1In = e1_dft[iIn];
+  let e2In = e2_dft[iIn];
+  let h1In = h1_dft[iIn];
+  let h2In = h2_dft[iIn];
+
+  let e1Ref = e1_dft[iRef];
+  let e2Ref = e2_dft[iRef];
+  let h1Ref = h1_dft[iRef];
+  let h2Ref = h2_dft[iRef];
+
+  let e1Out = e1_dft[iOut];
+  let e2Out = e2_dft[iOut];
+  let h1Out = h1_dft[iOut];
+  let h2Out = h2_dft[iOut];
+
+  let fCount = max(1u, min(32u, freqTableX.freqCount));
+  for (var f: u32 = 0u; f < fCount; f = f + 1u) {
+    var vW = freqTableX.omegaDt[f >> 2u];
+    let wDt = readVec4Elem(&vW, f & 3u);
+    let phase = wDt * tStep;
+    let cosW = cos(phase);
+    let sinW = -sin(phase);
+    let base = f * planeStride + cellOffset;
+
+    dftPlaneIn[base + 0u] += e1In * cosW;
+    dftPlaneIn[base + 1u] += e1In * sinW;
+    dftPlaneIn[base + 2u] += e2In * cosW;
+    dftPlaneIn[base + 3u] += e2In * sinW;
+    dftPlaneIn[base + 4u] += h1In * cosW;
+    dftPlaneIn[base + 5u] += h1In * sinW;
+    dftPlaneIn[base + 6u] += h2In * cosW;
+    dftPlaneIn[base + 7u] += h2In * sinW;
+
+    dftPlaneRef[base + 0u] += e1Ref * cosW;
+    dftPlaneRef[base + 1u] += e1Ref * sinW;
+    dftPlaneRef[base + 2u] += e2Ref * cosW;
+    dftPlaneRef[base + 3u] += e2Ref * sinW;
+    dftPlaneRef[base + 4u] += h1Ref * cosW;
+    dftPlaneRef[base + 5u] += h1Ref * sinW;
+    dftPlaneRef[base + 6u] += h2Ref * cosW;
+    dftPlaneRef[base + 7u] += h2Ref * sinW;
+
+    dftPlaneOut[base + 0u] += e1Out * cosW;
+    dftPlaneOut[base + 1u] += e1Out * sinW;
+    dftPlaneOut[base + 2u] += e2Out * cosW;
+    dftPlaneOut[base + 3u] += e2Out * sinW;
+    dftPlaneOut[base + 4u] += h1Out * cosW;
+    dftPlaneOut[base + 5u] += h1Out * sinW;
+    dftPlaneOut[base + 6u] += h2Out * cosW;
+    dftPlaneOut[base + 7u] += h2Out * sinW;
+  }
 }
 
 @group(0) @binding(0) var<uniform> simDftY: SimParams;
@@ -541,6 +613,7 @@ fn accumulateDftX(@builtin(global_invocation_id) gid: vec3<u32>) {
 @group(0) @binding(3) var<storage, read> Hx_dfty: array<f32>;
 @group(0) @binding(4) var<storage, read> Hz_dfty: array<f32>;
 @group(0) @binding(5) var<storage, read_write> dftPlaneTop: array<f32>;
+@group(1) @binding(0) var<uniform> freqTableY: BroadbandFreqTable;
 
 @compute @workgroup_size(8, 8, 1)
 fn accumulateDftTopY(@builtin(global_invocation_id) gid: vec3<u32>) {
@@ -554,20 +627,34 @@ fn accumulateDftTopY(@builtin(global_invocation_id) gid: vec3<u32>) {
     return;
   }
 
-  let phase = simDftY.omegaDt * f32(simDftY.step);
-  let cosW = cos(phase);
-  let sinW = -sin(phase);
-  let base = (z * nx + x) * 8u;
+  let planeStride = nx * nz * 8u;
+  let cellOffset = (z * nx + x) * 8u;
+  let tStep = f32(simDftY.step);
   let iTop = idx3(x, simDftY.topMonY, z, nx, ny);
 
-  dftPlaneTop[base + 0u] += Ex_dfty[iTop] * cosW;
-  dftPlaneTop[base + 1u] += Ex_dfty[iTop] * sinW;
-  dftPlaneTop[base + 2u] += Ez_dfty[iTop] * cosW;
-  dftPlaneTop[base + 3u] += Ez_dfty[iTop] * sinW;
-  dftPlaneTop[base + 4u] += Hx_dfty[iTop] * cosW;
-  dftPlaneTop[base + 5u] += Hx_dfty[iTop] * sinW;
-  dftPlaneTop[base + 6u] += Hz_dfty[iTop] * cosW;
-  dftPlaneTop[base + 7u] += Hz_dfty[iTop] * sinW;
+  let exTop = Ex_dfty[iTop];
+  let ezTop = Ez_dfty[iTop];
+  let hxTop = Hx_dfty[iTop];
+  let hzTop = Hz_dfty[iTop];
+
+  let fCount = max(1u, min(32u, freqTableY.freqCount));
+  for (var f: u32 = 0u; f < fCount; f = f + 1u) {
+    var vW = freqTableY.omegaDt[f >> 2u];
+    let wDt = readVec4Elem(&vW, f & 3u);
+    let phase = wDt * tStep;
+    let cosW = cos(phase);
+    let sinW = -sin(phase);
+    let base = f * planeStride + cellOffset;
+
+    dftPlaneTop[base + 0u] += exTop * cosW;
+    dftPlaneTop[base + 1u] += exTop * sinW;
+    dftPlaneTop[base + 2u] += ezTop * cosW;
+    dftPlaneTop[base + 3u] += ezTop * sinW;
+    dftPlaneTop[base + 4u] += hxTop * cosW;
+    dftPlaneTop[base + 5u] += hxTop * sinW;
+    dftPlaneTop[base + 6u] += hzTop * cosW;
+    dftPlaneTop[base + 7u] += hzTop * sinW;
+  }
 }
 
 // ============================================================================
@@ -655,4 +742,81 @@ fn computeEnergyGuard(@builtin(global_invocation_id) gid: vec3<u32>) {
     i = i + 256u;
   }
   energyBuckets[tid] = acc;
+}
+
+// ============================================================================
+// PASS 7A: Sparse ADE Drude-Lorentz Pre-Pass (Saves E^n for TiN & Au Voxels)
+// Storage buffers: Ex, Ey, Ez, metalMeta, adeEold (5 total <= 8 limit)
+// ============================================================================
+@group(0) @binding(0) var<uniform> simAdePre: SimParams;
+@group(0) @binding(1) var<storage, read> Ex_adep: array<f32>;
+@group(0) @binding(2) var<storage, read> Ey_adep: array<f32>;
+@group(0) @binding(3) var<storage, read> Ez_adep: array<f32>;
+@group(0) @binding(4) var<storage, read> metalMetaPre: array<MetalVoxelMeta>;
+@group(0) @binding(5) var<storage, read_write> adeEoldPre: array<vec4<f32>>;
+
+@compute @workgroup_size(128, 1, 1)
+fn adeSaveOldE(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = gid.x;
+  if (m >= simAdePre.metalVoxelCount) {
+    return;
+  }
+  let idx = metalMetaPre[m].voxelIdx;
+  adeEoldPre[m] = vec4<f32>(Ex_adep[idx], Ey_adep[idx], Ez_adep[idx], 0.0);
+}
+
+// ============================================================================
+// PASS 7B: Sparse ADE Drude-Lorentz Post-Pass (Finalize E^{n+1} & Advance JD/JL/PL)
+// Storage buffers: Ex, Ey, Ez, Cb, metalMeta, adeEold, adeState (7 total <= 8 limit)
+// ============================================================================
+@group(0) @binding(0) var<uniform> simAdePost: SimParams;
+@group(0) @binding(1) var<uniform> adeTable: AdeMaterialTable;
+@group(0) @binding(2) var<storage, read_write> Ex_ade: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Ey_ade: array<f32>;
+@group(0) @binding(4) var<storage, read_write> Ez_ade: array<f32>;
+@group(0) @binding(5) var<storage, read> Cb_ade: array<f32>;
+@group(0) @binding(6) var<storage, read> metalMetaPost: array<MetalVoxelMeta>;
+@group(0) @binding(7) var<storage, read> adeEoldPost: array<vec4<f32>>;
+@group(1) @binding(0) var<storage, read_write> adeState: array<vec4<f32>>;
+
+@compute @workgroup_size(128, 1, 1)
+fn adeFinalizeAndAdvance(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let m = gid.x;
+  if (m >= simAdePost.metalVoxelCount) {
+    return;
+  }
+
+  let meta = metalMetaPost[m];
+  let idx = meta.voxelIdx;
+  let matIdx = select(1u, 0u, meta.matId == 1u);
+  let coeff = adeTable.mats[matIdx];
+  let f = meta.fillFraction;
+  let cb = Cb_ade[idx];
+  let eOld = adeEoldPost[m];
+
+  let sBase = m * 3u;
+
+  // Component X: [JD, JL, PL, _]
+  let stX = adeState[sBase + 0u];
+  let exNew = Ex_ade[idx] + cb * (-coeff.kD * stX.x - coeff.aL * stX.y + coeff.cL * stX.z);
+  Ex_ade[idx] = exNew;
+  let jdX = coeff.kD * stX.x + (f * coeff.betaD) * (exNew + eOld.x);
+  let jlX = coeff.aL * stX.y - coeff.cL * stX.z + (f * coeff.betaL) * (exNew + eOld.x);
+  adeState[sBase + 0u] = vec4<f32>(jdX, jlX, stX.z + jlX, 0.0);
+
+  // Component Y
+  let stY = adeState[sBase + 1u];
+  let eyNew = Ey_ade[idx] + cb * (-coeff.kD * stY.x - coeff.aL * stY.y + coeff.cL * stY.z);
+  Ey_ade[idx] = eyNew;
+  let jdY = coeff.kD * stY.x + (f * coeff.betaD) * (eyNew + eOld.y);
+  let jlY = coeff.aL * stY.y - coeff.cL * stY.z + (f * coeff.betaL) * (eyNew + eOld.y);
+  adeState[sBase + 1u] = vec4<f32>(jdY, jlY, stY.z + jlY, 0.0);
+
+  // Component Z
+  let stZ = adeState[sBase + 2u];
+  let ezNew = Ez_ade[idx] + cb * (-coeff.kD * stZ.x - coeff.aL * stZ.y + coeff.cL * stZ.z);
+  Ez_ade[idx] = ezNew;
+  let jdZ = coeff.kD * stZ.x + (f * coeff.betaD) * (ezNew + eOld.z);
+  let jlZ = coeff.aL * stZ.y - coeff.cL * stZ.z + (f * coeff.betaL) * (ezNew + eOld.z);
+  adeState[sBase + 2u] = vec4<f32>(jdZ, jlZ, stZ.z + jlZ, 0.0);
 }

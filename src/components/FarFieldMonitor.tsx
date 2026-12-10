@@ -38,6 +38,7 @@ import {
   type FarFieldScale,
 } from '../utils/farFieldRenderer';
 import { encodeFramesToGif } from '../utils/gifEncoder';
+import { taskManager } from '../utils/taskManager';
 
 export type FarFieldMonitorMode = 'floating' | 'standalone';
 
@@ -46,6 +47,7 @@ export interface FarFieldMonitorProps {
   params: OpticalParams;
   telemetry: OpticalTelemetry;
   isPlaying: boolean;
+  renderPaused?: boolean;
   onTogglePlay: () => void;
   onUpdateParams: (patch: Partial<OpticalParams>) => void;
   onResetParams: () => void;
@@ -423,6 +425,7 @@ export function FarFieldMonitor({
   params,
   telemetry,
   isPlaying,
+  renderPaused = false,
   onTogglePlay,
   onUpdateParams,
   onResetParams,
@@ -613,8 +616,41 @@ export function FarFieldMonitor({
     [previewOverride, telemetry],
   );
 
+  // Track Far-Field Sweep Preview in centralized Task Manager
+  useEffect(() => {
+    if (!isPreviewingSweep) {
+      const existing = taskManager.getTask('farfield-sweep');
+      if (existing && (existing.status === 'running' || existing.status === 'paused')) {
+        taskManager.removeTask('farfield-sweep');
+      }
+      return;
+    }
+    taskManager.upsertTask({
+      id: 'farfield-sweep',
+      name: 'Far-Field Sweep Preview',
+      category: 'sweep',
+      status: renderPaused ? 'paused' : 'running',
+      detail: `${activeSweepSpec.label} · ${sweepFrames} frames @ ${gifFps} fps`,
+      engine: '2D Canvas',
+      canPause: true,
+      canCancel: true,
+      progress: null,
+      handlers: {
+        onPause: () => setIsPreviewingSweep(false),
+        onCancel: () => setIsPreviewingSweep(false),
+      },
+    });
+    return () => {
+      const cur = taskManager.getTask('farfield-sweep');
+      if (cur && cur.status !== 'cancelled') {
+        taskManager.removeTask('farfield-sweep');
+      }
+    };
+  }, [isPreviewingSweep, renderPaused, activeSweepSpec.label, sweepFrames, gifFps]);
+
   // Render live Far-Field frame whenever inputs, options, dimensions, or hover probe change
   useEffect(() => {
+    if (renderPaused) return;
     const canvas = canvasRef.current;
     if (!canvas) return;
     if (canvas.width !== canvasDims.w) canvas.width = canvasDims.w;
@@ -642,6 +678,7 @@ export function FarFieldMonitor({
       effectiveOpts,
     );
   }, [
+    renderPaused,
     canvasDims,
     displayParams,
     displayTelemetry,

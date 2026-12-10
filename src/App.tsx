@@ -6,8 +6,10 @@ import { ManualModal } from './components/ManualModal';
 import { MathInspectorModal } from './components/MathInspectorModal';
 import { NodeQuickInspector3D } from './components/NodeQuickInspector3D';
 import { PhysicsLabWorkspace } from './components/PhysicsLabWorkspace';
+import { TaskManagerPanel } from './components/TaskManagerPanel';
 import { TflnChipModal } from './components/TflnChipModal';
 import { WorkspaceSwitcher, type WorkspaceMode } from './components/WorkspaceSwitcher';
+import { taskManager } from './utils/taskManager';
 import {
   compileCircuitToScene,
   DEFAULT_CIRCUIT_ID,
@@ -94,6 +96,16 @@ export function App() {
   );
   const [coSimProgress, setCoSimProgress] = useState<CoSimProgress | null>(null);
   const [lastCoSimReport, setLastCoSimReport] = useState<CoSimRunReport | null>(null);
+  const [taskManagerOpen, setTaskManagerOpen] = useState(false);
+  const [render3dUserPaused, setRender3dUserPaused] = useState(false);
+  const [renderFarFieldPaused, setRenderFarFieldPaused] = useState(false);
+
+  const coSimCtrlRef = useRef<{
+    paused: boolean;
+    cancelled: boolean;
+    resumeWaiter: ((keepGoing: boolean) => void) | null;
+    abortActiveWorker: (() => void) | null;
+  } | null>(null);
 
   useEffect(() => {
     return subscribeCompactModelRegistry(() => {
@@ -197,8 +209,120 @@ export function App() {
   }, [compiled]);
 
   useEffect(() => {
-    controllerRef.current?.setPaused(workspaceMode !== '3d');
-  }, [workspaceMode]);
+    controllerRef.current?.setPaused(workspaceMode !== '3d' || render3dUserPaused);
+  }, [workspaceMode, render3dUserPaused]);
+
+  // Register & synchronize 3D Optical Bench Renderer in Task Manager (Pause-Only; NEVER cancellable)
+  useEffect(() => {
+    const isBenchVisible = workspaceMode === '3d';
+    const status = render3dUserPaused ? 'paused' : isBenchVisible ? 'running' : 'standby';
+    const detail = render3dUserPaused
+      ? 'Paused by user · WebGL loop suspended'
+      : !isBenchVisible
+        ? `Background suspended · ${
+            workspaceMode === 'physics-lab'
+              ? 'Physics Lab'
+              : workspaceMode === 'farfield'
+                ? 'Far-Field'
+                : '2D Schematic'
+          } active`
+        : gpuStats
+          ? `${Math.round(gpuStats.fps)} fps · ${gpuStats.cpuFrameMs.toFixed(1)} ms · ${qualityMode} quality`
+          : `Active · ${qualityMode} quality · max ${maxFps} fps`;
+
+    taskManager.upsertTask({
+      id: 'render-3d',
+      name: '3D Optical Bench Renderer',
+      category: 'rendering',
+      status,
+      detail,
+      engine: gpuStats?.rendererBackend ? gpuStats.rendererBackend.slice(0, 26) : 'WebGL Three.js',
+      canPause: true,
+      canCancel: false,
+      progress: null,
+      handlers: {
+        onPause: () => setRender3dUserPaused(true),
+        onResume: () => setRender3dUserPaused(false),
+      },
+    });
+  }, [workspaceMode, render3dUserPaused, gpuStats, qualityMode, maxFps]);
+
+  // Register & synchronize Far-Field Live Monitor renderer when open (Pause-Only; NEVER cancellable)
+  useEffect(() => {
+    const ffActive = workspaceMode === 'farfield' || floatingFarFieldOpen;
+    if (!ffActive) {
+      taskManager.removeTask('render-farfield');
+      return;
+    }
+    taskManager.upsertTask({
+      id: 'render-farfield',
+      name: 'Far-Field Monitor Renderer',
+      category: 'rendering',
+      status: renderFarFieldPaused ? 'paused' : 'running',
+      detail: renderFarFieldPaused
+        ? 'Paused by user · Heatmap updates held'
+        : `${workspaceMode === 'farfield' ? 'Standalone' : 'Floating'} 2D angular projection · ${state.params.opaArchitecture === 'tfln-4x4' ? 'TFLN 4×4' : `${state.params.emitterCountZ} ch`}`,
+      engine: '2D Canvas',
+      canPause: true,
+      canCancel: false,
+      progress: null,
+      handlers: {
+        onPause: () => setRenderFarFieldPaused(true),
+        onResume: () => setRenderFarFieldPaused(false),
+      },
+    });
+  }, [
+    workspaceMode,
+    floatingFarFieldOpen,
+    renderFarFieldPaused,
+    state.params.opaArchitecture,
+    state.params.emitterCountZ,
+  ]);
+
+  // Register PIC-OPA Auto-Scan task when active (Pause/Resume + Cancel -> resets to Manual)
+  useEffect(() => {
+    const { outputMode, scanMode } = state.params;
+    const scanActive = outputMode === 'opa' && scanMode !== 'manual';
+    if (!scanActive) {
+      const existing = taskManager.getTask('opa-autoscan');
+      if (existing && (existing.status === 'running' || existing.status === 'paused')) {
+        taskManager.removeTask('opa-autoscan');
+      }
+      return;
+    }
+    const labelMap: Record<string, string> = {
+      'sweep-1d': '1D Azimuth Sweep',
+      'raster-2d': '2D Raster Scan',
+      lissajous: 'Lissajous Trajectory',
+    };
+    const isScanningNow = state.isPlaying && workspaceMode !== 'designer';
+    taskManager.upsertTask({
+      id: 'opa-autoscan',
+      name: 'PIC-OPA Auto-Scan',
+      category: 'sweep',
+      status: isScanningNow ? 'running' : 'paused',
+      detail: `${labelMap[scanMode] ?? scanMode} · Speed ${state.flowSpeed.toFixed(1)}×`,
+      engine: 'Steering Loop',
+      canPause: true,
+      canCancel: true,
+      progress: null,
+      handlers: {
+        onPause: () => setState((prev) => ({ ...prev, isPlaying: false })),
+        onResume: () => setState((prev) => ({ ...prev, isPlaying: true })),
+        onCancel: () =>
+          setState((prev) => ({
+            ...prev,
+            params: { ...prev.params, scanMode: 'manual' },
+          })),
+      },
+    });
+  }, [
+    state.params.outputMode,
+    state.params.scanMode,
+    state.isPlaying,
+    state.flowSpeed,
+    workspaceMode,
+  ]);
 
   useEffect(() => {
     controllerRef.current?.setPlaying(state.isPlaying);
@@ -463,12 +587,130 @@ export function App() {
 
   const handleRunFullCoSim = useCallback(
     async (forceRecompute = false) => {
+      const ctrl = {
+        paused: false,
+        cancelled: false,
+        resumeWaiter: null as ((keepGoing: boolean) => void) | null,
+        abortActiveWorker: null as (() => void) | null,
+      };
+      coSimCtrlRef.current = ctrl;
+
+      const handlePauseCoSim = () => {
+        ctrl.paused = true;
+        setCoSimProgress((prev) => (prev ? { ...prev, paused: true } : prev));
+      };
+      const handleResumeCoSim = () => {
+        ctrl.paused = false;
+        setCoSimProgress((prev) => (prev ? { ...prev, paused: false } : prev));
+        if (ctrl.resumeWaiter) {
+          const w = ctrl.resumeWaiter;
+          ctrl.resumeWaiter = null;
+          w(true);
+        }
+      };
+      const handleCancelCoSim = () => {
+        ctrl.cancelled = true;
+        ctrl.paused = false;
+        if (ctrl.resumeWaiter) {
+          const w = ctrl.resumeWaiter;
+          ctrl.resumeWaiter = null;
+          w(false);
+        }
+        ctrl.abortActiveWorker?.();
+      };
+
+      taskManager.upsertTask({
+        id: 'cosim-full',
+        name: 'Two-Tier Co-Simulation (Sim All)',
+        category: 'simulation',
+        status: 'running',
+        detail: 'Preparing Tier-1 Maxwell FDE / BPM / FDTD jobs…',
+        engine: 'Web Worker',
+        canPause: true,
+        canCancel: true,
+        unitsDone: 0,
+        unitsTotal: 1,
+        unitLabel: 'stages',
+        initialEstimateMs: 1800,
+        resetClock: true,
+        handlers: {
+          onPause: handlePauseCoSim,
+          onResume: handleResumeCoSim,
+          onCancel: handleCancelCoSim,
+        },
+      });
+
       try {
         const report = await runFullCoSimulation(activeCircuit, latestParamsRef.current, {
           forceRecompute,
-          onProgress: (prog) => setCoSimProgress(prog),
+          control: {
+            isPaused: () => ctrl.paused,
+            isCancelled: () => ctrl.cancelled,
+            waitWhilePaused: () =>
+              new Promise<boolean>((resolve) => {
+                if (ctrl.cancelled) {
+                  resolve(false);
+                  return;
+                }
+                if (!ctrl.paused) {
+                  resolve(true);
+                  return;
+                }
+                ctrl.resumeWaiter = resolve;
+              }),
+            onRegisterAbort: (abortFn) => {
+              ctrl.abortActiveWorker = abortFn;
+            },
+          },
+          onProgress: (prog) => {
+            setCoSimProgress(prog);
+            if (prog.running) {
+              taskManager.upsertTask({
+                id: 'cosim-full',
+                name: 'Two-Tier Co-Simulation (Sim All)',
+                category: 'simulation',
+                status: prog.paused ? 'paused' : 'running',
+                detail: `${prog.currentLabel} (${prog.completed}/${Math.max(1, prog.total)})`,
+                engine: 'Web Worker',
+                canPause: true,
+                canCancel: true,
+                unitsDone: prog.completed,
+                unitsTotal: Math.max(1, prog.total),
+                unitLabel: 'stages',
+                explicitEtaMs: prog.estimatedRemainingMs ?? undefined,
+                handlers: {
+                  onPause: handlePauseCoSim,
+                  onResume: handleResumeCoSim,
+                  onCancel: handleCancelCoSim,
+                },
+              });
+            }
+          },
         });
         setLastCoSimReport(report);
+        if (report.cancelled) {
+          taskManager.upsertTask({
+            id: 'cosim-full',
+            name: 'Two-Tier Co-Simulation (Sim All)',
+            category: 'simulation',
+            status: 'cancelled',
+            detail: `Cancelled after ${report.solvedCount} solved stage${report.solvedCount === 1 ? '' : 's'}`,
+            engine: 'Web Worker',
+            unitsDone: report.solvedCount,
+            unitsTotal: Math.max(1, report.solvedCount + 1),
+          });
+        } else {
+          taskManager.upsertTask({
+            id: 'cosim-full',
+            name: 'Two-Tier Co-Simulation (Sim All)',
+            category: 'simulation',
+            status: 'completed',
+            detail: `${report.solvedCount} solved · ${report.cacheHitCount} cached · ${Math.round(report.totalElapsedMs)} ms`,
+            engine: 'Web Worker',
+            unitsDone: Math.max(1, report.stages.length),
+            unitsTotal: Math.max(1, report.stages.length),
+          });
+        }
         if (report.tflnConfigPatch) {
           setState((prev) => ({
             ...prev,
@@ -484,6 +726,16 @@ export function App() {
       } catch (err) {
         console.error('Co-Simulation failed:', err);
         setCoSimProgress(null);
+        taskManager.upsertTask({
+          id: 'cosim-full',
+          name: 'Two-Tier Co-Simulation (Sim All)',
+          category: 'simulation',
+          status: 'error',
+          detail: err instanceof Error ? err.message : 'Worker error',
+          engine: 'Web Worker',
+        });
+      } finally {
+        coSimCtrlRef.current = null;
       }
     },
     [activeCircuit],
@@ -566,6 +818,8 @@ export function App() {
           onSelectGpu={handleSelectGpu}
           onQualityModeChange={setQualityMode}
           onMaxFpsChange={setMaxFps}
+          taskManagerOpen={taskManagerOpen}
+          onToggleTaskManager={() => setTaskManagerOpen((open) => !open)}
         />
       )}
       <div
@@ -574,6 +828,22 @@ export function App() {
         aria-label="Interactive 3D 1550 nm Optical Characterization Benchtop & PIC-OPA"
         style={{ visibility: workspaceMode === '3d' ? 'visible' : 'hidden' }}
       />
+      {workspaceMode === '3d' && render3dUserPaused && (
+        <div
+          className="sv-render-paused-banner"
+          role="status"
+          data-testid="render-3d-paused-banner"
+        >
+          <span>3D Bench Rendering Paused</span>
+          <button
+            type="button"
+            className="sv-render-resume-btn"
+            onClick={() => setRender3dUserPaused(false)}
+          >
+            Resume
+          </button>
+        </div>
+      )}
       {workspaceMode === '3d' ? (
         <>
           <HudOverlay
@@ -604,6 +874,7 @@ export function App() {
               params={state.params}
               telemetry={telemetry}
               isPlaying={state.isPlaying}
+              renderPaused={renderFarFieldPaused}
               onTogglePlay={handleTogglePlay}
               onUpdateParams={handleUpdateParams}
               onResetParams={handleResetParams}
@@ -624,6 +895,7 @@ export function App() {
           params={state.params}
           telemetry={telemetry}
           isPlaying={state.isPlaying}
+          renderPaused={renderFarFieldPaused}
           onTogglePlay={handleTogglePlay}
           onUpdateParams={handleUpdateParams}
           onResetParams={handleResetParams}
@@ -734,6 +1006,10 @@ export function App() {
         telemetry={telemetry}
         onUpdateParams={handleUpdateParams}
         onClose={() => setTflnConsoleOpen(false)}
+      />
+      <TaskManagerPanel
+        isOpen={taskManagerOpen}
+        onClose={() => setTaskManagerOpen(false)}
       />
     </main>
   );
