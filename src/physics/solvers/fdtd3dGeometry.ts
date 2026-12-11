@@ -375,6 +375,8 @@ function sampleMetalId3D(
   yUm: number,
   zUm: number,
   xLenUm: number,
+  yHalfInteriorUm: number,
+  zHalfInteriorUm: number,
 ): DispersiveMaterialId {
   if (metalMode === 'none') return MAT_ID_DIELECTRIC;
 
@@ -405,7 +407,8 @@ function sampleMetalId3D(
 
   // 1. Overhead refractory TiN thermo-optic micro-heater strip (150 nm thick)
   if (metalMode === 'tin-heater' || metalMode === 'tin-and-au') {
-    const tinY0 = wgTopY + gap;
+    const maxSafeTinY0 = Math.max(wgTopY + 0.12, yHalfInteriorUm - 0.22);
+    const tinY0 = Math.min(wgTopY + gap, maxSafeTinY0);
     const tinY1 = tinY0 + 0.16;
     const tinHalfZ = Math.max(0.7, wgHalfZ + 0.22);
     if (yUm >= tinY0 && yUm <= tinY1 && Math.abs(zUm) <= tinHalfZ) {
@@ -415,7 +418,8 @@ function sampleMetalId3D(
 
   // 2. Flanking coplanar Gold (Au) GSG traveling-wave electrodes (500 nm thick)
   if (metalMode === 'au-electrodes' || metalMode === 'tin-and-au') {
-    const auInnerZ = wgHalfZ + gap;
+    const maxSafeAuInnerZ = Math.max(wgHalfZ + 0.14, zHalfInteriorUm - 0.24);
+    const auInnerZ = Math.min(wgHalfZ + gap, maxSafeAuInnerZ);
     const auOuterZ = auInnerZ + 0.7;
     if (
       Math.abs(zUm) >= auInnerZ &&
@@ -502,6 +506,8 @@ export function buildFdtd3dGeometry(
   const xLenUm = nx * dxUm;
   const yCenterIdx = (ny - 1) * 0.5;
   const zCenterIdx = (nz - 1) * 0.5;
+  const yHalfInteriorUm = Math.max(0.25, (ny - 2 * pml) * 0.5 * dyUm);
+  const zHalfInteriorUm = Math.max(0.25, (nz - 2 * pml) * 0.5 * dzUm);
 
   // Optional ROI offset shifts the physical sampling window (clamped safely inside non-PML interior)
   const maxSafeShiftX = Math.max(0, (nx - 2 * pml) * dxUm * 0.25);
@@ -529,7 +535,16 @@ export function buildFdtd3dGeometry(
         const idx = rowOff + x;
         coarseN[idx] = sampleStructureIndex3D(config, xUm, yUm, zUm, xLenUm, mats);
         if (metalMode !== 'none') {
-          coarseMetal[idx] = sampleMetalId3D(config, metalMode, xUm, yUm, zUm, xLenUm);
+          coarseMetal[idx] = sampleMetalId3D(
+            config,
+            metalMode,
+            xUm,
+            yUm,
+            zUm,
+            xLenUm,
+            yHalfInteriorUm,
+            zHalfInteriorUm,
+          );
         }
       }
     }
@@ -593,7 +608,16 @@ export function buildFdtd3dGeometry(
                 epsSum += ns * ns;
                 const ms =
                   metalMode !== 'none'
-                    ? sampleMetalId3D(config, metalMode, xs, ys, zs, xLenUm)
+                    ? sampleMetalId3D(
+                        config,
+                        metalMode,
+                        xs,
+                        ys,
+                        zs,
+                        xLenUm,
+                        yHalfInteriorUm,
+                        zHalfInteriorUm,
+                      )
                     : MAT_ID_DIELECTRIC;
                 if (ms === MAT_ID_TIN) tinHits += 1;
                 else if (ms === MAT_ID_AU) auHits += 1;
