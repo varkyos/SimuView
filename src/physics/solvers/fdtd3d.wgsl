@@ -34,6 +34,10 @@ struct SimParams {
   pulseT0: f32,         // pulse peak delay (time steps)
   pulseTau: f32,        // pulse Gaussian width sigma (time steps)
   metalVoxelCount: u32, // sparse count of dispersive TiN/Au ADE voxels
+  bcBitfield: u32,      // 6-face BC codes (3 bits/face: xMin..zMax; 0=PML,1=PEC,2=PMC,3=Periodic,4=Sym,5=AntiSym)
+  padBc0: u32,
+  padBc1: u32,
+  padBc2: u32,
 }
 
 // Multi-frequency table for single-run broadband C-band DFT sweeps (up to 32 frequencies)
@@ -819,4 +823,159 @@ fn adeFinalizeAndAdvance(@builtin(global_invocation_id) gid: vec3<u32>) {
   let jdZ = coeff.kD * stZ.x + (f * coeff.betaD) * (ezNew + eOld.z);
   let jlZ = coeff.aL * stZ.y - coeff.cL * stZ.z + (f * coeff.betaL) * (ezNew + eOld.z);
   adeState[sBase + 2u] = vec4<f32>(jdZ, jlZ, stZ.z + jlZ, 0.0);
+}
+
+// ============================================================================
+// PASS 8: Per-Face Non-PML Boundary Conditions (PEC / PMC / Periodic / Sym / Anti-Sym)
+// Storage buffers: Ex, Ey, Ez (3 total <= 8 limit) + SimParams uniform
+// ============================================================================
+@group(0) @binding(0) var<uniform> simBc: SimParams;
+@group(0) @binding(1) var<storage, read_write> Ex_bc: array<f32>;
+@group(0) @binding(2) var<storage, read_write> Ey_bc: array<f32>;
+@group(0) @binding(3) var<storage, read_write> Ez_bc: array<f32>;
+
+@compute @workgroup_size(8, 8, 4)
+fn applyFaceBoundaries(@builtin(global_invocation_id) gid: vec3<u32>) {
+  let x = gid.x;
+  let y = gid.y;
+  let z = gid.z;
+  let nx = simBc.nx;
+  let ny = simBc.ny;
+  let nz = simBc.nz;
+  if (x >= nx || y >= ny || z >= nz) {
+    return;
+  }
+
+  let bc = simBc.bcBitfield;
+  if (bc == 0u) {
+    return;
+  }
+
+  let i = idx3(x, y, z, nx, ny);
+
+  // X-min face (x == 0)
+  if (x == 0u) {
+    let code = (bc >> 0u) & 7u;
+    if (code == 1u) {
+      Ey_bc[i] = 0.0;
+      Ez_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(1u, y, z, nx, ny);
+      Ey_bc[i] = Ey_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(nx - 2u, y, z, nx, ny);
+      Ey_bc[i] = Ey_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(1u, y, z, nx, ny);
+      Ey_bc[i] = -Ey_bc[src];
+      Ez_bc[i] = -Ez_bc[src];
+    }
+  }
+
+  // X-max face (x == nx - 1)
+  if (x == nx - 1u) {
+    let code = (bc >> 3u) & 7u;
+    if (code == 1u) {
+      Ey_bc[i] = 0.0;
+      Ez_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(nx - 2u, y, z, nx, ny);
+      Ey_bc[i] = Ey_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(1u, y, z, nx, ny);
+      Ey_bc[i] = Ey_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(nx - 2u, y, z, nx, ny);
+      Ey_bc[i] = -Ey_bc[src];
+      Ez_bc[i] = -Ez_bc[src];
+    }
+  }
+
+  // Y-min face (y == 0)
+  if (y == 0u) {
+    let code = (bc >> 6u) & 7u;
+    if (code == 1u) {
+      Ex_bc[i] = 0.0;
+      Ez_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(x, 1u, z, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(x, ny - 2u, z, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(x, 1u, z, nx, ny);
+      Ex_bc[i] = -Ex_bc[src];
+      Ez_bc[i] = -Ez_bc[src];
+    }
+  }
+
+  // Y-max face (y == ny - 1)
+  if (y == ny - 1u) {
+    let code = (bc >> 9u) & 7u;
+    if (code == 1u) {
+      Ex_bc[i] = 0.0;
+      Ez_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(x, ny - 2u, z, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(x, 1u, z, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ez_bc[i] = Ez_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(x, ny - 2u, z, nx, ny);
+      Ex_bc[i] = -Ex_bc[src];
+      Ez_bc[i] = -Ez_bc[src];
+    }
+  }
+
+  // Z-min face (z == 0)
+  if (z == 0u) {
+    let code = (bc >> 12u) & 7u;
+    if (code == 1u) {
+      Ex_bc[i] = 0.0;
+      Ey_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(x, y, 1u, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ey_bc[i] = Ey_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(x, y, nz - 2u, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ey_bc[i] = Ey_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(x, y, 1u, nx, ny);
+      Ex_bc[i] = -Ex_bc[src];
+      Ey_bc[i] = -Ey_bc[src];
+    }
+  }
+
+  // Z-max face (z == nz - 1)
+  if (z == nz - 1u) {
+    let code = (bc >> 15u) & 7u;
+    if (code == 1u) {
+      Ex_bc[i] = 0.0;
+      Ey_bc[i] = 0.0;
+    } else if (code == 2u || code == 4u) {
+      let src = idx3(x, y, nz - 2u, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ey_bc[i] = Ey_bc[src];
+    } else if (code == 3u) {
+      let src = idx3(x, y, 1u, nx, ny);
+      Ex_bc[i] = Ex_bc[src];
+      Ey_bc[i] = Ey_bc[src];
+    } else if (code == 5u) {
+      let src = idx3(x, y, nz - 2u, nx, ny);
+      Ex_bc[i] = -Ex_bc[src];
+      Ey_bc[i] = -Ey_bc[src];
+    }
+  }
 }

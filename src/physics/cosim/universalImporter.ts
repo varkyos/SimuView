@@ -19,6 +19,7 @@
  * Also exports SimuView models to Touchstone `.sNp` & canonical JSON, and provides
  * turnkey Python (`tidy3d`) and Lumerical (`.lsf`) export bridge scripts.
  */
+import type { SimuViewCircuit } from '../../circuit/circuitSchema';
 import { cFromPolar, type Complex } from '../solver/complex';
 import {
   CANONICAL_JSON_SCHEMA,
@@ -37,12 +38,112 @@ import {
 
 const C_MPS = 299_792_458;
 
+export interface AutoMatchTarget {
+  targetType: 'node' | 'transition';
+  targetId: string;
+  connectionEnd?: 'start' | 'end';
+}
+
 export interface UniversalParseResult {
   ok: boolean;
   model?: CanonicalCompactModel;
   detectedFormat: string;
   summary: string;
   error?: string;
+  autoMatchTarget?: AutoMatchTarget;
+}
+
+export interface BatchImportItem {
+  fileName: string;
+  parseResult: UniversalParseResult;
+  autoMatchTarget?: AutoMatchTarget;
+  matchedLabel: string | null;
+}
+
+/**
+ * Detect SimuView auto-match target metadata from either:
+ *   1. Embedded JSON `simuviewTarget` / `metadata.simuviewTarget`
+ *   2. Comment header `# simuview_target_id=node:<id>` or `transition:<connId>:<start|end>`
+ *   3. Standardized filename `simuview__node__<id>__...` or `simuview__transition__<connId>__<start|end>__...`
+ */
+function detectAutoMatchTarget(
+  fileName: string,
+  content: string,
+): AutoMatchTarget | undefined {
+  const trimmed = content.trim();
+
+  // 1. JSON embedded simuviewTarget
+  if (trimmed.startsWith('{')) {
+    try {
+      const obj = JSON.parse(trimmed) as Record<string, unknown>;
+      const rawTarget = (obj.simuviewTarget ??
+        (obj.metadata && typeof obj.metadata === 'object'
+          ? (obj.metadata as Record<string, unknown>).simuviewTarget
+          : undefined)) as Record<string, unknown> | undefined;
+      if (
+        rawTarget &&
+        (rawTarget.targetType === 'node' || rawTarget.targetType === 'transition') &&
+        typeof rawTarget.targetId === 'string' &&
+        rawTarget.targetId.length > 0
+      ) {
+        const end =
+          rawTarget.connectionEnd === 'start' || rawTarget.connectionEnd === 'end'
+            ? rawTarget.connectionEnd
+            : undefined;
+        return {
+          targetType: rawTarget.targetType,
+          targetId: rawTarget.targetId,
+          ...(end ? { connectionEnd: end } : {}),
+        };
+      }
+    } catch {
+      // Ignore JSON parse errors here
+    }
+  }
+
+  // 2. Comment header `# simuview_target_id=...`
+  const headerMatch = trimmed.match(/simuview_target_id\s*=\s*([^\s\r\n]+)/i);
+  if (headerMatch) {
+    const token = headerMatch[1].trim();
+    if (token.startsWith('node:')) {
+      return { targetType: 'node', targetId: token.slice(5) };
+    }
+    if (token.startsWith('transition:')) {
+      const rest = token.slice(11);
+      const lastColon = rest.lastIndexOf(':');
+      if (lastColon > 0) {
+        const endStr = rest.slice(lastColon + 1);
+        if (endStr === 'start' || endStr === 'end') {
+          return {
+            targetType: 'transition',
+            targetId: rest.slice(0, lastColon),
+            connectionEnd: endStr,
+          };
+        }
+      }
+      return { targetType: 'transition', targetId: rest, connectionEnd: 'end' };
+    }
+  }
+
+  // 3. Standardized filename convention: simuview__node__<id>__... or simuview__transition__<connId>__<start|end>__...
+  const baseName = fileName.split(/[\\/]/).pop() ?? fileName;
+  const transMatch = baseName.match(/^simuview__transition__(.+?)__(start|end)__/i);
+  if (transMatch) {
+    return {
+      targetType: 'transition',
+      targetId: transMatch[1],
+      connectionEnd: transMatch[2].toLowerCase() as 'start' | 'end',
+    };
+  }
+  const nodeMatch = baseName.match(/^simuview__node__(.+?)__/i);
+  if (nodeMatch) {
+    return {
+      targetType: 'node',
+      targetId: nodeMatch[1],
+    };
+  }
+
+  return undefined;
 }
 
 /** Convert an arbitrary wavelength or frequency scalar into nanometers using header hints + magnitude heuristics. */
@@ -942,12 +1043,14 @@ export function parseExternalSimulationFile(
 ): UniversalParseResult {
   const lower = fileName.toLowerCase();
   const trimmed = content.trim();
+  const autoMatchTarget = detectAutoMatchTarget(fileName, trimmed);
   if (!trimmed) {
     return {
       ok: false,
       detectedFormat: 'empty',
       summary: '',
       error: `File "${fileName}" is empty.`,
+      autoMatchTarget,
     };
   }
 
@@ -960,6 +1063,7 @@ export function parseExternalSimulationFile(
         model,
         detectedFormat: model.originDetail ?? 'JSON Compact Model',
         summary: `Parsed ${model.kind} model "${model.name}" (${model.originDetail}).`,
+        autoMatchTarget,
       };
     }
   }
@@ -973,6 +1077,7 @@ export function parseExternalSimulationFile(
         model,
         detectedFormat: model.originDetail ?? 'Touchstone S-Parameters',
         summary: `Parsed ${model.portCount}-port Touchstone S-matrix (${model.samples.length} λ pts).`,
+        autoMatchTarget,
       };
     }
   }
@@ -986,6 +1091,7 @@ export function parseExternalSimulationFile(
         model,
         detectedFormat: model.originDetail ?? 'Lumerical INTERCONNECT .dat',
         summary: `Parsed Lumerical ${model.portCount}-port S-matrix (${model.samples.length} λ pts).`,
+        autoMatchTarget,
       };
     }
   }
@@ -998,6 +1104,7 @@ export function parseExternalSimulationFile(
       model: csvModel,
       detectedFormat: csvModel.originDetail ?? 'CSV Table',
       summary: `Parsed ${csvModel.kind} from "${fileName}" (${csvModel.originDetail}).`,
+      autoMatchTarget,
     };
   }
 
@@ -1010,6 +1117,7 @@ export function parseExternalSimulationFile(
       model: fallback,
       detectedFormat: fallback.originDetail ?? 'S-Matrix',
       summary: `Parsed ${fallback.kind} model "${fallback.name}".`,
+      autoMatchTarget,
     };
   }
 
@@ -1018,7 +1126,61 @@ export function parseExternalSimulationFile(
     detectedFormat: 'unknown',
     summary: '',
     error: `Could not recognize format of "${fileName}". Supported: Lumerical .dat/.csv, Touchstone .s1p-.s4p, Tidy3D .json/.csv.`,
+    autoMatchTarget,
   };
+}
+
+/**
+ * Batch-parse multiple dropped external simulation results (Lumerical, Tidy3D, Meep, Touchstone)
+ * and automatically resolve each file's `simuviewTarget` / standardized filename against
+ * `circuit.nodes` and `circuit.connections`.
+ */
+export function parseAndAutoMatchBatch(
+  files: Array<{ name: string; content: string }>,
+  circuit: SimuViewCircuit,
+): BatchImportItem[] {
+  const sanitize = (s: string) => s.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+  return files.map((file) => {
+    const parseResult = parseExternalSimulationFile(file.name, file.content);
+    const target = parseResult.autoMatchTarget;
+    let resolvedTarget: AutoMatchTarget | undefined = target;
+    let matchedLabel: string | null = null;
+
+    if (target) {
+      if (target.targetType === 'node') {
+        const node =
+          circuit.nodes.find((n) => n.id === target.targetId) ??
+          circuit.nodes.find((n) => sanitize(n.id) === target.targetId);
+        if (node) {
+          resolvedTarget = { targetType: 'node', targetId: node.id };
+          matchedLabel = `${node.label ?? node.partNumber} (${node.id})`;
+        }
+      } else if (target.targetType === 'transition') {
+        const conn =
+          circuit.connections.find((c) => c.id === target.targetId) ??
+          circuit.connections.find((c) => sanitize(c.id) === target.targetId);
+        if (conn) {
+          const fromNode = circuit.nodes.find((n) => n.id === conn.fromNodeId);
+          const toNode = circuit.nodes.find((n) => n.id === conn.toNodeId);
+          const fromLbl = fromNode?.label ?? fromNode?.partNumber ?? conn.fromNodeId;
+          const toLbl = toNode?.label ?? toNode?.partNumber ?? conn.toNodeId;
+          const end = target.connectionEnd ?? 'end';
+          resolvedTarget = { targetType: 'transition', targetId: conn.id, connectionEnd: end };
+          matchedLabel = `Link: ${fromLbl} -> ${toLbl} (${end})`;
+        }
+      }
+    }
+
+    return {
+      fileName: file.name,
+      parseResult: resolvedTarget
+        ? { ...parseResult, autoMatchTarget: resolvedTarget }
+        : parseResult,
+      autoMatchTarget: resolvedTarget,
+      matchedLabel,
+    };
+  });
 }
 
 /**

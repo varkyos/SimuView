@@ -1,6 +1,7 @@
 import React, { useMemo, useSyncExternalStore } from 'react';
-import { Cpu, Database, ExternalLink, Link2, PenTool, Sigma, X } from 'lucide-react';
+import { Cpu, Database, ExternalLink, Link2, PenTool, Sigma, SlidersHorizontal, X } from 'lucide-react';
 import { getCatalogItem } from '../catalog';
+import { resolveNodePhysics } from '../catalog/skinPresets';
 import type { CircuitNode, SimuViewCircuit } from '../circuit/circuitSchema';
 import {
   bindCompactModelToNode,
@@ -24,6 +25,7 @@ export interface NodeQuickInspector3DProps {
   onOpenMath: () => void;
   onOpenDesigner: () => void;
   onOpenPhysicsLab?: (node: CircuitNode) => void;
+  onOpenTflnConsole?: () => void;
 }
 
 export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
@@ -35,6 +37,7 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
   onOpenMath,
   onOpenDesigner,
   onOpenPhysicsLab,
+  onOpenTflnConsole,
 }) => {
   const regVer = useSyncExternalStore(
     subscribeCompactModelRegistry,
@@ -51,6 +54,7 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
   const node = circuit.nodes.find((n) => n.id === nodeId);
   if (!node) return null;
   const item = getCatalogItem(node.partNumber);
+  const primitiveType = item ? resolveNodePhysics(node, item).primitiveType : null;
   const powerMw = solverResult?.nodePowerMw[node.id] ?? 0;
   const powerDbm = powerMw > 1e-9 ? (10 * Math.log10(powerMw)).toFixed(2) : '−∞';
   const lossMetrics = solverResult?.nodeLossMetrics?.[node.id];
@@ -220,6 +224,17 @@ export const NodeQuickInspector3D: React.FC<NodeQuickInspector3DProps> = ({
           <button type="button" className="hud-icon-btn" onClick={() => onOpenPhysicsLab(node)}>
             <Cpu size={12} />
             <span>Physics Lab</span>
+          </button>
+        )}
+        {primitiveType === 'opa-array' && onOpenTflnConsole && (
+          <button
+            type="button"
+            className="hud-icon-btn"
+            onClick={onOpenTflnConsole}
+            data-testid="nq3d-tfln-console-btn"
+          >
+            <SlidersHorizontal size={12} />
+            <span>TFLN 4×4</span>
           </button>
         )}
         <button type="button" className="hud-icon-btn" onClick={onOpenMath}>

@@ -23,8 +23,17 @@ import {
 import {
   evaluateLayerIndex,
   evaluateLayerScalarForPolarization,
+  getMaterialById,
   type ChipMaterialStack,
 } from '../materials/materialLibrary';
+import type {
+  EmBoundaryCondition,
+  EmMonitorObject,
+  EmSceneObject,
+  EmSolverRegionObject,
+  EmSourceObject,
+  EmStructureObject,
+} from './emSceneModel';
 import {
   createDefaultFdeConfig,
   sellmeierMaterials,
@@ -44,6 +53,44 @@ export const C0_UM_PER_S = 2.99792458e14; // speed of light in um/s
 export const FDTD3D_DEFAULT_PML_CELLS = 12;
 
 export type FdtdSliceAxis = 'xy' | 'xz' | 'yz';
+
+/** 0=PML, 1=PEC, 2=PMC, 3=Periodic, 4=Symmetric, 5=Anti-Symmetric */
+export type FdtdBcCode = 0 | 1 | 2 | 3 | 4 | 5;
+
+export function emBcToCode(bc: EmBoundaryCondition): FdtdBcCode {
+  switch (bc) {
+    case 'PEC':
+      return 1;
+    case 'PMC':
+      return 2;
+    case 'Periodic':
+      return 3;
+    case 'Symmetric':
+      return 4;
+    case 'Anti-Symmetric':
+      return 5;
+    case 'PML':
+    default:
+      return 0;
+  }
+}
+
+/**
+ * Encodes 6-face boundary conditions [xMin, xMax, yMin, yMax, zMin, zMax]
+ * using 3 bits per face (18 bits total, fitting inside one WGSL u32).
+ */
+export function encodeFaceBcBitfield(
+  bc: [FdtdBcCode, FdtdBcCode, FdtdBcCode, FdtdBcCode, FdtdBcCode, FdtdBcCode],
+): number {
+  return (
+    ((bc[0] & 0x7) << 0) |
+    ((bc[1] & 0x7) << 3) |
+    ((bc[2] & 0x7) << 6) |
+    ((bc[3] & 0x7) << 9) |
+    ((bc[4] & 0x7) << 12) |
+    ((bc[5] & 0x7) << 15)
+  ) >>> 0;
+}
 
 export interface Fdtd3dGridSpec {
   nx: number;
@@ -225,6 +272,10 @@ export interface Fdtd3dBuiltGeometry {
   sourceMode: FdtdSourceMode;
   /** Simultaneous DFT wavelength bins (length 1 for CW, 9..31 for broadband pulse) */
   wavelengthsNm: number[];
+  /** Packed 6-face boundary condition bitfield (3 bits/face: xMin..zMax; 0 = all PML) */
+  bcBitfield?: number;
+  /** Optional descriptive label when built from a custom EmSceneObject[] CAD tree */
+  customSceneLabel?: string;
   /** Gaussian C-band pulse parameters for broadband excitation */
   pulseParams: BroadbandPulseParams;
 }
@@ -827,6 +878,327 @@ export function buildFdtd3dGeometry(
     adeCoeffsAu,
     sourceMode,
     wavelengthsNm,
+    pulseParams,
+  };
+}
+
+function pointInsideEmStructure(
+  obj: EmStructureObject,
+  xUm: number,
+  yUm: number,
+  zUm: number,
+): boolean {
+  const dx = xUm - obj.xUm;
+  const dy = yUm - obj.yUm;
+  const dz = zUm - obj.zUm;
+  const hx = Math.max(0.02, obj.spanXUm * 0.5);
+  const hy = Math.max(0.02, obj.spanYUm * 0.5);
+  const hz = Math.max(0.02, obj.spanZUm * 0.5);
+
+  if (Math.abs(dx) > hx || Math.abs(dy) > hy || Math.abs(dz) > hz) {
+    return false;
+  }
+
+  switch (obj.shape) {
+    case 'fiber': {
+      // Cylinder oriented along X with elliptical/circular YZ cross-section
+      const ny = dy / hy;
+      const nz = dz / hz;
+      return ny * ny + nz * nz <= 1.0;
+    }
+    case 'ring': {
+      // Annular ring in the XZ plane with outer radius = min(hx, hz) and track width ~ 25% of radius
+      const rOuter = Math.min(hx, hz);
+      const rInner = Math.max(0.1, rOuter * 0.72);
+      const r = Math.hypot(dx, dz);
+      return r >= rInner && r <= rOuter;
+    }
+    case 'taper': {
+      // Linear lateral taper along +X from 100% spanZ at xMin down to 35% spanZ at xMax
+      const u = (dx + hx) / Math.max(1e-4, 2 * hx);
+      const localHz = hz * (1.0 - 0.65 * u);
+      return Math.abs(dz) <= localHz;
+    }
+    case 'grating': {
+      // Base slab (lower 45% of Y) + 50% duty-cycle teeth in upper 55% of Y
+      if (dy <= -hy + 0.45 * (2 * hy)) return true;
+      const period = Math.max(0.4, Math.min(1.2, obj.spanXUm / 8));
+      const phase = (((dx + hx) % period) + period) % period;
+      return phase < period * 0.5;
+    }
+    case 'rect':
+    case 'waveguide':
+    case 'electrode':
+    case 'etch':
+    default:
+      return true;
+  }
+}
+
+/**
+ * Voxelizes a composable Lumerical-style `EmSceneObject[]` CAD scene directly into
+ * a ready-to-run `Fdtd3dBuiltGeometry` (with meshOrder precedence, full 3D diagonal
+ * anisotropy in `matE`, sparse ADE TiN/Au electrodes, 6-face BC bitfield, and mapped
+ * source/monitor planes).
+ */
+export function buildFdtd3dGeometryFromEmScene(
+  objects: EmSceneObject[],
+  config: FdtdLabConfig,
+  grid: Fdtd3dGridSpec,
+  materialStack?: ChipMaterialStack,
+): Fdtd3dBuiltGeometry {
+  const { nx, ny, nz, dxUm, dyUm, dzUm, pmlCells } = grid;
+  const totalCells = nx * ny * nz;
+  const courant = compute3dCourantStep(dxUm, dyUm, dzUm);
+  const pml = Math.min(pmlCells, Math.floor(Math.min(nx, ny, nz) / 3));
+
+  const solverObj = objects.find(
+    (o): o is EmSolverRegionObject => o.kind === 'solver-region' && o.enabled,
+  );
+  const sourceObj = objects.find(
+    (o): o is EmSourceObject => o.kind === 'source' && o.enabled,
+  );
+  const monitors = objects.filter(
+    (o): o is EmMonitorObject => o.kind === 'monitor' && o.enabled,
+  );
+  // Lumerical convention: lower meshOrder first, higher meshOrder overwrites
+  const structures = objects
+    .filter((o): o is EmStructureObject => o.kind === 'structure' && o.enabled)
+    .sort((a, b) => a.meshOrder - b.meshOrder);
+
+  const bcBitfield = solverObj
+    ? encodeFaceBcBitfield([
+        emBcToCode(solverObj.bcXMin),
+        emBcToCode(solverObj.bcXMax),
+        emBcToCode(solverObj.bcYMin),
+        emBcToCode(solverObj.bcYMax),
+        emBcToCode(solverObj.bcZMin),
+        emBcToCode(solverObj.bcZMax),
+      ])
+    : 0;
+
+  const xMin = solverObj ? solverObj.xUm - solverObj.spanXUm * 0.5 : -nx * dxUm * 0.5;
+  const xMax = solverObj ? solverObj.xUm + solverObj.spanXUm * 0.5 : nx * dxUm * 0.5;
+  const yMin = solverObj ? solverObj.yUm - solverObj.spanYUm * 0.5 : -ny * dyUm * 0.5;
+  const yMax = solverObj ? solverObj.yUm + solverObj.spanYUm * 0.5 : ny * dyUm * 0.5;
+  const zMin = solverObj ? solverObj.zUm - solverObj.spanZUm * 0.5 : -nz * dzUm * 0.5;
+  const zMax = solverObj ? solverObj.zUm + solverObj.spanZUm * 0.5 : nz * dzUm * 0.5;
+
+  const spanX = Math.max(0.5, xMax - xMin);
+  const spanY = Math.max(0.5, yMax - yMin);
+  const spanZ = Math.max(0.5, zMax - zMin);
+
+  const sell = sellmeierMaterials(config.wavelengthNm);
+  const pol = sourceObj?.polarization ?? materialStack?.polarization ?? 'TE';
+  const sourcePol: 0 | 1 = pol === 'TM' ? 1 : 0;
+  const mats = {
+    nSi3N4: materialStack
+      ? evaluateLayerScalarForPolarization(materialStack.core, config.wavelengthNm, pol)
+      : sell.nSi3N4,
+    nSiO2: materialStack
+      ? evaluateLayerScalarForPolarization(materialStack.box, config.wavelengthNm, pol)
+      : sell.nSiO2,
+    nSi: materialStack
+      ? evaluateLayerScalarForPolarization(materialStack.substrate, config.wavelengthNm, pol)
+      : sell.nSi,
+    nTflnE: materialStack
+      ? evaluateLayerScalarForPolarization(materialStack.eoFilm, config.wavelengthNm, pol)
+      : sell.nTflnE,
+    nAir: 1.0,
+  };
+
+  // Pre-evaluate refractive index tensor & metal ID for each structure
+  const structMeta = structures.map((st) => {
+    if (st.shape === 'etch') {
+      return { st, nx: 1.0, ny: 1.0, nz: 1.0, metalId: MAT_ID_DIELECTRIC as DispersiveMaterialId };
+    }
+    if (st.shape === 'electrode') {
+      const low = (st.materialId + ' ' + st.name).toLowerCase();
+      const metalId: DispersiveMaterialId = low.includes('tin') ? MAT_ID_TIN : MAT_ID_AU;
+      return { st, nx: mats.nSiO2, ny: mats.nSiO2, nz: mats.nSiO2, metalId };
+    }
+    if (st.customN !== undefined && Number.isFinite(st.customN) && st.customN >= 1.0) {
+      return { st, nx: st.customN, ny: st.customN, nz: st.customN, metalId: MAT_ID_DIELECTRIC as DispersiveMaterialId };
+    }
+    const spec = getMaterialById(st.materialId);
+    if (spec) {
+      const ev = spec.evalIndex(config.wavelengthNm, st.crystalCut ?? 'x-cut');
+      return {
+        st,
+        nx: Math.max(1.0, ev.nx),
+        ny: Math.max(1.0, ev.ny),
+        nz: Math.max(1.0, ev.nz),
+        metalId: MAT_ID_DIELECTRIC as DispersiveMaterialId,
+      };
+    }
+    return { st, nx: mats.nSi3N4, ny: mats.nSi3N4, nz: mats.nSi3N4, metalId: MAT_ID_DIELECTRIC as DispersiveMaterialId };
+  });
+
+  const ca = new Float32Array(totalCells);
+  const cb = new Float32Array(totalCells);
+  const matE = new Float32Array(totalCells * 4);
+  const da = new Float32Array(totalCells);
+  const db = new Float32Array(totalCells);
+  const nMap = new Float32Array(totalCells);
+  const metalMap = new Uint8Array(totalCells);
+
+  const adeCoeffsTin = computeAdeCoefficients(DISPERSIVE_METALS.tin, courant.dtSec, 1.0, mats.nSiO2 * mats.nSiO2);
+  const adeCoeffsAu = computeAdeCoefficients(DISPERSIVE_METALS.au, courant.dtSec, 1.0, mats.nSiO2 * mats.nSiO2);
+
+  const metalIdxList: number[] = [];
+  const metalIdList: number[] = [];
+  const metalFillList: number[] = [];
+  let hasTin = false;
+  let hasAu = false;
+
+  for (let z = 0; z < nz; z += 1) {
+    const zUm = zMin + ((z + 0.5) / nz) * spanZ;
+    const zOff = z * ny * nx;
+    const inIntZ = z >= pml && z < nz - pml;
+    for (let y = 0; y < ny; y += 1) {
+      const yUm = yMin + ((y + 0.5) / ny) * spanY;
+      const rowOff = zOff + y * nx;
+      const inIntYZ = inIntZ && y >= pml && y < ny - pml;
+      for (let x = 0; x < nx; x += 1) {
+        const xUm = xMin + ((x + 0.5) / nx) * spanX;
+        const idx = rowOff + x;
+        let nxVal = 1.0;
+        let nyVal = 1.0;
+        let nzVal = 1.0;
+        let matId: DispersiveMaterialId = MAT_ID_DIELECTRIC;
+
+        for (let s = 0; s < structMeta.length; s += 1) {
+          const item = structMeta[s];
+          if (pointInsideEmStructure(item.st, xUm, yUm, zUm)) {
+            nxVal = item.nx;
+            nyVal = item.ny;
+            nzVal = item.nz;
+            matId = item.metalId;
+          }
+        }
+
+        const mOff = idx * 4;
+        const inInterior = inIntYZ && x >= pml && x < nx - pml;
+        if (matId !== MAT_ID_DIELECTRIC && inInterior) {
+          const ade = matId === MAT_ID_AU ? adeCoeffsAu : adeCoeffsTin;
+          if (matId === MAT_ID_AU) hasAu = true;
+          else hasTin = true;
+          nMap[idx] = Math.sqrt(Math.max(1.0, ade.epsInf));
+          ca[idx] = ade.ca;
+          cb[idx] = ade.cb;
+          matE[mOff + 0] = ade.cb;
+          matE[mOff + 1] = ade.cb;
+          matE[mOff + 2] = ade.cb;
+          matE[mOff + 3] = ade.ca;
+          metalMap[idx] = matId;
+          metalIdxList.push(idx);
+          metalIdList.push(matId);
+          metalFillList.push(1.0);
+        } else {
+          const nScalar = pol === 'TM' ? nyVal : nzVal;
+          const epsScalar = Math.max(1.0, nScalar * nScalar);
+          nMap[idx] = nScalar;
+          ca[idx] = 1.0;
+          cb[idx] = 1.0 / epsScalar;
+          matE[mOff + 0] = 1.0 / Math.max(1.0, nxVal * nxVal);
+          matE[mOff + 1] = 1.0 / Math.max(1.0, nyVal * nyVal);
+          matE[mOff + 2] = 1.0 / Math.max(1.0, nzVal * nzVal);
+          matE[mOff + 3] = 1.0;
+        }
+        da[idx] = 1.0;
+        db[idx] = 1.0;
+      }
+    }
+  }
+
+  const metalMode: DispersiveMetalKind =
+    hasTin && hasAu ? 'tin-and-au' : hasAu ? 'au-electrodes' : hasTin ? 'tin-heater' : 'none';
+
+  const metalVoxelCount = metalIdxList.length;
+  const metaSlots = Math.max(1, metalVoxelCount);
+  const metalMetaBuffer = new ArrayBuffer(metaSlots * 16);
+  const metaU32 = new Uint32Array(metalMetaBuffer);
+  const metaF32 = new Float32Array(metalMetaBuffer);
+  for (let m = 0; m < metalVoxelCount; m += 1) {
+    const o = m * 4;
+    metaU32[o + 0] = metalIdxList[m];
+    metaU32[o + 1] = metalIdList[m];
+    metaF32[o + 2] = metalFillList[m];
+    metaU32[o + 3] = 0;
+  }
+
+  const clampInt = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, Math.round(v)));
+  const xUmToIdx = (xUm: number) => clampInt(((xUm - xMin) / spanX) * (nx - 1), pml + 2, nx - pml - 3);
+  const yUmToIdx = (yUm: number) => clampInt(((yUm - yMin) / spanY) * (ny - 1), pml + 2, ny - pml - 3);
+
+  const srcX = sourceObj ? xUmToIdx(sourceObj.xUm) : pml + 6;
+  const refMonObj = monitors.find((m) => m.name.toLowerCase().includes('refl') || m.xUm < (sourceObj?.xUm ?? 0));
+  const transMonObj = monitors.find((m) => m.name.toLowerCase().includes('trans') || (m.normalAxis === 'x' && m.xUm > (sourceObj?.xUm ?? 0)));
+  const topMonObj = monitors.find((m) => m.normalAxis === 'y' || m.monitorKind === 'far-field');
+
+  const refMonX = refMonObj ? xUmToIdx(refMonObj.xUm) : Math.max(pml + 2, srcX - 3);
+  const inMonX = Math.min(nx - pml - 6, srcX + 4);
+  const outMonX = transMonObj ? xUmToIdx(transMonObj.xUm) : nx - pml - 6;
+  const topMonY = topMonObj ? yUmToIdx(topMonObj.yUm) : ny - pml - 6;
+  const facetX = Math.floor((srcX + outMonX) * 0.5);
+  const isUpwardRadiator = Boolean(topMonObj && topMonObj.normalAxis === 'y');
+
+  // Gaussian transverse source profile centered on sourceObj (yUm, zUm)
+  const modeProfile2D = new Float32Array(ny * nz);
+  const srcYUm = sourceObj?.yUm ?? 0;
+  const srcZUm = sourceObj?.zUm ?? 0;
+  const wyUm = Math.max(0.25, (sourceObj?.spanYUm ?? 1.2) * 0.28);
+  const wzUm = Math.max(0.25, (sourceObj?.spanZUm ?? 1.2) * 0.28);
+  for (let z = pml; z < nz - pml; z += 1) {
+    const zUm = zMin + ((z + 0.5) / nz) * spanZ;
+    const dz = (zUm - srcZUm) / wzUm;
+    for (let y = pml; y < ny - pml; y += 1) {
+      const yUm = yMin + ((y + 0.5) / ny) * spanY;
+      const dy = (yUm - srcYUm) / wyUm;
+      modeProfile2D[z * ny + y] = Math.exp(-(dy * dy + dz * dz));
+    }
+  }
+
+  const sourceMode: FdtdSourceMode = config.sourceMode ?? 'cw';
+  const bbMinNm = sourceObj?.wavelengthStartNm ?? config.broadbandMinNm ?? 1520;
+  const bbMaxNm = sourceObj?.wavelengthStopNm ?? config.broadbandMaxNm ?? 1580;
+  const bbCount = Math.max(3, Math.min(31, Math.round(config.broadbandFreqCount ?? 13)));
+  const wavelengthsNm =
+    sourceMode === 'broadband-pulse'
+      ? buildCbandWavelengths(bbMinNm, bbMaxNm, bbCount)
+      : [config.wavelengthNm];
+  const pulseParams = designBroadbandCbandPulse(courant.dtSec, bbMinNm, bbMaxNm);
+
+  return {
+    grid,
+    courant,
+    materials: mats,
+    ca,
+    cb,
+    matE,
+    sourcePol,
+    da,
+    db,
+    nMap,
+    modeProfile2D,
+    srcX,
+    inMonX,
+    refMonX,
+    outMonX,
+    topMonY,
+    facetX,
+    isUpwardRadiator,
+    sourceNEff: mats.nSi3N4,
+    metalMode,
+    metalMap,
+    metalVoxelCount,
+    metalMetaBuffer,
+    adeCoeffsTin,
+    adeCoeffsAu,
+    sourceMode,
+    wavelengthsNm,
+    bcBitfield,
+    customSceneLabel: solverObj ? `EM CAD: ${solverObj.name} (${structures.length} structs)` : `EM CAD (${structures.length} structs)`,
     pulseParams,
   };
 }

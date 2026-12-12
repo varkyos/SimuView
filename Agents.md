@@ -9,12 +9,12 @@
 
 **SimuView** is an interactive 3D/2D **Fiber → Chip → Free-Space** photonic integrated circuit (PIC) and Thorlabs optical bench EDA simulator with four tightly coupled workspaces controlled by `src/App.tsx`:
 
-1. **`3d` — 3D Optical Benchtop** (`SceneController`, `HudOverlay`, `ParameterRack`, `DetectorReadout`, `CameraPresets`, `NodeQuickInspector3D`)
-2. **`designer` — 2D Catalog Circuit Designer** (`CircuitDesigner`, `CatalogBrowser`, `CircuitCanvas2D`, `NodeInspector2D`, `DesignerToolbar`)
-3. **`farfield` — Standalone & Floating Far-Field Monitor** (`FarFieldMonitor`, `utils/farFieldRenderer.ts`, `utils/gifEncoder.ts`)
-4. **`physics-lab` — Maxwell & Photonic Physics Lab** (`PhysicsLabWorkspace`, `FdtdMemoryBar`, `FdtdConfirmModal`, `FdtdStoreResultsModal`)
+1. **`3d` — 3D Table (`SceneController`, `HudOverlay`, `ParameterRack`, `DetectorReadout`, `CameraPresets`, `NodeQuickInspector3D`)**
+2. **`designer` — 2D Table (`CircuitDesigner`, `CatalogBrowser`, `CircuitCanvas2D`, `NodeInspector2D`, `DesignerToolbar`)**
+3. **`farfield` — Standalone & Floating Far-Field Monitor (`FarFieldMonitor`, `utils/farFieldRenderer.ts`, `utils/gifEncoder.ts`)**
+4. **`physics-lab` — EM Simulator (`PhysicsLabWorkspace`, `EmCadWorkbenchPanel`, `EmCad3DPreview`, `EmSweepPanel`, `InteractiveChartCanvas`, `FdtdMemoryBar`, `FdtdConfirmModal`, `FdtdStoreResultsModal`)**
 
-Global overlays & consoles mounted from `App.tsx`: `WorkspaceSwitcher`, `LumericalDataModal` (Import / Co-Sim / Scripts / UHNA3 Studio), `TflnChipModal`, `MathInspectorModal`, `ManualModal` (Guided Labs), and `TaskManagerPanel`.
+Global overlays & consoles mounted from `App.tsx`: `WorkspaceSwitcher` (with clickable SimuView brand logo opening `ProjectHubModal`), `LumericalDataModal` (Import & Batch Auto-Match / Pre-Sim & Manifest / Co-Sim / Scripts / UHNA3 Studio), `TflnChipModal` (opened contextually from OPA/TFLN controls in `ParameterRack` & `NodeQuickInspector3D`, not the global top bar), `MathInspectorModal`, `ManualModal` (Guided Labs), and `TaskManagerPanel`.
 
 ---
 
@@ -26,9 +26,10 @@ Global overlays & consoles mounted from `App.tsx`: `WorkspaceSwitcher`, `Lumeric
 | `src/catalog/` | **103 catalog components** (`THORLABS_CATALOG`): **15 customizable Generic parts** (`items/generics.ts`, `GEN-*`) + **88 Thorlabs/PIC hardware parts** across 8 categories; physics primitive mapping (`skinPresets.ts`) & schema (`schema.ts`) |
 | `src/circuit/` | Circuit JSON schema (`circuitSchema.ts`), **6 presets** (`presets.ts`: `pic-opa-bench`, `photodetector-bench`, `mzi-interferometer`, `tfln-4x4-bench`, `pic-microstructure-mzi`, `blank-breadboard`), scene compiler (`circuitCompiler.ts`), `localStorage` I/O (`circuitIO.ts`), BOM/Markdown/download helpers (`labExports.ts`) |
 | `src/physics/materials/` | **Foundry Material & Birefringence Library** (`materialLibrary.ts`: built-in Sellmeier & uniaxial/biaxial crystals + custom + `localStorage` imported registry) and zero-dependency binary **Lumerical `.mdf` v2.0 parser** (`lumericalMdfParser.ts`) |
-| `src/physics/solvers/` | First-principles electromagnetic engines: 2D FDE + Electrostatic Laplace (`fdeModeSolver.ts`), 2.5D Crank-Nicolson BPM (`bpmMmiSolver.ts`), 3D WebGPU WGSL FDTD (`webgpuFdtdSolver.ts`, `fdtd3d.wgsl`, `fdtd3dGeometry.ts`, `webgpuFdtdContext.ts`), 2D CPU Yee-grid FDTD + NTFF fallback (`fdtdEmitterSolver.ts`), and semi-implicit Drude-Lorentz ADE TiN/Au + broadband C-band pulse utilities (`dispersiveMaterials.ts`) |
+| `src/components/` | UI workspaces, modals & CAD panels (`ProjectHubModal.tsx`, `EmCadWorkbenchPanel.tsx`, `EmCad3DPreview.tsx`, `EmSweepPanel.tsx`, `InteractiveChartCanvas.tsx`, `PhysicsLabWorkspace.tsx`, `LumericalDataModal.tsx`, `FdtdStoreResultsModal.tsx`, `ParameterRack.tsx`, `TaskManagerPanel.tsx`, etc.) |
+| `src/physics/solvers/` | First-principles electromagnetic engines: 2D FDE + Electrostatic Laplace (`fdeModeSolver.ts`), 2.5D Crank-Nicolson BPM (`bpmMmiSolver.ts`), 3D WebGPU WGSL FDTD (`webgpuFdtdSolver.ts`, `fdtd3d.wgsl`, `fdtd3dGeometry.ts` including `buildFdtd3dGeometryFromEmScene`, `webgpuFdtdContext.ts`, `FdtdConvergenceSample`), composable EM CAD Objects Tree & async parameter sweep engine (`emSceneModel.ts`), 2D CPU Yee-grid FDTD + NTFF fallback (`fdtdEmitterSolver.ts`), and semi-implicit Drude-Lorentz ADE TiN/Au + broadband C-band pulse utilities (`dispersiveMaterials.ts`) |
 | `src/physics/solver/` | System-level multi-port complex S-matrix circuit solver (`circuitSolver.ts`), $2\times 2$ Jones polarization (`jones.ts`), ABCD Gaussian beam tracking (`abcdGaussian.ts`), complex math & dense linear solver (`complex.ts`, `linearSolver.ts`) |
-| `src/physics/cosim/` | **Two-Tier Co-Simulation** (`coSimulationEngine.ts`, `cosimWorker.ts`), canonical compact model types (`compactModel.ts`), unified model/binding registry (`compactModelRegistry.ts`), Physics Lab → CompactModel builders (`labModelBuilders.ts`), universal Lumerical/Tidy3D/Touchstone `.sNp`/CSV importer & exporter (`universalImporter.ts`), and 3D `DataTexture` field overlay pub/sub store (`fieldOverlayStore.ts`) |
+| `src/physics/cosim/` | **Two-Tier Co-Simulation** (`coSimulationEngine.ts`, `cosimWorker.ts`), canonical compact model types (`compactModel.ts`), unified model/binding registry (`compactModelRegistry.ts`), Physics Lab → CompactModel builders (`labModelBuilders.ts`), External Pre-Sim Package generator (`preSimPackageGenerator.ts`: `analyzeCircuitSimRequirements`, `generatePreSimPackage`, `generatePreSimFromEmScene`), universal Lumerical/Tidy3D/Touchstone `.sNp`/CSV importer & auto-matching batch importer (`universalImporter.ts`: `parseAndAutoMatchBatch`), and 3D `DataTexture` field overlay pub/sub store (`fieldOverlayStore.ts`) |
 | `src/physics/numerical/` | Built-in Lumerical UHNA3 coupling preset (`uhna3CouplingPreset.ts`), legacy S-param/CSV parser & registry, and Lumerical `.lsf` script generator (`lsfGenerator.ts`) |
 | `src/physics/` | Top-level telemetry aggregator (`opticalEngine.ts`), heterogeneous 4×4 $\text{Si}_3\text{N}_4$/TFLN OPA model (`tflnOpa4x4.ts`), primitive definitions (`primitives.ts`), and fiber–chip transition models (`transitions.ts`) |
 | `src/scene/` | Three.js `SceneController.ts`, spatial layout & 7 camera presets (`layout.ts`), PBR materials (`materials.ts`), manifest-gated GLB/procedural loader (`modelLoader.ts`), `beam/` (TSL beam & OPA shaders), `gpu/` (adapter discovery, profiler, static batcher, WebGPU compute), and `hardware/` (`benchAssembly.ts`, `circuitBenchBuilder.ts`, `fibersAndChip.ts` including 3D FDTD box, live chip traveling waves & field overlays, `opaScreen.ts`, `partFactory.ts`, etc.) |
@@ -51,7 +52,8 @@ Respect these architectural contracts when making changes:
    - Chip crystal-cut axis mapping (`materialLibrary.ts`): `x` = propagation (`+X`), `y` = vertical epitaxy (`+Y`, TM E-field), `z` = lateral in-plane (`+Z`, TE E-field).
 2. **WebGPU / WebGL2 & TSL Compatibility:**
    - Never assume WebGPU is available; Three.js `WebGPURenderer` automatically falls back to WebGL2, and `PhysicsLabWorkspace` falls back from `WebGpuFdtd3dSolver` to `CalibratedFdtdSolver` (CPU 2D).
-   - In `src/physics/solvers/fdtd3d.wgsl`, **every compute shader entry point must stay strictly `<= 8` storage buffers per shader stage** (WebGPU baseline `maxStorageBuffersPerShaderStage = 8`) using separate per-field `float32` `GPUBuffer` pools.
+   - Because `vite.config.ts` aliases `'three'` to `'three/webgpu'`, **never instantiate `THREE.WebGLRenderer`** (it is `undefined` in production builds). Always use `WebGPURenderer` from `'three/webgpu'` + `await renderer.init()` with `forceWebGL: true` fallback (as in `SceneController.ts` and `EmCad3DPreview.tsx`).
+   - In `src/physics/solvers/fdtd3d.wgsl`, **every compute shader entry point must stay strictly `<= 8` storage buffers per shader stage** (WebGPU baseline `maxStorageBuffersPerShaderStage = 8`) using separate per-field `float32` `GPUBuffer` pools (`applyFaceBoundaries` uses 3 storage buffers; `SimParams` is 28 `u32` words = 112 bytes).
    - Always route GPU buffer allocations through `FdtdGpuBufferPool` so `.destroy()` cleans up VRAM deterministically on reset, unmount, divergence, or `device.lost`.
    - Use `DoubleBufferedStagingRing` and `createAsyncMacrotaskScheduler()` for non-blocking FDTD dispatch/readback (never block the solver loop on 60 Hz `requestAnimationFrame`).
 3. **Compact Model Resolution Precedence (`compactModelRegistry.ts`):**
@@ -77,6 +79,7 @@ Respect these architectural contracts when making changes:
    - External compact models & bindings: `simuview.externalCompactModels.v1`, `simuview.nodeModelBindings.v1`, `simuview.tflnRoleBindings.v1`, `simuview.transitionModelBindings.v1`
    - Imported `.mdf` materials: `simuview.importedMaterials.v1`
    - FDTD run history snapshots: `simuview.fdtdResultsHistory.v1`
+   - Project Hub startup preference: `simuview.showHubOnStartup.v1` (default `false`)
 10. **Deleted / Retired Legacy Modules:**
     - `src/components/FdtdSandboxModal.tsx` and `src/physics/fdtd/fdtdEngine.ts` have been removed. Do not reintroduce or reference them; all FDTD workflows live in `PhysicsLabWorkspace.tsx` + `src/physics/solvers/*`.
 
@@ -107,7 +110,8 @@ node scripts/convert_step_to_glb.mjs --self-test
 
 ## 5. Current Health & Verification
 
-* **TypeScript & Production Build:** `npm run lint` and `npm run build` pass cleanly with zero warnings (`vite.config.ts` splits `vendor-three`, `vendor-katex`, `vendor-react`, `simuview-solvers`, and `cosimWorker` chunks).
+* **TypeScript & Production Build:** `npm run lint` and `npm run build` pass cleanly with **0 errors and 0 Rollup warnings** (1,695 modules transformed; `vite.config.ts` splits `vendor-three`, `vendor-katex`, `vendor-react`, `simuview-solvers`, and `cosimWorker` chunks).
+* **Interactive Headless Chrome CDP E2E Verification (`dist/`):** Verified with 0 uncaught exceptions and 0 `console.error` across topbar/`ProjectHubModal`, Pre-Sim package generation & auto-matching batch import, 3D `.mdf` import & FDTD box controls, `EmCad3DPreview` (`WebGPURenderer` + `TransformControls` Move/Resize gizmo), custom-tree 3D FDTD execution, convergence/pin-run `InteractiveChartCanvas`, and `EmSweepPanel`.
 * **Unit Tests (`18 / 18` passing):**
   * `tests/fdtd3d.test.ts`: **14 / 14 passing** (3D Yee FDTD, CPML, Sellmeier, Fresnel benchmark, Drude-Lorentz ADE TiN/Au, broadband C-band pulse, VRAM guardrails, double-buffered staging ring, async scheduler).
   * `tests/taskManager.test.ts`: **4 / 4 passing** (rendering pause-only invariant, ETA smoothing & pause-time exclusion, bulk controls).

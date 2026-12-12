@@ -9,12 +9,12 @@ import {
   Database,
   Eye,
   Layers,
+  LayoutGrid,
   Loader2,
   Pause,
   PenTool,
   Radio,
   Sigma,
-  SlidersHorizontal,
   Zap,
 } from 'lucide-react';
 import { taskManager } from '../utils/taskManager';
@@ -48,6 +48,7 @@ export interface WorkspaceSwitcherProps {
   onOpenMath?: () => void;
   onOpenManual?: () => void;
   onOpenTflnConsole?: () => void;
+  onOpenProjectHub?: () => void;
   floatingFarFieldOpen?: boolean;
   onToggleFloatingFarField?: () => void;
   onCapturePng?: () => void;
@@ -70,7 +71,6 @@ export function WorkspaceSwitcher({
   circuitName,
   circuitPartCount,
   wavelengthNm,
-  isTflnActive = false,
   coSimStatus,
   coSimProgress,
   lastCoSimReport,
@@ -78,7 +78,7 @@ export function WorkspaceSwitcher({
   onOpenExternalData,
   onOpenMath,
   onOpenManual,
-  onOpenTflnConsole,
+  onOpenProjectHub,
   floatingFarFieldOpen = false,
   onToggleFloatingFarField,
   onCapturePng,
@@ -134,14 +134,21 @@ export function WorkspaceSwitcher({
 
   return (
     <header className="app-topbar" role="banner">
-      {/* Left Zone: Brand Wordmark + Active Circuit Context */}
+      {/* Left Zone: Brand Wordmark (Project Hub Trigger) + Active Circuit Context */}
       <div className="app-topbar-left">
-        <div className="app-brand">
+        <button
+          type="button"
+          className="app-brand app-brand-btn"
+          onClick={onOpenProjectHub}
+          data-testid="open-project-hub-btn"
+          title="Open Project Hub / Main Menu"
+        >
           <span className="app-brand-mark" aria-hidden="true">
             <Layers size={11} strokeWidth={2.3} />
           </span>
           <h1 className="app-brand-name">SimuView</h1>
-        </div>
+          <LayoutGrid size={11} strokeWidth={2} style={{ opacity: 0.65, marginLeft: 2 }} aria-hidden="true" />
+        </button>
 
         <span className="app-topbar-vsep" aria-hidden="true" />
 
@@ -176,7 +183,7 @@ export function WorkspaceSwitcher({
           onClick={() => onWorkspaceModeChange('designer')}
         >
           <PenTool size={13} strokeWidth={1.9} aria-hidden="true" />
-          <span>2D Schematic</span>
+          <span>2D Table</span>
         </button>
         <button
           type="button"
@@ -186,7 +193,7 @@ export function WorkspaceSwitcher({
           onClick={() => onWorkspaceModeChange('3d')}
         >
           <Box size={13} strokeWidth={1.9} aria-hidden="true" />
-          <span>3D Bench</span>
+          <span>3D Table</span>
         </button>
         <button
           type="button"
@@ -205,28 +212,15 @@ export function WorkspaceSwitcher({
           aria-selected={isPhysicsLab}
           className={`app-ws-tab${isPhysicsLab ? ' is-active' : ''}`}
           onClick={() => onWorkspaceModeChange('physics-lab')}
-          title="Maxwell Physics Lab (2D FDE, 2.5D BPM, 2D FDTD & Circuit S-Matrix)"
+          title="EM Simulator (Lumerical-Grade CAD, 2D FDE, 2.5D BPM, 3D FDTD & Sweeps)"
         >
           <Cpu size={13} strokeWidth={1.9} aria-hidden="true" />
-          <span>Physics Lab</span>
+          <span>EM Simulator</span>
         </button>
       </nav>
 
       {/* Right Zone: Tools, Settings, and Primary Co-Sim CTA */}
       <div className="app-topbar-right">
-        {onOpenTflnConsole && (
-          <button
-            type="button"
-            className={`app-tool-btn${isTflnActive ? ' is-active' : ''}`}
-            onClick={onOpenTflnConsole}
-            title="Heterogeneous Si₃N₄ / TFLN 4×4 OPA Chip Console"
-            aria-label="Open TFLN 4x4 Chip Console"
-          >
-            <SlidersHorizontal size={13} strokeWidth={1.9} aria-hidden="true" />
-            <span className="app-tool-label">TFLN 4×4</span>
-          </button>
-        )}
-
         {onOpenExternalData && (
           <button
             type="button"

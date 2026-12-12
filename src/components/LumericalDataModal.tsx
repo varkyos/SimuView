@@ -9,6 +9,7 @@ import {
   Download,
   FileCode2,
   Layers,
+  Package,
   Sparkles,
   Trash2,
   Upload,
@@ -56,9 +57,16 @@ import {
   exportCompactModelToJson,
   exportSMatrixToTouchstone,
   LUMERICAL_EXPORT_LSF_SCRIPT,
+  parseAndAutoMatchBatch,
   parseExternalSimulationFile,
   TIDY3D_EXPORT_PYTHON_SCRIPT,
+  type BatchImportItem,
 } from '../physics/cosim/universalImporter';
+import {
+  analyzeCircuitSimRequirements,
+  generatePreSimPackage,
+} from '../physics/cosim/preSimPackageGenerator';
+import { createDefaultChipMaterialStack } from '../physics/materials/materialLibrary';
 import {
   registerLumericalCsv,
   registerNumericalTable,
@@ -76,10 +84,14 @@ import { cAbs2 } from '../physics/solver/complex';
 import type { CircuitSolverResult } from '../physics/solver/circuitSolver';
 import type { OpticalParams } from '../types/optics';
 
+export type StudioTab = 'import' | 'presim' | 'cosim' | 'scripts' | 'uhna3';
+type PreSimPreviewTab = 'manifest' | 'lsf' | 'tidy3d' | 'meep';
+
 export interface LumericalDataModalProps {
   isOpen: boolean;
   circuit: SimuViewCircuit;
   params: OpticalParams;
+  initialTab?: StudioTab;
   solverResult?: CircuitSolverResult;
   lastCoSimReport?: CoSimRunReport | null;
   onRunFullCoSim?: (forceRecompute?: boolean) => void;
@@ -87,8 +99,6 @@ export interface LumericalDataModalProps {
   onUpdateParams: (patch: Partial<OpticalParams>) => void;
   onClose: () => void;
 }
-
-type StudioTab = 'import' | 'cosim' | 'scripts' | 'uhna3';
 
 const TFLN_ROLES: Array<{
   role: Exclude<TflnBindingRole, 'none'>;
@@ -106,6 +116,7 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
   isOpen,
   circuit,
   params,
+  initialTab,
   solverResult,
   lastCoSimReport,
   onRunFullCoSim,
@@ -113,12 +124,21 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
   onUpdateParams,
   onClose,
 }) => {
-  const [activeTab, setActiveTab] = useState<StudioTab>('import');
+  const [activeTab, setActiveTab] = useState<StudioTab>(initialTab ?? 'import');
   const [regVer, setRegVer] = useState(() => getCompactRegistryVersion());
   const [selectedModelId, setSelectedModelId] = useState<string | null>(null);
   const [uploadStatus, setUploadStatus] = useState<{ ok: boolean; msg: string } | null>(null);
+  const [batchItems, setBatchItems] = useState<BatchImportItem[]>([]);
   const [isDragOver, setIsDragOver] = useState(false);
-  const [copiedScript, setCopiedScript] = useState<'tidy3d' | 'lumerical' | null>(null);
+  const [copiedScript, setCopiedScript] = useState<'tidy3d' | 'lumerical' | 'presim' | null>(null);
+  const [preSimPreviewTab, setPreSimPreviewTab] = useState<PreSimPreviewTab>('lsf');
+  const [jobSelectionOverrides, setJobSelectionOverrides] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    if (isOpen && initialTab) {
+      setActiveTab(initialTab);
+    }
+  }, [isOpen, initialTab]);
 
   // Built-in UHNA3 state
   const [widthUm, setWidthUm] = useState(3.5);
@@ -218,6 +238,38 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
     selectedBindConnId && connectionOptions.some((c) => c.conn.id === selectedBindConnId)
       ? selectedBindConnId
       : defaultUhna3ConnId;
+
+  const activeMaterialStack = useMemo(
+    () => params.chipMaterialStack ?? createDefaultChipMaterialStack(),
+    [params.chipMaterialStack],
+  );
+
+  const simRequirements = useMemo(() => {
+    void regVer;
+    return analyzeCircuitSimRequirements(circuit, activeMaterialStack, params.wavelengthNm ?? 1550);
+  }, [circuit, activeMaterialStack, params.wavelengthNm, regVer]);
+
+  const effectiveSelectedJobIds = useMemo(() => {
+    const anyMissing = simRequirements.some((r) => r.status !== 'verified');
+    return simRequirements
+      .filter((r) => {
+        if (r.jobId in jobSelectionOverrides) {
+          return jobSelectionOverrides[r.jobId];
+        }
+        return anyMissing ? r.status !== 'verified' : true;
+      })
+      .map((r) => r.jobId);
+  }, [simRequirements, jobSelectionOverrides]);
+
+  const preSimBundle = useMemo(() => {
+    void regVer;
+    return generatePreSimPackage(
+      circuit,
+      activeMaterialStack,
+      params,
+      effectiveSelectedJobIds,
+    );
+  }, [circuit, activeMaterialStack, params, effectiveSelectedJobIds, regVer]);
 
   const gapCurve = useMemo(() => sampleUhna3GapCurve(widthUm), [widthUm]);
   const alignCurve = useMemo(() => sampleUhna3AlignCurve(widthUm), [widthUm]);
@@ -496,13 +548,77 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
     setUploadStatus({ ok: false, msg: res.error ?? `Failed to parse "${fileName}".` });
   };
 
-  const handleFile = (file: File) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const text = typeof reader.result === 'string' ? reader.result : '';
-      ingestText(file.name, text);
-    };
-    reader.readAsText(file);
+  const readFileAsText = (file: File): Promise<{ name: string; content: string }> =>
+    new Promise((resolve) => {
+      const reader = new FileReader();
+      reader.onload = () => {
+        resolve({
+          name: file.name,
+          content: typeof reader.result === 'string' ? reader.result : '',
+        });
+      };
+      reader.onerror = () => resolve({ name: file.name, content: '' });
+      reader.readAsText(file);
+    });
+
+  const handleFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList);
+    if (files.length === 0) return;
+
+    const loaded = await Promise.all(files.map(readFileAsText));
+    const batch = parseAndAutoMatchBatch(loaded, circuit);
+
+    // Single file with no auto-match target keeps direct immediate ingest behavior
+    if (batch.length === 1 && !batch[0].autoMatchTarget) {
+      setBatchItems([]);
+      ingestText(loaded[0].name, loaded[0].content);
+      return;
+    }
+
+    // Multi-file drop OR auto-matched SimuView Pre-Sim output -> show batch review & 1-click apply
+    setBatchItems(batch);
+    const okCount = batch.filter((b) => b.parseResult.ok).length;
+    const matchedCount = batch.filter((b) => b.parseResult.ok && b.autoMatchTarget).length;
+    setUploadStatus({
+      ok: okCount > 0,
+      msg: `Parsed ${okCount}/${batch.length} files (${matchedCount} auto-matched to circuit targets). Review below and click Apply.`,
+    });
+  };
+
+  const handleApplyBatch = () => {
+    let registered = 0;
+    let bound = 0;
+    let lastId: string | null = null;
+
+    for (const item of batchItems) {
+      if (!item.parseResult.ok || !item.parseResult.model) continue;
+      const model = item.parseResult.model;
+      registerExternalCompactModel(model);
+      registered += 1;
+      lastId = model.id;
+
+      if (item.autoMatchTarget) {
+        if (item.autoMatchTarget.targetType === 'node') {
+          bindCompactModelToNode(item.autoMatchTarget.targetId, model.id);
+          bound += 1;
+        } else if (item.autoMatchTarget.targetType === 'transition') {
+          bindCompactModelToTransition(
+            item.autoMatchTarget.targetId,
+            item.autoMatchTarget.connectionEnd ?? 'end',
+            model.id,
+          );
+          bound += 1;
+        }
+      }
+    }
+
+    if (lastId) setSelectedModelId(lastId);
+    onApplyExternalBindings?.();
+    setBatchItems([]);
+    setUploadStatus({
+      ok: registered > 0,
+      msg: `Applied ${registered} compact model${registered === 1 ? '' : 's'} (${bound} auto-bound to circuit components/links).`,
+    });
   };
 
   const handleBindRole = (role: Exclude<TflnBindingRole, 'none'>, modelId: string | null) => {
@@ -523,6 +639,47 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
         text,
         'text/plain',
       );
+    }
+  };
+
+  const getPreSimPreviewPayload = (): { filename: string; content: string; mime: string } => {
+    switch (preSimPreviewTab) {
+      case 'manifest':
+        return {
+          filename: preSimBundle.manifestFilename,
+          content: preSimBundle.manifestJson,
+          mime: 'application/json',
+        };
+      case 'tidy3d':
+        return {
+          filename: preSimBundle.tidy3dFilename,
+          content: preSimBundle.tidy3dScript,
+          mime: 'text/plain',
+        };
+      case 'meep':
+        return {
+          filename: preSimBundle.meepFilename,
+          content: preSimBundle.meepScript,
+          mime: 'text/plain',
+        };
+      case 'lsf':
+      default:
+        return {
+          filename: preSimBundle.lsfFilename,
+          content: preSimBundle.lsfScript,
+          mime: 'text/plain',
+        };
+    }
+  };
+
+  const handleCopyPreSimPreview = async () => {
+    const payload = getPreSimPreviewPayload();
+    try {
+      await navigator.clipboard.writeText(payload.content);
+      setCopiedScript('presim');
+      window.setTimeout(() => setCopiedScript(null), 2000);
+    } catch {
+      triggerTextDownload(payload.filename, payload.content, payload.mime);
     }
   };
 
@@ -586,6 +743,19 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
           <button
             type="button"
             role="tab"
+            data-testid="ext-tab-presim"
+            aria-selected={activeTab === 'presim'}
+            className={`ext-tab-btn${activeTab === 'presim' ? ' is-active' : ''}`}
+            onClick={() => setActiveTab('presim')}
+          >
+            <Package size={13} />
+            <span>
+              Pre-Sim &amp; Manifest ({simRequirements.filter((r) => r.status !== 'verified').length})
+            </span>
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={activeTab === 'cosim'}
             className={`ext-tab-btn${activeTab === 'cosim' ? ' is-active' : ''}`}
             onClick={() => setActiveTab('cosim')}
@@ -629,20 +799,21 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
               onDrop={(e) => {
                 e.preventDefault();
                 setIsDragOver(false);
-                const f = e.dataTransfer.files?.[0];
-                if (f) handleFile(f);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  void handleFiles(e.dataTransfer.files);
+                }
               }}
             >
               <div className="ext-dropzone-left">
                 <Upload size={16} className="hud-accent-cyan" />
                 <div>
                   <div style={{ fontSize: 12.5, fontWeight: 600 }}>
-                    Drop Lumerical, Tidy3D, or Touchstone simulation exports
+                    Drop one or multiple Lumerical, Tidy3D, Meep, or Touchstone exports
                   </div>
                   <div className="ext-muted">
-                    Auto-parses <code>.dat</code> (INTERCONNECT N-port),{' '}
-                    <code>.s1p–.s4p</code> (Touchstone), <code>.json</code> (Tidy3D / SimuView),
-                    and <code>.csv/.txt</code> (FDE Mode, Far-Field NTFF, S-Params, Coupling Sweeps)
+                    Auto-parses <code>.dat</code>, <code>.s1p–.s4p</code>, <code>.json</code>, and{' '}
+                    <code>.csv/.txt</code> — automatically matches Pre-Sim outputs to circuit nodes
+                    &amp; fiber-to-chip links!
                   </div>
                 </div>
               </div>
@@ -653,21 +824,106 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                   onClick={() => fileInputRef.current?.click()}
                 >
                   <Upload size={13} />
-                  <span>Choose File</span>
+                  <span>Choose Files</span>
                 </button>
                 <input
                   ref={fileInputRef}
                   type="file"
+                  multiple
                   accept=".dat,.s1p,.s2p,.s3p,.s4p,.json,.csv,.txt"
                   style={{ display: 'none' }}
                   onChange={(e) => {
-                    const f = e.target.files?.[0];
-                    if (f) handleFile(f);
+                    if (e.target.files && e.target.files.length > 0) {
+                      void handleFiles(e.target.files);
+                    }
                     e.target.value = '';
                   }}
                 />
               </div>
             </div>
+
+            {/* Multi-File Batch Auto-Match Banner */}
+            {batchItems.length > 0 && (
+              <div className="presim-batch-list">
+                <div
+                  style={{
+                    display: 'flex',
+                    justifyContent: 'space-between',
+                    alignItems: 'center',
+                    gap: 8,
+                    marginBottom: 6,
+                    flexWrap: 'wrap',
+                  }}
+                >
+                  <strong style={{ fontSize: 12 }}>
+                    Batch Import Preview ({batchItems.length} file{batchItems.length === 1 ? '' : 's'})
+                  </strong>
+                  <div style={{ display: 'flex', gap: 6 }}>
+                    <button
+                      type="button"
+                      className="ext-mini-btn is-bound"
+                      data-testid="ext-apply-batch-btn"
+                      onClick={handleApplyBatch}
+                    >
+                      <CheckCircle2 size={11} /> Apply All Matched Results
+                    </button>
+                    <button
+                      type="button"
+                      className="ext-mini-btn"
+                      onClick={() => setBatchItems([])}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </div>
+                <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+                  {batchItems.map((item, idx) => (
+                    <div
+                      key={`${item.fileName}-${idx}`}
+                      className="hud-mono"
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        gap: 8,
+                        fontSize: 11,
+                        padding: '4px 6px',
+                        borderRadius: 5,
+                        background: 'rgba(15, 23, 42, 0.72)',
+                      }}
+                    >
+                      <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+                        {item.parseResult.ok ? (
+                          <CheckCircle2 size={12} style={{ color: '#34d399', flexShrink: 0 }} />
+                        ) : (
+                          <AlertTriangle size={12} style={{ color: '#f87171', flexShrink: 0 }} />
+                        )}
+                        <strong style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {item.fileName}
+                        </strong>
+                        <span className="ext-badge is-kind">{item.parseResult.detectedFormat}</span>
+                      </span>
+                      <span
+                        style={{
+                          color: item.matchedLabel
+                            ? '#34d399'
+                            : item.parseResult.ok
+                              ? '#94a3b8'
+                              : '#f87171',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {item.parseResult.ok
+                          ? item.matchedLabel
+                            ? `Auto-matched → ${item.matchedLabel}`
+                            : 'Library only (no target tag)'
+                          : item.parseResult.error ?? 'Parse failed'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
 
             {/* 1-Click Benchmark External Datasets */}
             <div className="ext-sample-row">
@@ -1037,6 +1293,213 @@ export const LumericalDataModal: React.FC<LumericalDataModalProps> = ({
                   <div className="ext-empty">Select a compact model to inspect QA &amp; bindings.</div>
                 )}
               </div>
+            </div>
+          </div>
+        )}
+
+        {/* TAB: Pre-Sim Package & Manifest Exporter */}
+        {activeTab === 'presim' && (
+          <div className="ext-tab-body">
+            {/* Readiness Checklist */}
+            <div className="ext-panel" style={{ marginBottom: 10 }}>
+              <div
+                className="ext-panel-title"
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}
+              >
+                <span>
+                  Circuit Simulation Readiness Checklist ({simRequirements.filter((r) => r.status === 'verified').length}/
+                  {simRequirements.length} verified · {effectiveSelectedJobIds.length} selected for export)
+                </span>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <button
+                    type="button"
+                    className="ext-mini-btn"
+                    onClick={() => {
+                      const next: Record<string, boolean> = {};
+                      for (const r of simRequirements) next[r.jobId] = r.status !== 'verified';
+                      setJobSelectionOverrides(next);
+                    }}
+                  >
+                    Select Missing
+                  </button>
+                  <button
+                    type="button"
+                    className="ext-mini-btn"
+                    onClick={() => {
+                      const next: Record<string, boolean> = {};
+                      for (const r of simRequirements) next[r.jobId] = true;
+                      setJobSelectionOverrides(next);
+                    }}
+                  >
+                    Select All
+                  </button>
+                </div>
+              </div>
+
+              {simRequirements.length === 0 ? (
+                <div className="ext-empty">
+                  No optical components or transitions found in the active circuit.
+                </div>
+              ) : (
+                <div style={{ overflowX: 'auto' }}>
+                  <table className="presim-table">
+                    <thead>
+                      <tr>
+                        <th style={{ width: 28 }}>Run</th>
+                        <th>Component / Interface</th>
+                        <th>Solver</th>
+                        <th>Status</th>
+                        <th>Expected Drop-Back File</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {simRequirements.map((req) => {
+                        const checked = effectiveSelectedJobIds.includes(req.jobId);
+                        return (
+                          <tr key={req.jobId}>
+                            <td>
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                aria-label={`Include ${req.label} in pre-sim package`}
+                                onChange={(e) =>
+                                  setJobSelectionOverrides((prev) => ({
+                                    ...prev,
+                                    [req.jobId]: e.target.checked,
+                                  }))
+                                }
+                              />
+                            </td>
+                            <td>
+                              <div style={{ fontWeight: 600 }}>{req.label}</div>
+                              <div className="ext-muted hud-mono" style={{ fontSize: 10 }}>
+                                {req.partNumber} · {req.targetType}
+                              </div>
+                            </td>
+                            <td className="hud-mono">
+                              <span className="ext-badge is-kind">{req.recommendedSolver}</span>
+                            </td>
+                            <td>
+                              {req.status === 'verified' ? (
+                                <span
+                                  className="presim-badge-ok"
+                                  title={req.boundModelLabel ?? 'Verified compact model bound'}
+                                >
+                                  Verified
+                                </span>
+                              ) : (
+                                <span className="presim-badge-warn">
+                                  {req.status === 'stale' ? 'Stale' : 'Needs Sim'}
+                                </span>
+                              )}
+                            </td>
+                            <td className="hud-mono" style={{ fontSize: 10.5, color: '#7dd3fc' }}>
+                              {req.expectedOutputFile}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+
+            {/* Download Buttons + Live Code Preview */}
+            <div className="ext-panel">
+              <div
+                className="ext-panel-title"
+                style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 6 }}
+              >
+                <span>Turnkey External Pre-Sim Package ({preSimBundle.jobs.length} jobs)</span>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                  <button
+                    type="button"
+                    className="ext-mini-btn is-bound"
+                    onClick={() =>
+                      triggerTextDownload(
+                        preSimBundle.manifestFilename,
+                        preSimBundle.manifestJson,
+                        'application/json',
+                      )
+                    }
+                  >
+                    <Download size={11} /> Manifest (.json)
+                  </button>
+                  <button
+                    type="button"
+                    className="ext-mini-btn is-bound"
+                    onClick={() =>
+                      triggerTextDownload(
+                        preSimBundle.lsfFilename,
+                        preSimBundle.lsfScript,
+                        'text/plain',
+                      )
+                    }
+                  >
+                    <Download size={11} /> Lumerical (.lsf)
+                  </button>
+                  <button
+                    type="button"
+                    className="ext-mini-btn is-bound"
+                    onClick={() =>
+                      triggerTextDownload(
+                        preSimBundle.tidy3dFilename,
+                        preSimBundle.tidy3dScript,
+                        'text/plain',
+                      )
+                    }
+                  >
+                    <Download size={11} /> Tidy3D (.py)
+                  </button>
+                  <button
+                    type="button"
+                    className="ext-mini-btn is-bound"
+                    onClick={() =>
+                      triggerTextDownload(
+                        preSimBundle.meepFilename,
+                        preSimBundle.meepScript,
+                        'text/plain',
+                      )
+                    }
+                  >
+                    <Download size={11} /> Meep (.py)
+                  </button>
+                  <button
+                    type="button"
+                    className="ext-mini-btn"
+                    onClick={handleCopyPreSimPreview}
+                  >
+                    <Copy size={11} /> {copiedScript === 'presim' ? 'Copied!' : 'Copy Script'}
+                  </button>
+                </div>
+              </div>
+
+              <div className="presim-code-tabs" role="tablist">
+                {(
+                  [
+                    { id: 'manifest', label: 'Manifest JSON' },
+                    { id: 'lsf', label: 'Lumerical .lsf' },
+                    { id: 'tidy3d', label: 'Tidy3D .py' },
+                    { id: 'meep', label: 'Meep .py' },
+                  ] as Array<{ id: PreSimPreviewTab; label: string }>
+                ).map((t) => (
+                  <button
+                    key={t.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={preSimPreviewTab === t.id}
+                    className={`ext-mini-btn${preSimPreviewTab === t.id ? ' is-bound' : ''}`}
+                    onClick={() => setPreSimPreviewTab(t.id)}
+                  >
+                    {t.label}
+                  </button>
+                ))}
+              </div>
+
+              <pre className="ext-code-block" style={{ maxHeight: 240 }}>
+                {getPreSimPreviewPayload().content}
+              </pre>
             </div>
           </div>
         )}

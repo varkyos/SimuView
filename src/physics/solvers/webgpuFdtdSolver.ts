@@ -17,6 +17,7 @@ import fdtd3dWgsl from './fdtd3d.wgsl?raw';
 import {
   buildCpml1dProfile,
   buildFdtd3dGeometry,
+  buildFdtd3dGeometryFromEmScene,
   compute3dNtffAndMetrics,
   extract2dMetalSlice,
   extract2dRefractiveSlice,
@@ -24,6 +25,7 @@ import {
   type Fdtd3dGridSpec,
   type FdtdSliceAxis,
 } from './fdtd3dGeometry';
+import type { EmSceneObject } from './emSceneModel';
 import type { ChipMaterialStack } from '../materials/materialLibrary';
 import type { FdtdLabConfig, FdtdNtffResult } from './fdtdEmitterSolver';
 import {
@@ -54,6 +56,14 @@ export interface Fdtd3dSliceFrame {
   stepCount: number;
 }
 
+export interface FdtdConvergenceSample {
+  step: number;
+  timeFs: number;
+  energy: number;
+  energyDb: number;
+  peakSliceEz: number;
+}
+
 export interface FdtdAsyncLoopOptions {
   targetSteps: number;
   batchSize?: number;
@@ -64,6 +74,7 @@ export interface FdtdAsyncLoopOptions {
   };
   onBatchSubmitted?: (stepCount: number, energy: number) => void;
   onSliceReady?: (frame: Fdtd3dSliceFrame) => void;
+  onConvergenceUpdate?: (history: FdtdConvergenceSample[]) => void;
   onComplete?: (stepCount: number) => void;
   onDiverged?: (energy: number) => void;
 }
@@ -72,8 +83,9 @@ const STEPS_PER_SUBMIT = 50;
 const SLICE_READBACK_INTERVAL = 100;
 const STABILITY_CHECK_INTERVAL = 200;
 const ENERGY_DIVERGENCE_LIMIT = 1e12;
-const SIM_PARAMS_WORDS = 24;
+const SIM_PARAMS_WORDS = 28;
 const SIM_PARAMS_BYTES = SIM_PARAMS_WORDS * 4;
+const MAX_CONVERGENCE_SAMPLES = 400;
 
 export class WebGpuFdtd3dSolver {
   public static readonly STEPS_PER_SUBMIT = STEPS_PER_SUBMIT;
@@ -168,6 +180,7 @@ export class WebGpuFdtd3dSolver {
   private pipeEnergyGuard!: { getBindGroupLayout(i: number): unknown };
   private pipeAdePre!: { getBindGroupLayout(i: number): unknown };
   private pipeAdePost!: { getBindGroupLayout(i: number): unknown };
+  private pipeFaceBc!: { getBindGroupLayout(i: number): unknown };
 
   private bgUpdateH0!: unknown;
   private bgUpdateH1!: unknown;
@@ -189,6 +202,7 @@ export class WebGpuFdtd3dSolver {
   private bgAdePre!: unknown;
   private bgAdePost0!: unknown;
   private bgAdePost1!: unknown;
+  private bgFaceBc!: unknown;
 
   // Uniform CPU staging buffers (single-step 96 B + 50-step batched 4,800 B)
   private readonly paramsData = new ArrayBuffer(SIM_PARAMS_BYTES);
@@ -202,7 +216,11 @@ export class WebGpuFdtd3dSolver {
   private asyncScheduler: AsyncMacrotaskScheduler | null = null;
   private asyncLoopActive = false;
   private latestSliceFrame: Fdtd3dSliceFrame | null = null;
+  private latestPeakSliceEz = 0;
+  private peakEnergyRef = 1e-12;
+  private convergenceHistory: FdtdConvergenceSample[] = [];
   private onSliceReadyCallback: ((frame: Fdtd3dSliceFrame) => void) | null = null;
+  private onConvergenceUpdateCallback: ((history: FdtdConvergenceSample[]) => void) | null = null;
   private onDivergedCallback: ((energy: number) => void) | null = null;
 
   // Cached DFT plane arrays on CPU (populated only on explicit NTFF readback)
@@ -216,6 +234,7 @@ export class WebGpuFdtd3dSolver {
     config: FdtdLabConfig,
     grid: Fdtd3dGridSpec,
     materialStack?: ChipMaterialStack,
+    emSceneObjects?: EmSceneObject[],
   ) {
     if (!ctx.available || !ctx.device) {
       throw new Error('WebGPU device is not available for 3D FDTD solver.');
@@ -223,7 +242,10 @@ export class WebGpuFdtd3dSolver {
     this.ctx = ctx;
     this.device = ctx.device;
     this.config = { ...config };
-    this.geom = buildFdtd3dGeometry(config, grid, materialStack);
+    this.geom =
+      emSceneObjects && emSceneObjects.length > 0
+        ? buildFdtd3dGeometryFromEmScene(emSceneObjects, config, grid, materialStack)
+        : buildFdtd3dGeometry(config, grid, materialStack);
     this.compilePipelines();
     this.allocateAndUpload();
   }
@@ -271,6 +293,7 @@ export class WebGpuFdtd3dSolver {
     this.pipeEnergyGuard = mk('computeEnergyGuard');
     this.pipeAdePre = mk('adeSaveOldE');
     this.pipeAdePost = mk('adeFinalizeAndAdvance');
+    this.pipeFaceBc = mk('applyFaceBoundaries');
   }
 
   private allocateAndUpload(): void {
@@ -689,6 +712,12 @@ export class WebGpuFdtd3dSolver {
       this.bufAdeEold,
     ]);
     this.bgAdePost1 = bg(this.pipeAdePost, 1, [this.bufAdeState]);
+    this.bgFaceBc = bg(this.pipeFaceBc, 0, [
+      this.bufSimParams,
+      this.bufEx,
+      this.bufEy,
+      this.bufEz,
+    ]);
   }
 
   private fillParamsInto(
@@ -732,6 +761,10 @@ export class WebGpuFdtd3dSolver {
     f32[wordOffset + 21] = this.geom.pulseParams.t0Steps;
     f32[wordOffset + 22] = this.geom.pulseParams.tauSteps;
     u32[wordOffset + 23] = this.geom.metalVoxelCount;
+    u32[wordOffset + 24] = this.geom.bcBitfield ?? 0;
+    u32[wordOffset + 25] = 0;
+    u32[wordOffset + 26] = 0;
+    u32[wordOffset + 27] = 0;
   }
 
   private writeParamsUniform(
@@ -881,6 +914,12 @@ export class WebGpuFdtd3dSolver {
           passE.dispatchWorkgroups(wgAde, 1, 1);
         }
 
+        if ((this.geom.bcBitfield ?? 0) !== 0) {
+          passE.setPipeline(this.pipeFaceBc);
+          passE.setBindGroup(0, this.bgFaceBc);
+          passE.dispatchWorkgroups(wgX, wgY, wgZ);
+        }
+
         passE.setPipeline(this.pipeInjectSource);
         passE.setBindGroup(0, this.bgSource);
         passE.dispatchWorkgroups(wgSrcX, wgSrcY, 1);
@@ -952,7 +991,7 @@ export class WebGpuFdtd3dSolver {
         );
       }
       if (pendingEnergySlot) {
-        this.kickAsyncEnergyReadback(pendingEnergySlot);
+        this.kickAsyncEnergyReadback(pendingEnergySlot, endStep);
       }
     }
 
@@ -994,13 +1033,19 @@ export class WebGpuFdtd3dSolver {
         metalSlice,
         stepCount: capturedStep,
       };
+      let peakEz = 0;
+      for (let i = 0; i < fieldData.length; i += 1) {
+        const a = Math.abs(fieldData[i]);
+        if (a > peakEz) peakEz = a;
+      }
+      this.latestPeakSliceEz = peakEz;
       this.latestSliceFrame = frame;
       this.onSliceReadyCallback?.(frame);
     })();
     this.sliceStagingRing.markInFlight(slot, promise);
   }
 
-  private kickAsyncEnergyReadback(slot: DoubleBufferedStagingSlot): void {
+  private kickAsyncEnergyReadback(slot: DoubleBufferedStagingSlot, capturedStep: number): void {
     const promise = (async () => {
       await slot.buffer.mapAsync(GPU_MAP_READ);
       if (this.isDisposed()) {
@@ -1023,6 +1068,21 @@ export class WebGpuFdtd3dSolver {
       }
       slot.buffer.unmap();
       this.lastEnergy = sum;
+      if (Number.isFinite(sum)) {
+        if (sum > this.peakEnergyRef) this.peakEnergyRef = sum;
+        const energyDb = 10 * Math.log10(Math.max(1e-18, sum / Math.max(1e-18, this.peakEnergyRef)));
+        this.convergenceHistory.push({
+          step: capturedStep,
+          timeFs: capturedStep * this.geom.courant.dtFs,
+          energy: sum,
+          energyDb,
+          peakSliceEz: this.latestPeakSliceEz,
+        });
+        if (this.convergenceHistory.length > MAX_CONVERGENCE_SAMPLES) {
+          this.convergenceHistory.shift();
+        }
+        this.onConvergenceUpdateCallback?.(this.convergenceHistory.slice());
+      }
       if (!Number.isFinite(sum) || sum > ENERGY_DIVERGENCE_LIMIT) {
         this.diverged = true;
         this.stopAsyncLoop();
@@ -1031,6 +1091,10 @@ export class WebGpuFdtd3dSolver {
       }
     })();
     this.energyStagingRing.markInFlight(slot, promise);
+  }
+
+  public getConvergenceHistory(): FdtdConvergenceSample[] {
+    return this.convergenceHistory.slice();
   }
 
   public getLatestSlice(): Fdtd3dSliceFrame | null {
@@ -1051,6 +1115,7 @@ export class WebGpuFdtd3dSolver {
 
     const batchSize = Math.max(1, options.batchSize ?? STEPS_PER_SUBMIT);
     this.onSliceReadyCallback = options.onSliceReady ?? null;
+    this.onConvergenceUpdateCallback = options.onConvergenceUpdate ?? null;
     this.onDivergedCallback = options.onDiverged ?? null;
     this.asyncLoopActive = true;
     const scheduler = createAsyncMacrotaskScheduler();
@@ -1097,6 +1162,7 @@ export class WebGpuFdtd3dSolver {
       this.asyncScheduler = null;
     }
     this.onSliceReadyCallback = null;
+    this.onConvergenceUpdateCallback = null;
     this.onDivergedCallback = null;
   }
 

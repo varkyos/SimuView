@@ -1,16 +1,21 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { FarFieldMonitor } from './components/FarFieldMonitor';
 import { HudOverlay } from './components/HudOverlay';
-import { LumericalDataModal } from './components/LumericalDataModal';
+import { LumericalDataModal, type StudioTab } from './components/LumericalDataModal';
 import { ManualModal } from './components/ManualModal';
 import { MathInspectorModal } from './components/MathInspectorModal';
 import { NodeQuickInspector3D } from './components/NodeQuickInspector3D';
 import { PhysicsLabWorkspace, type PhysicsLabTab } from './components/PhysicsLabWorkspace';
+import {
+  ProjectHubModal,
+  shouldShowProjectHubOnStartup,
+} from './components/ProjectHubModal';
 import { TaskManagerPanel } from './components/TaskManagerPanel';
 import { TflnChipModal } from './components/TflnChipModal';
 import { WorkspaceSwitcher, type WorkspaceMode } from './components/WorkspaceSwitcher';
 import { taskManager } from './utils/taskManager';
 import {
+  CIRCUIT_PRESETS,
   compileCircuitToScene,
   DEFAULT_CIRCUIT_ID,
   getCircuitPreset,
@@ -93,6 +98,10 @@ export function App() {
   const [draftCircuit, setDraftCircuit] = useState<SimuViewCircuit>(activeCircuit);
   const [mathOpen, setMathOpen] = useState(false);
   const [lumericalOpen, setLumericalOpen] = useState(false);
+  const [lumericalInitialTab, setLumericalInitialTab] = useState<StudioTab>('import');
+  const [projectHubOpen, setProjectHubOpen] = useState<boolean>(() =>
+    shouldShowProjectHubOnStartup(),
+  );
   const [manualOpen, setManualOpen] = useState(false);
   const [presentationMode, setPresentationMode] = useState(false);
   const [selectedNodeId3D, setSelectedNodeId3D] = useState<string | null>(null);
@@ -819,13 +828,24 @@ export function App() {
     setTflnConsoleOpen(true);
   }, [handleUpdateParams]);
 
+  const openExternalStudio = useCallback((tab: StudioTab) => {
+    setLumericalInitialTab(tab);
+    setLumericalOpen(true);
+  }, []);
+
+  const projectHubPresets = useMemo(
+    () =>
+      CIRCUIT_PRESETS.map((p) => ({
+        id: p.id,
+        name: p.name,
+        description: p.description,
+      })),
+    [],
+  );
+
   const topbarCircuitName = workspaceMode === 'designer' ? draftCircuit.name : activeCircuit.name;
   const topbarPartCount =
     workspaceMode === 'designer' ? draftCircuit.nodes.length : activeCircuit.nodes.length;
-  const isTflnActive =
-    compiled.hasOpaChip &&
-    state.params.outputMode === 'opa' &&
-    state.params.opaArchitecture === 'tfln-4x4';
   const showTopBar = !(presentationMode && workspaceMode === '3d');
 
   return (
@@ -837,15 +857,14 @@ export function App() {
           circuitName={topbarCircuitName}
           circuitPartCount={topbarPartCount}
           wavelengthNm={state.params.wavelengthNm}
-          isTflnActive={isTflnActive}
           coSimStatus={coSimStatus}
           coSimProgress={coSimProgress}
           lastCoSimReport={lastCoSimReport}
           onRunFullCoSim={handleRunFullCoSim}
-          onOpenExternalData={() => setLumericalOpen(true)}
+          onOpenExternalData={() => openExternalStudio('import')}
           onOpenMath={() => setMathOpen(true)}
           onOpenManual={() => setManualOpen(true)}
-          onOpenTflnConsole={handleOpenTflnConsole}
+          onOpenProjectHub={() => setProjectHubOpen(true)}
           floatingFarFieldOpen={floatingFarFieldOpen}
           onToggleFloatingFarField={() => setFloatingFarFieldOpen((open) => !open)}
           onCapturePng={handleCapturePng}
@@ -972,6 +991,7 @@ export function App() {
           onOpenDesigner={() => setWorkspaceMode('designer')}
           onOpenFarField={() => setWorkspaceMode('farfield')}
           onPlaceFdtdBoxIn3D={handlePlaceFdtdBoxIn3D}
+          onOpenPreSimStudio={() => openExternalStudio('presim')}
         />
       ) : (
         <div
@@ -1003,10 +1023,11 @@ export function App() {
           circuit={activeCircuit}
           solverResult={solverResult}
           onClose={() => setSelectedNodeId3D(null)}
-          onOpenLumerical={() => setLumericalOpen(true)}
+          onOpenLumerical={() => openExternalStudio('import')}
           onOpenMath={() => setMathOpen(true)}
           onOpenDesigner={() => setWorkspaceMode('designer')}
           onOpenPhysicsLab={handleOpenPhysicsLabForNode}
+          onOpenTflnConsole={handleOpenTflnConsole}
         />
       )}
       <MathInspectorModal
@@ -1016,6 +1037,7 @@ export function App() {
       />
       <LumericalDataModal
         isOpen={lumericalOpen}
+        initialTab={lumericalInitialTab}
         circuit={activeCircuit}
         params={state.params}
         solverResult={solverResult}
@@ -1024,6 +1046,35 @@ export function App() {
         onApplyExternalBindings={handleApplyExternalTflnBindings}
         onUpdateParams={handleUpdateParams}
         onClose={() => setLumericalOpen(false)}
+      />
+      <ProjectHubModal
+        open={projectHubOpen}
+        activeWorkspace={workspaceMode}
+        activeCircuitName={topbarCircuitName}
+        presets={projectHubPresets}
+        activePresetId={activeCircuit.id}
+        onSelectWorkspace={(m) => {
+          setWorkspaceMode(m);
+          setProjectHubOpen(false);
+        }}
+        onSelectPreset={(presetId) => {
+          swapToPreset(presetId);
+          if (presetId === 'tfln-4x4-bench') {
+            handleUpdateParams({
+              outputMode: 'opa',
+              opaArchitecture: 'tfln-4x4',
+            });
+          }
+        }}
+        onOpenPreSimStudio={() => {
+          setProjectHubOpen(false);
+          openExternalStudio('presim');
+        }}
+        onOpenImportStudio={() => {
+          setProjectHubOpen(false);
+          openExternalStudio('import');
+        }}
+        onClose={() => setProjectHubOpen(false)}
       />
       <ManualModal
         isOpen={manualOpen}

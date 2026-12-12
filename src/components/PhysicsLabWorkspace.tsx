@@ -17,11 +17,13 @@ import {
   Activity,
   AlertTriangle,
   ArrowRight,
+  Box,
   Check,
   Cpu,
   Crop,
   Download,
   FastForward,
+  Film,
   FlaskConical,
   Layers,
   Link2,
@@ -34,6 +36,7 @@ import {
   Sliders,
   Sparkles,
   Target,
+  TrendingUp,
   Unlink,
   Waves,
   Zap,
@@ -41,6 +44,7 @@ import {
 import { getCatalogItem } from '../catalog';
 import { resolveNodePhysics } from '../catalog/skinPresets';
 import type { CircuitNode, SimuViewCircuit } from '../circuit';
+import { triggerTextDownload } from '../circuit/labExports';
 import type { CanonicalCompactModel, TflnBindingRole } from '../physics/cosim/compactModel';
 import {
   bindCompactModelToNode,
@@ -63,6 +67,7 @@ import {
   buildFdtdLabCompactModel,
   buildFdtdSMatrixModel,
 } from '../physics/cosim/labModelBuilders';
+import { generatePreSimFromEmScene } from '../physics/cosim/preSimPackageGenerator';
 import { publishFieldOverlay } from '../physics/cosim/fieldOverlayStore';
 import {
   createDefaultChipMaterialStack,
@@ -72,6 +77,12 @@ import {
   getMaterialLibraryVersion,
   subscribeMaterialLibrary,
 } from '../physics/materials/materialLibrary';
+import {
+  buildEmSceneFromContext,
+  type EmSceneObject,
+  type EmSolverRegionObject,
+  type EmSweepParamKey,
+} from '../physics/solvers/emSceneModel';
 import { PRIMITIVE_SPECS } from '../physics/primitives';
 import {
   solveSpectrumSweep,
@@ -128,16 +139,21 @@ import {
 import {
   WebGpuFdtd3dSolver,
   type Fdtd3dSliceFrame,
+  type FdtdConvergenceSample,
 } from '../physics/solvers/webgpuFdtdSolver';
 import { computeFdtdBoxFitPreset } from '../scene/hardware/fibersAndChip';
 import type { FdtdFitPreset, OpticalParams, OpticalTelemetry } from '../types/optics';
 import { sampleColormapRgb } from '../utils/farFieldRenderer';
+import { encodeFramesToGif } from '../utils/gifEncoder';
 import { formatEta, taskManager } from '../utils/taskManager';
+import { EmCadWorkbenchPanel } from './EmCadWorkbenchPanel';
+import { EmSweepPanel } from './EmSweepPanel';
 import { FdtdConfirmModal } from './FdtdConfirmModal';
 import { FdtdStoreResultsModal } from './FdtdStoreResultsModal';
 import { FdtdMemoryBar } from './FdtdMemoryBar';
+import { InteractiveChartCanvas } from './InteractiveChartCanvas';
 
-export type PhysicsLabTab = 'fde' | 'bpm' | 'fdtd' | 'circuit';
+export type PhysicsLabTab = 'fde' | 'bpm' | 'fdtd' | 'circuit' | 'cad' | 'sweep';
 
 export interface PhysicsLabWorkspaceProps {
   initialTab?: PhysicsLabTab;
@@ -153,6 +169,7 @@ export interface PhysicsLabWorkspaceProps {
   onOpenDesigner: () => void;
   onOpenFarField: () => void;
   onPlaceFdtdBoxIn3D?: () => void;
+  onOpenPreSimStudio?: () => void;
 }
 
 type LabLinkTarget =
@@ -362,6 +379,7 @@ export function PhysicsLabWorkspace({
   onLoadPreset,
   onOpenDesigner,
   onPlaceFdtdBoxIn3D,
+  onOpenPreSimStudio,
 }: PhysicsLabWorkspaceProps) {
   const [activeTab, setActiveTab] = useState<PhysicsLabTab>(initialTab);
   useEffect(() => {
@@ -588,6 +606,12 @@ export function PhysicsLabWorkspace({
   const [storeModalOpen, setStoreModalOpen] = useState(false);
   const [gpuRecoveryBanner, setGpuRecoveryBanner] = useState<string | null>(null);
   const [gpuRunRevision, setGpuRunRevision] = useState(0);
+  const [activeCustomEmScene, setActiveCustomEmScene] = useState<EmSceneObject[] | null>(null);
+  const [fdtdConvergence, setFdtdConvergence] = useState<FdtdConvergenceSample[]>([]);
+  const [liveSliceFrame, setLiveSliceFrame] = useState<Fdtd3dSliceFrame | null>(null);
+  const [sliceHistory, setSliceHistory] = useState<Fdtd3dSliceFrame[]>([]);
+  const [sliceScrubIdx, setSliceScrubIdx] = useState<number | null>(null);
+  const [exportingGif, setExportingGif] = useState(false);
 
   const fdtdSolverRef = useRef<CalibratedFdtdSolver | null>(null);
   const webgpuSolverRef = useRef<WebGpuFdtd3dSolver | null>(null);
@@ -2208,11 +2232,15 @@ export function PhysicsLabWorkspace({
 
       if (fdtdEngine === 'webgpu-3d' && webgpuCtx?.available && webgpuCtx.device) {
         try {
+          setFdtdConvergence([]);
+          setSliceHistory([]);
+          setSliceScrubIdx(null);
           const gpuSolver = new WebGpuFdtd3dSolver(
             webgpuCtx,
             fdtdConfig,
             gridToRun,
             activeMaterialStack,
+            activeCustomEmScene && activeCustomEmScene.length > 0 ? activeCustomEmScene : undefined,
           );
           webgpuSolverRef.current = gpuSolver;
           const initSteps = isBroadbandPulse ? 340 : 180;
@@ -2232,7 +2260,12 @@ export function PhysicsLabWorkspace({
             gpuSolver.readDftAndExtractNtff(clampedFreqBin),
           ]);
           setFdtdNtff(ntff);
-          if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+          setFdtdConvergence(gpuSolver.getConvergenceHistory());
+          if (sliceFrame) {
+            setLiveSliceFrame(sliceFrame);
+            setSliceHistory([sliceFrame]);
+            draw3dSliceFrame(sliceFrame, ntff);
+          }
           setFdtdPlaying(true);
           syncFdtdTask('running', gpuSolver.stepCount, target, false);
           setGpuRunRevision((r) => r + 1);
@@ -2285,6 +2318,7 @@ export function PhysicsLabWorkspace({
       clampedFreqBin,
       courant3d.dtFs,
       activeMaterialStack,
+      activeCustomEmScene,
       draw3dSliceFrame,
       drawFdtdAndNtff,
       flashNotice,
@@ -2376,9 +2410,15 @@ export function PhysicsLabWorkspace({
         getSliceConfig: () => sliceConfigRef.current,
         onSliceReady: (sliceFrame) => {
           if (cancelled || fdtdCancelledRef.current) return;
+          setLiveSliceFrame(sliceFrame);
+          setSliceHistory((prev) => [...prev.slice(-23), sliceFrame]);
           if (fdtdNtffRef.current) {
             draw3dSliceFrame(sliceFrame, fdtdNtffRef.current);
           }
+        },
+        onConvergenceUpdate: (history) => {
+          if (cancelled || fdtdCancelledRef.current) return;
+          setFdtdConvergence(history);
         },
         onBatchSubmitted: (stepCount) => {
           if (cancelled || fdtdCancelledRef.current) return;
@@ -2408,7 +2448,12 @@ export function PhysicsLabWorkspace({
               ]);
               if (cancelled || fdtdCancelledRef.current) return;
               setFdtdNtff(ntff);
-              if (sliceFrame) draw3dSliceFrame(sliceFrame, ntff);
+              setFdtdConvergence(gpuSolver.getConvergenceHistory());
+              if (sliceFrame) {
+                setLiveSliceFrame(sliceFrame);
+                setSliceHistory((prev) => [...prev.slice(-23), sliceFrame]);
+                draw3dSliceFrame(sliceFrame, ntff);
+              }
               setFdtdPlaying(false);
               syncFdtdTask('completed', stepCount, fdtdTargetStepsRef.current, false);
               setStoreModalOpen(true);
@@ -2450,6 +2495,37 @@ export function PhysicsLabWorkspace({
       const ntff = solver.extractNtffAndMetrics(isBroadbandPulse ? clampedFreqBin : 0);
       if (frame % 4 === 0 || reachedTarget) {
         setFdtdNtff(ntff);
+        // Record CPU 2D convergence + rolling slice snapshot for scrubber & GIF export
+        let sumE2 = 0;
+        let peakAbs = 0;
+        for (let i = 0; i < solver.ez.length; i += 1) {
+          const e = solver.ez[i];
+          sumE2 += e * e;
+          const a = Math.abs(e);
+          if (a > peakAbs) peakAbs = a;
+        }
+        const energy = sumE2 / Math.max(1, solver.ez.length);
+        const sample: FdtdConvergenceSample = {
+          step: solver.stepCount,
+          timeFs: solver.stepCount * courant3d.dtFs,
+          energy,
+          energyDb: 10 * Math.log10(Math.max(1e-12, energy)),
+          peakSliceEz: peakAbs,
+        };
+        setFdtdConvergence((prev) => [...prev.slice(-399), sample]);
+
+        const snap: Fdtd3dSliceFrame = {
+          axis: 'xy',
+          sliceIndex: 0,
+          width: solver.nx,
+          height: solver.ny,
+          fieldData: new Float32Array(fdtdDisplay === 'ez' ? solver.ez : solver.intensityAvg),
+          nSlice: new Float32Array(solver.nMap),
+          metalSlice: new Uint8Array(solver.metalMap),
+          stepCount: solver.stepCount,
+        };
+        setLiveSliceFrame(snap);
+        setSliceHistory((prev) => [...prev.slice(-23), snap]);
       }
       drawFdtdAndNtff(solver, ntff);
       if (reachedTarget) {
@@ -3095,6 +3171,239 @@ export function PhysicsLabWorkspace({
 
   const mode0 = fdeSolution.modes[0];
 
+  // ── 5. Modular EM CAD Objects Tree & Sweep Callbacks ──────────────────────
+  const selectedTargetNode = useMemo<CircuitNode | null>(() => {
+    if (selectedTarget.kind !== 'node') return null;
+    return activeCircuit.nodes.find((n) => n.id === selectedTarget.nodeId) ?? null;
+  }, [selectedTarget, activeCircuit.nodes]);
+
+  const [emObjects, setEmObjects] = useState<EmSceneObject[]>(() =>
+    buildEmSceneFromContext({
+      materialStack: activeMaterialStack,
+      wavelengthNm: params.wavelengthNm,
+      targetNode: focusNode ?? null,
+      fdtdBox3D: params.fdtdBox3D,
+    }),
+  );
+  const [selectedEmObjId, setSelectedEmObjId] = useState<string | null>(
+    () => emObjects.find((o) => o.kind === 'solver-region')?.id ?? emObjects[0]?.id ?? null,
+  );
+
+  const handleSyncEmSceneFromSetup = useCallback(() => {
+    const next = buildEmSceneFromContext({
+      materialStack: activeMaterialStack,
+      wavelengthNm: params.wavelengthNm,
+      targetNode: selectedTargetNode,
+      fdtdBox3D: params.fdtdBox3D,
+    });
+    setEmObjects(next);
+    setSelectedEmObjId(next.find((o) => o.kind === 'solver-region')?.id ?? next[0]?.id ?? null);
+    flashNotice('Synchronized EM Objects Tree from active 3D Chip Stack & Setup');
+  }, [activeMaterialStack, params.wavelengthNm, selectedTargetNode, params.fdtdBox3D, flashNotice]);
+
+  const handleRunCadInFdtd = useCallback(() => {
+    const region = emObjects.find(
+      (o): o is EmSolverRegionObject => o.kind === 'solver-region' && o.enabled,
+    );
+    setActiveCustomEmScene(emObjects);
+    if (region) {
+      onUpdateParams({
+        fdtdBox3D: {
+          enabled: true,
+          centerXUm: region.xUm,
+          centerYUm: region.yUm,
+          centerZUm: region.zUm,
+          sizeXUm: region.spanXUm,
+          sizeYUm: region.spanYUm,
+          sizeZUm: region.spanZUm,
+          fitPreset: 'core-cladding',
+        },
+      });
+      setFdtdConfig((c) => ({
+        ...c,
+        roi: {
+          centerXUm: region.xUm,
+          centerYUm: region.yUm,
+          widthUm: region.spanXUm,
+          heightUm: region.spanYUm,
+        },
+      }));
+    }
+    setActiveTab('fdtd');
+    flashNotice(`Loaded Custom EM CAD Tree (${emObjects.length} objects) into 3D FDTD`);
+  }, [emObjects, onUpdateParams, flashNotice]);
+
+  const handleRunCadInFde = useCallback(() => {
+    const region = emObjects.find(
+      (o): o is EmSolverRegionObject => o.kind === 'solver-region' && o.enabled,
+    );
+    if (region) {
+      setFdeConfig((c) => ({
+        ...c,
+        roi: {
+          centerXUm: region.zUm,
+          centerYUm: region.yUm,
+          widthUm: Math.max(1.2, region.spanZUm),
+          heightUm: Math.max(1.2, region.spanYUm),
+        },
+      }));
+    }
+    setActiveTab('fde');
+    flashNotice('Transferred EM CAD Cross-Section Region to 2D FDE');
+  }, [emObjects, flashNotice]);
+
+  const handleExportEmScenePreSim = useCallback(() => {
+    const bundle = generatePreSimFromEmScene(emObjects, activeMaterialStack, params);
+    triggerTextDownload(bundle.manifestFilename, bundle.manifestJson, 'application/json');
+    triggerTextDownload(bundle.lsfFilename, bundle.lsfScript, 'text/plain');
+    flashNotice(`Exported Custom EM Tree Pre-Sim (${bundle.manifestFilename} + ${bundle.lsfFilename})`);
+  }, [emObjects, activeMaterialStack, params, flashNotice]);
+
+  const handleApplySweepOptimum = useCallback(
+    (paramKey: EmSweepParamKey, optimalValue: number) => {
+      if (paramKey === 'coreWidthUm') {
+        setFdeConfig((c) => ({ ...c, coreWidthUm: optimalValue }));
+        if (selectedTargetNode) {
+          onUpdateCircuitNode(selectedTargetNode.id, {
+            params: {
+              ...(selectedTargetNode.params ?? {}),
+              coreWidthUm: optimalValue,
+              widthUm: optimalValue,
+            },
+          });
+        }
+      } else if (paramKey === 'coreThicknessUm') {
+        setFdeConfig((c) => ({ ...c, coreHeightUm: optimalValue }));
+      } else if (paramKey === 'gapZUm') {
+        setFdeConfig((c) => ({ ...c, fiberGapZUm: optimalValue }));
+        setFdtdConfig((c) => ({ ...c, gapZUm: optimalValue }));
+      } else if (paramKey === 'mmiLengthUm') {
+        setBpmConfig((c) => ({ ...c, mmiLengthUm: optimalValue }));
+      } else if (paramKey === 'mmiWidthUm') {
+        setBpmConfig((c) => ({ ...c, mmiWidthUm: optimalValue }));
+      } else if (paramKey === 'wavelengthNm') {
+        onUpdateParams({ wavelengthNm: optimalValue });
+        setFdeConfig((c) => ({ ...c, wavelengthNm: optimalValue }));
+        setBpmConfig((c) => ({ ...c, wavelengthNm: optimalValue }));
+      } else if (paramKey === 'electrodeGapUm') {
+        setFdeConfig((c) => ({ ...c, electrodeGapUm: optimalValue }));
+      }
+      flashNotice(`Applied optimal ${paramKey} = ${optimalValue.toFixed(3)} to active setup`);
+    },
+    [selectedTargetNode, onUpdateCircuitNode, onUpdateParams, flashNotice],
+  );
+
+  // Render scrubbed frame when user drags the FDTD Time-Slice Playback Scrubber
+  useEffect(() => {
+    if (activeTab !== 'fdtd' || sliceScrubIdx === null) return;
+    const frame = sliceHistory[sliceScrubIdx];
+    if (frame && fdtdNtffRef.current) {
+      draw3dSliceFrame(frame, fdtdNtffRef.current);
+    }
+  }, [activeTab, sliceScrubIdx, sliceHistory, draw3dSliceFrame]);
+
+  const handleExportWaveGif = useCallback(async () => {
+    if (sliceHistory.length === 0 || exportingGif) return;
+    setExportingGif(true);
+    try {
+      const targetW = 320;
+      const targetH = 120;
+      const rgb: [number, number, number] = [0, 0, 0];
+      const frames: ImageData[] = sliceHistory.map((frame) => {
+        const img = new ImageData(targetW, targetH);
+        const data = img.data;
+        let peak = 1e-4;
+        for (let i = 0; i < frame.fieldData.length; i += 1) {
+          const a = Math.abs(frame.fieldData[i]);
+          if (a > peak) peak = a;
+        }
+        const fw = frame.width;
+        const fh = frame.height;
+        for (let py = 0; py < targetH; py += 1) {
+          const fy = Math.min(fh - 1, Math.floor(((targetH - 1 - py) / targetH) * fh));
+          for (let px = 0; px < targetW; px += 1) {
+            const fx = Math.min(fw - 1, Math.floor((px / targetW) * fw));
+            const idx = fy * fw + fx;
+            const p = (py * targetW + px) * 4;
+            if (fdtdDisplay === 'ez') {
+              const [r, g, b] = bipolarColor((frame.fieldData[idx] / peak) * 1.45);
+              data[p] = r;
+              data[p + 1] = g;
+              data[p + 2] = b;
+            } else {
+              const v = Math.min(1, Math.pow(Math.max(0, frame.fieldData[idx]) / peak, 0.45));
+              sampleColormapRgb(v, 'ir-phosphor', 0, rgb);
+              data[p] = Math.round(rgb[0] * 255);
+              data[p + 1] = Math.round(rgb[1] * 255);
+              data[p + 2] = Math.round(rgb[2] * 255);
+            }
+            data[p + 3] = 255;
+          }
+        }
+        return img;
+      });
+      const blob = await encodeFramesToGif(frames, {
+        width: targetW,
+        height: targetH,
+        fps: 8,
+        loopCount: 0,
+      });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `simuview-fdtd-wave-${fdtdConfig.structure}.gif`;
+      a.click();
+      URL.revokeObjectURL(url);
+      flashNotice(`Exported ${frames.length}-frame FDTD Wave GIF`);
+    } finally {
+      setExportingGif(false);
+    }
+  }, [sliceHistory, exportingGif, fdtdConfig.structure, fdtdDisplay, flashNotice]);
+
+  const fdtdConvergenceSeries = useMemo(
+    () => [
+      {
+        id: 'energy-db',
+        label: 'Field Energy (dB)',
+        color: '#38bdf8',
+        xs: fdtdConvergence.map((s) => s.timeFs),
+        ys: fdtdConvergence.map((s) => s.energyDb),
+        unit: 'dB',
+      },
+    ],
+    [fdtdConvergence],
+  );
+
+  const fdtdBroadbandSeries = useMemo(() => {
+    const bb = fdtdNtff?.broadbandSpectrum;
+    if (!bb || bb.points.length === 0) return [];
+    return [
+      {
+        id: 'trans',
+        label: 'Transmission T(λ)',
+        color: '#38bdf8',
+        xs: bb.points.map((p) => p.wavelengthNm),
+        ys: bb.points.map((p) => p.transmissionFrac),
+      },
+      {
+        id: 'refl',
+        label: 'Reflection R(λ)',
+        color: '#fbbf24',
+        xs: bb.points.map((p) => p.wavelengthNm),
+        ys: bb.points.map((p) => p.reflectionFrac),
+        dashed: true,
+      },
+      {
+        id: 'abs',
+        label: 'Loss / Abs A(λ)',
+        color: '#f472b6',
+        xs: bb.points.map((p) => p.wavelengthNm),
+        ys: bb.points.map((p) => Math.max(0, 1 - p.transmissionFrac - p.reflectionFrac)),
+        dashed: true,
+      },
+    ];
+  }, [fdtdNtff?.broadbandSpectrum]);
+
   return (
     <div className="plab-shell">
       <div className="plab-topbar">
@@ -3153,6 +3462,28 @@ export function PhysicsLabWorkspace({
           >
             <Activity size={13} />
             <span>Circuit S-Matrix</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'cad'}
+            className={`plab-tab${activeTab === 'cad' ? ' is-active' : ''}`}
+            onClick={() => setActiveTab('cad')}
+            data-testid="plab-tab-cad"
+          >
+            <Box size={13} />
+            <span>EM CAD Tree</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === 'sweep'}
+            className={`plab-tab${activeTab === 'sweep' ? ' is-active' : ''}`}
+            onClick={() => setActiveTab('sweep')}
+            data-testid="plab-tab-sweep"
+          >
+            <TrendingUp size={13} />
+            <span>Sweeps &amp; Opt</span>
           </button>
         </div>
       </div>
@@ -4570,6 +4901,25 @@ export function PhysicsLabWorkspace({
             {/* Run / Step / Reset Controls */}
             <div className="plab-card">
               <div className="plab-card-label">Time-Domain Simulation Controls</div>
+              {activeCustomEmScene && (
+                <div
+                  className="plab-target-diff hud-mono"
+                  style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}
+                  data-testid="fdtd-custom-tree-badge"
+                >
+                  <span>Active: Custom EM CAD Tree ({activeCustomEmScene.length} objs)</span>
+                  <button
+                    type="button"
+                    className="plab-mini-btn"
+                    onClick={() => {
+                      setActiveCustomEmScene(null);
+                      flashNotice('Reverted FDTD geometry to standard preset templates');
+                    }}
+                  >
+                    Revert
+                  </button>
+                </div>
+              )}
               <button
                 type="button"
                 className="plab-btn-primary"
@@ -5161,6 +5511,50 @@ export function PhysicsLabWorkspace({
                   </div>
                 )}
               </div>
+              {sliceHistory.length > 0 && (
+                <div className="plab-time-scrubber hud-mono" data-testid="fdtd-time-scrubber">
+                  <span>
+                    Wave History:{' '}
+                    <strong>
+                      {sliceScrubIdx !== null
+                        ? `Frame ${sliceScrubIdx + 1}/${sliceHistory.length} (Step ${sliceHistory[sliceScrubIdx]?.stepCount ?? 0})`
+                        : `Live (${sliceHistory.length} frames)`}
+                    </strong>
+                  </span>
+                  <input
+                    type="range"
+                    min={0}
+                    max={Math.max(0, sliceHistory.length - 1)}
+                    step={1}
+                    aria-label="Scrub captured FDTD wave propagation frames"
+                    value={sliceScrubIdx ?? sliceHistory.length - 1}
+                    onChange={(e) => {
+                      const idx = parseInt(e.target.value, 10);
+                      setFdtdPlaying(false);
+                      setSliceScrubIdx(idx);
+                    }}
+                  />
+                  {sliceScrubIdx !== null && (
+                    <button
+                      type="button"
+                      className="plab-mini-btn"
+                      onClick={() => setSliceScrubIdx(null)}
+                    >
+                      Live
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    className="plab-mini-btn is-active"
+                    disabled={exportingGif}
+                    onClick={() => void handleExportWaveGif()}
+                    data-testid="fdtd-export-gif-btn"
+                  >
+                    <Film size={11} />
+                    <span>{exportingGif ? 'Encoding…' : 'Export Wave GIF'}</span>
+                  </button>
+                </div>
+              )}
             </div>
 
             <div className="plab-canvas-card">
@@ -5280,6 +5674,35 @@ export function PhysicsLabWorkspace({
                 </>
               )}
             </div>
+
+            {/* Interactive Scientific Post-Processing Charts */}
+            {fdtdConvergence.length > 1 && (
+              <InteractiveChartCanvas
+                title="Time-Domain Energy Convergence"
+                xLabel="Time (fs)"
+                yLabel="Energy (dB)"
+                series={fdtdConvergenceSeries}
+                height={175}
+                allowDbToggle={false}
+                allowPinCompare
+                dataTestId="fdtd-convergence-chart"
+                csvFilename={`simuview-fdtd-convergence-${fdtdConfig.structure}.csv`}
+              />
+            )}
+
+            {isBroadbandPulse && fdtdBroadbandSeries.length > 0 && (
+              <InteractiveChartCanvas
+                title="Interactive Broadband S-Parameter / Flux Spectrum"
+                xLabel="Wavelength λ (nm)"
+                yLabel="Normalized Power"
+                series={fdtdBroadbandSeries}
+                height={185}
+                allowDbToggle
+                allowPinCompare
+                dataTestId="fdtd-broadband-ichart"
+                csvFilename={`simuview-fdtd-spectrum-${fdtdConfig.structure}.csv`}
+              />
+            )}
           </section>
 
           <FdtdConfirmModal
@@ -5490,6 +5913,37 @@ export function PhysicsLabWorkspace({
             </div>
           </section>
         </div>
+      )}
+
+      {/* ═══════════════════ TAB 5: EM CAD & OBJECTS TREE ═══════════════════ */}
+      {activeTab === 'cad' && (
+        <EmCadWorkbenchPanel
+          objects={emObjects}
+          selectedObjectId={selectedEmObjId}
+          onChangeObjects={setEmObjects}
+          onSelectObject={setSelectedEmObjId}
+          onSyncFromSetup={handleSyncEmSceneFromSetup}
+          onRunInFdtd={handleRunCadInFdtd}
+          onRunInFde={handleRunCadInFde}
+          onExportEmScenePreSim={handleExportEmScenePreSim}
+          onOpenPreSimStudio={onOpenPreSimStudio}
+          liveSliceFrame={liveSliceFrame}
+          sliceAxis={fdtdSliceAxis}
+          sliceNormalizedPos={fdtdSliceFrac}
+          onSliceNormalizedPosChange={setFdtdSliceFrac}
+          wavelengthNm={params.wavelengthNm}
+        />
+      )}
+
+      {/* ═══════════════════ TAB 6: SWEEPS & OPTIMIZATION ═══════════════════ */}
+      {activeTab === 'sweep' && (
+        <EmSweepPanel
+          materialStack={activeMaterialStack}
+          wavelengthNm={params.wavelengthNm}
+          baseFdeConfig={fdeConfig}
+          baseBpmConfig={bpmConfig}
+          onApplyOptimum={handleApplySweepOptimum}
+        />
       )}
     </div>
   );
