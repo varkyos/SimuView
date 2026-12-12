@@ -17,6 +17,7 @@ import {
 } from '../materials/materialLibrary';
 import { solveBpmDevice, type BpmConfig } from './bpmMmiSolver';
 import { solveFdeCrossSection, type FdeCrossSectionConfig } from './fdeModeSolver';
+import type { SweepWorkerMessage, SweepWorkerRequest } from '../cosim/cosimWorker';
 
 // ── 1. Lumerical-Style Objects Tree Data Model ───────────────────────────────
 
@@ -900,4 +901,142 @@ export async function runEmParameterSweep(
     optimalPoint: selectOptimalPoint(points, config.metric),
     durationMs,
   };
+}
+
+/**
+ * Executes an electromagnetic parameter sweep off the main UI thread inside
+ * `cosimWorker.ts` when Web Workers are available, with automatic fallback to
+ * `runEmParameterSweep` in headless/Node.js environments.
+ */
+export function runEmParameterSweepInWorker(
+  config: EmSweepConfig,
+  context: {
+    materialStack: ChipMaterialStack;
+    wavelengthNm: number;
+    baseFdeConfig: FdeCrossSectionConfig;
+    baseBpmConfig: BpmConfig;
+  },
+  callbacks?: {
+    onProgress?: (done: number, total: number, latest: EmSweepPoint) => void;
+    shouldCancel?: () => boolean;
+    signal?: AbortSignal;
+  },
+): Promise<EmSweepResult> {
+  if (typeof Worker === 'undefined') {
+    return runEmParameterSweep(config, context, {
+      onProgress: callbacks?.onProgress,
+      shouldCancel: () => Boolean(callbacks?.shouldCancel?.() || callbacks?.signal?.aborted),
+    });
+  }
+
+  let worker: Worker;
+  try {
+    worker = new Worker(new URL('../cosim/cosimWorker.ts', import.meta.url), {
+      type: 'module',
+    });
+  } catch {
+    return runEmParameterSweep(config, context, {
+      onProgress: callbacks?.onProgress,
+      shouldCancel: () => Boolean(callbacks?.shouldCancel?.() || callbacks?.signal?.aborted),
+    });
+  }
+
+  const runId = `sweep-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+
+  return new Promise<EmSweepResult>((resolve, reject) => {
+    let settled = false;
+    let cancelSent = false;
+    let cancelPollTimer: ReturnType<typeof setInterval> | null = null;
+
+    const cleanup = () => {
+      if (cancelPollTimer !== null) {
+        clearInterval(cancelPollTimer);
+        cancelPollTimer = null;
+      }
+      if (callbacks?.signal) {
+        callbacks.signal.removeEventListener('abort', sendCancel);
+      }
+      worker.onmessage = null;
+      worker.onerror = null;
+      try {
+        worker.terminate();
+      } catch {
+        // Ignore termination errors
+      }
+    };
+
+    const sendCancel = () => {
+      if (settled || cancelSent) return;
+      cancelSent = true;
+      try {
+        worker.postMessage({
+          type: 'cancel-sweep',
+          runId,
+        } satisfies SweepWorkerRequest);
+      } catch {
+        // Worker may already be closed
+      }
+    };
+
+    if (callbacks?.signal) {
+      if (callbacks.signal.aborted) {
+        cleanup();
+        resolve({
+          config: { ...config, steps: Math.max(2, Math.min(101, Math.round(config.steps))) },
+          points: [],
+          optimalPoint: { paramValue: config.start, insertionLossDb: 0, transmissionFrac: 1 },
+          durationMs: 0,
+        });
+        return;
+      }
+      callbacks.signal.addEventListener('abort', sendCancel, { once: true });
+    }
+
+    if (callbacks?.shouldCancel) {
+      cancelPollTimer = setInterval(() => {
+        if (callbacks.shouldCancel?.()) {
+          sendCancel();
+        }
+      }, 50);
+    }
+
+    worker.onmessage = (ev: MessageEvent<SweepWorkerMessage>) => {
+      const msg = ev.data;
+      if (!msg || msg.runId !== runId) return;
+
+      if (msg.type === 'sweep-progress') {
+        callbacks?.onProgress?.(msg.done, msg.total, msg.latest);
+        if (callbacks?.shouldCancel?.() || callbacks?.signal?.aborted) {
+          sendCancel();
+        }
+      } else if (msg.type === 'sweep-complete') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(msg.result);
+      } else if (msg.type === 'sweep-error') {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(new Error(msg.message));
+      }
+    };
+
+    worker.onerror = (ev: ErrorEvent) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(new Error(ev.message || 'Parameter sweep worker error'));
+    };
+
+    worker.postMessage({
+      type: 'run-sweep',
+      runId,
+      config,
+      materialStack: context.materialStack,
+      wavelengthNm: context.wavelengthNm,
+      baseFdeConfig: context.baseFdeConfig,
+      baseBpmConfig: context.baseBpmConfig,
+    } satisfies SweepWorkerRequest);
+  });
 }

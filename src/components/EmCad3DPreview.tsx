@@ -532,6 +532,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
   const objectGroupMapRef = useRef<Map<string, THREE.Group>>(new Map());
   const selectableMeshesRef = useRef<THREE.Object3D[]>([]);
   const isDraggingGizmoRef = useRef(false);
+  const requestRenderRef = useRef<() => void>(() => {});
   const [dragEndTick, setDragEndTick] = useState(0);
   const [rendererReadyTick, setRendererReadyTick] = useState(0);
 
@@ -597,6 +598,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
       }
       orbit.target.copy(center);
       orbit.update();
+      requestRenderRef.current();
     },
     [getSceneBounds],
   );
@@ -607,13 +609,16 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
     if (!container) return;
 
     let disposed = false;
-    let animId = 0;
+    let rafId = 0;
     let renderer: WebGPURenderer | null = null;
     let rendererReady = false;
+    let isUpdatingOrbit = false;
     let orbit: OrbitControls | null = null;
     let transform: TransformControls | null = null;
     let resizeObserver: ResizeObserver | null = null;
     let canvasEl: HTMLCanvasElement | null = null;
+    const prevCamPos = new THREE.Vector3();
+    const prevOrbitTarget = new THREE.Vector3();
 
     const scene = new THREE.Scene();
     scene.background = new THREE.Color('#070b14');
@@ -698,6 +703,52 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
       onSelectRef.current(hitId ?? null);
     };
 
+    const renderFrame = () => {
+      rafId = 0;
+      if (disposed || !renderer || !rendererReady) return;
+
+      let needsFollowUp = false;
+      if (orbit) {
+        prevCamPos.copy(camera.position);
+        prevOrbitTarget.copy(orbit.target);
+        isUpdatingOrbit = true;
+        orbit.update();
+        isUpdatingOrbit = false;
+        if (
+          camera.position.distanceToSquared(prevCamPos) > 1e-10 ||
+          orbit.target.distanceToSquared(prevOrbitTarget) > 1e-10
+        ) {
+          needsFollowUp = true;
+        }
+      }
+
+      try {
+        renderer.render(scene, camera);
+      } catch {
+        // Guard transient render errors during teardown
+      }
+
+      if (needsFollowUp && !disposed) {
+        requestRender();
+      }
+    };
+
+    const requestRender = () => {
+      if (disposed || !renderer || !rendererReady || rafId !== 0) return;
+      rafId = window.requestAnimationFrame(renderFrame);
+    };
+    requestRenderRef.current = requestRender;
+
+    const onOrbitChange = () => {
+      if (!isUpdatingOrbit) {
+        requestRender();
+      }
+    };
+
+    const onTransformChange = () => {
+      requestRender();
+    };
+
     const onDraggingChanged = (ev: { value: unknown }) => {
       const dragging = Boolean(ev.value);
       if (orbit) orbit.enabled = !dragging;
@@ -705,6 +756,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
       if (!dragging) {
         setDragEndTick((t) => t + 1);
       }
+      requestRender();
     };
 
     const onObjectChange = () => {
@@ -791,6 +843,8 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
       scene.add(transform.getHelper());
       transformRef.current = transform;
 
+      orbit.addEventListener('change', onOrbitChange);
+      transform.addEventListener('change', onTransformChange);
       transform.addEventListener('dragging-changed', onDraggingChanged);
       transform.addEventListener('objectChange', onObjectChange);
       renderer.domElement.addEventListener('pointerdown', onPointerDown);
@@ -803,6 +857,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
         camera.aspect = rw / rh;
         camera.updateProjectionMatrix();
         renderer.setSize(rw, rh, false);
+        requestRender();
       });
       resizeObserver.observe(container);
 
@@ -810,18 +865,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
       rendererReady = true;
       snapCamera('iso');
       setRendererReadyTick((t) => t + 1);
-
-      const animate = () => {
-        if (disposed || !renderer || !rendererReady) return;
-        animId = window.requestAnimationFrame(animate);
-        orbit?.update();
-        try {
-          renderer.render(scene, camera);
-        } catch {
-          // Guard transient render errors during teardown
-        }
-      };
-      animId = window.requestAnimationFrame(animate);
+      requestRender();
     };
 
     void initRenderer().catch((err) => {
@@ -835,19 +879,27 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
     return () => {
       disposed = true;
       rendererReady = false;
-      window.cancelAnimationFrame(animId);
+      requestRenderRef.current = () => {};
+      if (rafId !== 0) {
+        window.cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
       resizeObserver?.disconnect();
       if (canvasEl) {
         canvasEl.removeEventListener('pointerdown', onPointerDown);
         canvasEl.removeEventListener('pointerup', onPointerUp);
       }
       if (transform) {
+        transform.removeEventListener('change', onTransformChange);
         transform.removeEventListener('dragging-changed', onDraggingChanged);
         transform.removeEventListener('objectChange', onObjectChange);
         transform.detach();
         transform.dispose();
       }
-      orbit?.dispose();
+      if (orbit) {
+        orbit.removeEventListener('change', onOrbitChange);
+        orbit.dispose();
+      }
 
       disposeObjectSubtree(objectsRoot);
       objectsRoot.clear();
@@ -920,6 +972,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
         transform.attach(targetGroup);
       }
     }
+    requestRenderRef.current();
   }, [objects, selectedObjectId, gizmoMode, dragEndTick, rendererReadyTick]);
 
   // Update live scrubbable 3D wavefield slice plane inside the solver region
@@ -929,6 +982,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
 
     if (!showLiveWaveSlice) {
       sliceMesh.visible = false;
+      requestRenderRef.current();
       return;
     }
 
@@ -966,6 +1020,7 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
 
     if (!values || w <= 0 || h <= 0) {
       sliceMesh.visible = false;
+      requestRenderRef.current();
       return;
     }
 
@@ -1003,7 +1058,8 @@ export const EmCad3DPreview: React.FC<EmCad3DPreviewProps> = ({
     }
 
     sliceMesh.visible = true;
-  }, [liveSliceFrame, sliceAxis, sliceNormalizedPos, showLiveWaveSlice, objects, overlayTick]);
+    requestRenderRef.current();
+  }, [liveSliceFrame, sliceAxis, sliceNormalizedPos, showLiveWaveSlice, objects, overlayTick, rendererReadyTick]);
 
   const btnStyle = (active: boolean): React.CSSProperties => ({
     padding: '2px 7px',

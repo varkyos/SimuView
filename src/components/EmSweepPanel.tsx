@@ -1,10 +1,10 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { CheckCircle2, Play, Square, Sparkles } from 'lucide-react';
 import type { ChipMaterialStack } from '../physics/materials/materialLibrary';
 import type { BpmConfig } from '../physics/solvers/bpmMmiSolver';
 import type { FdeCrossSectionConfig } from '../physics/solvers/fdeModeSolver';
 import {
-  runEmParameterSweep,
+  runEmParameterSweepInWorker,
   type EmSweepConfig,
   type EmSweepParamKey,
   type EmSweepPoint,
@@ -88,6 +88,18 @@ export const EmSweepPanel: React.FC<EmSweepPanelProps> = ({
   const [appliedNotice, setAppliedNotice] = useState<string | null>(null);
 
   const cancelRef = useRef(false);
+  const abortControllerRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      cancelRef.current = true;
+      abortControllerRef.current?.abort();
+      abortControllerRef.current = null;
+    };
+  }, []);
 
   const activeParamMeta = useMemo(
     () => SWEEP_PARAMS.find((p) => p.key === paramKey) ?? SWEEP_PARAMS[0],
@@ -126,8 +138,11 @@ export const EmSweepPanel: React.FC<EmSweepPanelProps> = ({
       metric,
     };
 
+    const controller = new AbortController();
+    abortControllerRef.current = controller;
+
     try {
-      const res = await runEmParameterSweep(
+      const res = await runEmParameterSweepInWorker(
         cfg,
         {
           materialStack,
@@ -136,21 +151,31 @@ export const EmSweepPanel: React.FC<EmSweepPanelProps> = ({
           baseBpmConfig,
         },
         {
+          signal: controller.signal,
           shouldCancel: () => cancelRef.current,
           onProgress: (done, total, latest) => {
+            if (!mountedRef.current) return;
             setProgress({ done, total });
             setLivePoints((prev) => [...prev, latest]);
           },
         },
       );
-      setResult(res);
+      if (mountedRef.current) {
+        setResult(res);
+      }
     } finally {
-      setIsRunning(false);
+      if (abortControllerRef.current === controller) {
+        abortControllerRef.current = null;
+      }
+      if (mountedRef.current) {
+        setIsRunning(false);
+      }
     }
   };
 
   const handleCancelSweep = () => {
     cancelRef.current = true;
+    abortControllerRef.current?.abort();
   };
 
   const plottedPoints = result ? result.points : livePoints;

@@ -8,6 +8,13 @@
 import { solveBpmDevice, type BpmConfig } from '../solvers/bpmMmiSolver';
 import { solveFdeCrossSection, type FdeCrossSectionConfig } from '../solvers/fdeModeSolver';
 import { CalibratedFdtdSolver, type FdtdLabConfig } from '../solvers/fdtdEmitterSolver';
+import {
+  runEmParameterSweep,
+  type EmSweepConfig,
+  type EmSweepPoint,
+  type EmSweepResult,
+} from '../solvers/emSceneModel';
+import type { ChipMaterialStack } from '../materials/materialLibrary';
 import { cFromPolar } from '../solver/complex';
 import {
   computeFarFieldDiagnostics,
@@ -80,6 +87,40 @@ export type CoSimWorkerMessage =
     }
   | {
       type: 'error';
+      runId: string;
+      message: string;
+    };
+
+export type SweepWorkerRequest =
+  | {
+      type: 'run-sweep';
+      runId: string;
+      config: EmSweepConfig;
+      materialStack: ChipMaterialStack;
+      wavelengthNm: number;
+      baseFdeConfig: FdeCrossSectionConfig;
+      baseBpmConfig: BpmConfig;
+    }
+  | {
+      type: 'cancel-sweep';
+      runId: string;
+    };
+
+export type SweepWorkerMessage =
+  | {
+      type: 'sweep-progress';
+      runId: string;
+      done: number;
+      total: number;
+      latest: EmSweepPoint;
+    }
+  | {
+      type: 'sweep-complete';
+      runId: string;
+      result: EmSweepResult;
+    }
+  | {
+      type: 'sweep-error';
       runId: string;
       message: string;
     };
@@ -247,8 +288,57 @@ if (
   typeof (self as unknown as { postMessage?: unknown }).postMessage === 'function' &&
   typeof window === 'undefined'
 ) {
-  self.onmessage = (ev: MessageEvent<CoSimWorkerRequest>) => {
-    const { runId, jobs } = ev.data;
+  const cancelledSweepRuns = new Set<string>();
+
+  self.onmessage = (ev: MessageEvent<CoSimWorkerRequest | SweepWorkerRequest>) => {
+    const data = ev.data;
+
+    if (data && typeof data === 'object' && 'type' in data) {
+      if (data.type === 'cancel-sweep') {
+        cancelledSweepRuns.add(data.runId);
+        return;
+      }
+
+      if (data.type === 'run-sweep') {
+        const { runId, config, materialStack, wavelengthNm, baseFdeConfig, baseBpmConfig } = data;
+        cancelledSweepRuns.delete(runId);
+        void runEmParameterSweep(
+          config,
+          { materialStack, wavelengthNm, baseFdeConfig, baseBpmConfig },
+          {
+            shouldCancel: () => cancelledSweepRuns.has(runId),
+            onProgress: (done, total, latest) => {
+              (self as unknown as Worker).postMessage({
+                type: 'sweep-progress',
+                runId,
+                done,
+                total,
+                latest,
+              } satisfies SweepWorkerMessage);
+            },
+          },
+        )
+          .then((result) => {
+            cancelledSweepRuns.delete(runId);
+            (self as unknown as Worker).postMessage({
+              type: 'sweep-complete',
+              runId,
+              result,
+            } satisfies SweepWorkerMessage);
+          })
+          .catch((err) => {
+            cancelledSweepRuns.delete(runId);
+            (self as unknown as Worker).postMessage({
+              type: 'sweep-error',
+              runId,
+              message: err instanceof Error ? err.message : String(err),
+            } satisfies SweepWorkerMessage);
+          });
+        return;
+      }
+    }
+
+    const { runId, jobs } = data as CoSimWorkerRequest;
     const tRun0 = performance.now();
     try {
       for (let i = 0; i < jobs.length; i += 1) {
